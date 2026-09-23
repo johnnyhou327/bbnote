@@ -1,5 +1,6 @@
 import type { AIMessage, DateStr, GoalMetric, MuscleGroup } from '../db/types';
 import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT, MUSCLE_GROUP_LABEL } from '../db/types';
+import { goalAchieved } from './calc';
 import type { ChatTurn } from './llm';
 
 /**
@@ -324,7 +325,14 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
     for (const g of snap.goals) {
       const unit = GOAL_METRIC_UNIT[g.metric];
       const cur = g.current === null ? '当前值未知' : `当前 ${r1(g.current)}${unit}`;
-      const gap = g.current === null ? '' : `，还差 ${r1(Math.abs(g.target - g.current))}${unit}`;
+      // 达标了就不能再说「还差」。目标卡上写着「✓ 已达成」，摘要里却写着还差 5kg
+      // 的话，模型会照着后面这句回答，用户看到的是两个界面各说各的
+      const gap =
+        g.current === null
+          ? ''
+          : goalAchieved(g.direction, g.target, g.current)
+            ? '，已达成'
+            : `，还差 ${r1(Math.abs(g.target - g.current))}${unit}`;
       out.push(
         `${g.title}（${GOAL_METRIC_LABEL[g.metric]}，${g.direction === 'increase' ? '往上' : '往下'}）：${cur} → ${g.target}${unit}${gap}，截止 ${g.targetDate}`,
       );

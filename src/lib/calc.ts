@@ -270,13 +270,27 @@ export interface GoalProgress {
   projectedDate: Date | null;
 }
 
+/**
+ * 当前值是否已经越过目标。
+ *
+ * 单独抽出来是因为它有两个消费方：目标卡片算进度、AI 摘要算「还差多少」。
+ * 两边各写一遍比较方向的话，迟早会有一边忘了判已达成 —— 那正是「卡片写着
+ * ✓ 已达成、发给模型的摘要里写着还差 5kg」的来源
+ */
+export function goalAchieved(
+  direction: 'increase' | 'decrease',
+  target: number,
+  current: number,
+): boolean {
+  return direction === 'increase' ? current >= target : current <= target;
+}
+
 export function goalProgress(goal: Goal, current: number | null, history?: { date: string; value: number }[]): GoalProgress | null {
   if (current === null || !Number.isFinite(current)) return null;
 
   const span = goal.targetValue - goal.startValue;
   const ratio = span === 0 ? (current >= goal.targetValue ? 1 : 0) : (current - goal.startValue) / span;
-  const achieved =
-    goal.direction === 'increase' ? current >= goal.targetValue : current <= goal.targetValue;
+  const achieved = goalAchieved(goal.direction, goal.targetValue, current);
   const remaining = achieved
     ? 0
     : Math.abs(goal.direction === 'increase' ? goal.targetValue - current : current - goal.targetValue);

@@ -14,8 +14,13 @@ import { formatAIContext } from '../lib/aiContext';
 import { humanDay } from '../lib/date';
 import { useNav } from '../nav';
 
-/** 空会话页的三个引子。第一句是用户最想问的，也是最能验证「摘要真的带上了」的 */
-const SUGGESTIONS = ['我最近三个月进步了吗？', '这周还能加量吗？', '帮我看下体重趋势怎么样'];
+/**
+ * 空会话页的三个引子。第一句是用户最想问的，也是最能验证「摘要真的带上了」的。
+ *
+ * 引子里的时间窗要和实际发出去的数据对得上：附带的周训练量最多 8 周、体重趋势
+ * 28 天，问「最近三个月」就等于让模型去编它看不到的那五周
+ */
+const SUGGESTIONS = ['我最近八周进步了吗？', '这周还能加量吗？', '帮我看下体重趋势怎么样'];
 
 /** 粘在底部时算「用户还在看最新内容」的距离阈值 */
 const STICK_PX = 80;
@@ -83,7 +88,7 @@ export function AIThreadsScreen() {
               </button>
             }
           />
-        ) : threads !== undefined && threads.length === 0 ? (
+        ) : threads === undefined ? null : threads.length === 0 ? (
           <Empty
             icon="💬"
             title="开始聊点什么"
@@ -99,8 +104,12 @@ export function AIThreadsScreen() {
             }
           />
         ) : (
+          // threads 还没回来时上面就返回 null 了，这里它一定有值。
+          // 原来写的是 threads !== undefined && length === 0，于是「providers 回来了、
+          // threads 还没回来」的那一帧会走到这个分支，渲染出一张没有子节点的卡片 ——
+          // 屏幕上先闪一条 2px 高的空框横线，下一帧才被真实内容替换
           <div className="card card--flush">
-            {(threads ?? []).map((t) => (
+            {threads.map((t) => (
               <button
                 className="row row--tap"
                 key={t.id}
@@ -110,9 +119,17 @@ export function AIThreadsScreen() {
                 <div className="row__main">
                   <div className="row__title">{t.title}</div>
                   <div className="row__sub">
-                    {t.lastMessageAt > 0 ? humanDay(t.lastMessageAt) : '还没有消息'}
-                    {t.lastMessagePreview ? ` · ${t.lastMessagePreview}` : ''}
-                    {t.messageCount > 0 ? ` · ${t.messageCount} 条` : ''}
+                    {/* 建会话时 lastMessageAt 就被写成当下，所以「0 条」的会话会显示成
+                        「今天」—— 看着像聊过。一条消息都还没有时直说 */}
+                    {t.messageCount === 0
+                      ? `还没有消息 · ${humanDay(t.lastMessageAt)}`
+                      : [
+                          humanDay(t.lastMessageAt),
+                          t.lastMessagePreview,
+                          `${t.messageCount} 条`,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                   </div>
                 </div>
                 <span className="row__chevron">›</span>
@@ -123,15 +140,16 @@ export function AIThreadsScreen() {
 
         {active !== undefined && (
           <div style={{ marginTop: 14, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.7 }}>
+            {/* 句号收在按钮前面。写成「去 [模型配置] 。」的话，按钮两侧的间隙会把句号
+                推到离前一个字很远的地方，看起来像「模型配置 。」 */}
             用的是「{active.label}」（{active.model}）。想换一个模型，去
             <button
               className="btn btn--ghost"
-              style={{ minHeight: 28, fontSize: 12, padding: '0 6px', margin: '0 2px' }}
+              style={{ minHeight: 28, fontSize: 12, padding: '0 6px', margin: 0 }}
               onClick={() => nav.push({ name: 'ai-providers' })}
             >
               模型配置
             </button>
-            。
           </div>
         )}
       </div>
@@ -288,7 +306,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
         {messages.length === 0 && !chat.streaming && (
           <div className="chat__intro">
-            会自动带上最近 8 周的训练与身体数据。问什么都可以，比如「我最近三个月进步了吗」。
+            会自动带上最近 8 周的训练与身体数据。问什么都可以，比如「我最近八周进步了吗」。
           </div>
         )}
       </div>
