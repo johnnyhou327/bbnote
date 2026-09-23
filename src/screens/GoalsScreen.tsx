@@ -8,7 +8,7 @@ import { ConfirmSheet, Empty, Header, Sheet } from '../components/ui';
 import { Sparkline } from '../components/charts/Sparkline';
 import { useAllSets, useBodyMetrics, useGoals } from '../hooks/useData';
 import { daysBetween, fromDateStr, todayStr } from '../lib/date';
-import { estimate1RM, goalProgress, roundTo, weeklyBuckets } from '../lib/calc';
+import { estimate1RM, goalProgress, roundTo, weeklyBuckets, type GoalProgress } from '../lib/calc';
 import { recentWeekStarts } from '../lib/date';
 
 interface MetricReading {
@@ -95,11 +95,33 @@ export function GoalsScreen() {
   const active = (goals ?? []).filter((g) => g.status === 'active');
   const finished = (goals ?? []).filter((g) => g.status !== 'active');
 
+  /**
+   * 每个进行中目标的进度，只算一次。
+   *
+   * 卡片上的「✓ 已达成」是**按数据实时算的**，而 goal.status 要用户手动改。所以
+   * 一个目标的数据早就到了、用户还没手动标，它照样留在「进行中」这张列表里。
+   * 顶栏要是只数列表长度，就会出现「4 个进行中」下面挂着一张写着「已达成」的卡片。
+   * 两处用同一份结果，就不会各说各的
+   */
+  const progressById = useMemo(() => {
+    const m = new Map<ID, GoalProgress | null>();
+    for (const g of active) {
+      const r = readMetric(g);
+      m.set(g.id, goalProgress(g, r.current, r.history));
+    }
+    return m;
+  }, [active, readMetric]);
+  const reached = [...progressById.values()].filter((p) => p?.achieved).length;
+
   return (
     <>
       <Header
         title="目标"
-        sub={active.length > 0 ? `${active.length} 个进行中` : undefined}
+        sub={
+          active.length > 0
+            ? `${active.length} 个进行中${reached > 0 ? ` · ${reached} 个已达标` : ''}`
+            : undefined
+        }
         actions={
           <button
             className="btn btn--primary"
@@ -126,7 +148,7 @@ export function GoalsScreen() {
 
         {active.map((goal) => {
           const reading = readMetric(goal);
-          const progress = goalProgress(goal, reading.current, reading.history);
+          const progress = progressById.get(goal.id) ?? null;
           const exercise = goal.exerciseId ? exerciseMap.get(goal.exerciseId) : undefined;
           const daysLeft = daysBetween(todayStr(), goal.targetDate);
 
@@ -348,6 +370,22 @@ function GoalEditor({
     return readMetric(probe).current;
   }, [initial, metric, exerciseId, needsExercise, readMetric, startDate, targetDate, direction]);
 
+  /**
+   * 目标值输入框里的灰字建议：比当前值再往前一步的量级。
+   *
+   * 不能对所有指标一律 +3。周训练容量的当前值是五位数（比如 12,500kg），
+   * +3 读起来是「比这周多练 3 公斤」。按量级给百分比才说得通。
+   * 方向也要跟着走 —— 选了「减少」还建议一个更高的值，等于给了个反方向的目标
+   */
+  const suggestedTarget = useMemo(() => {
+    if (snapshot === null) return null;
+    const bump =
+      metric === 'weekly_volume' ? Math.max(100, Math.round((snapshot * 0.1) / 100) * 100) : 3;
+    const raw = direction === 'increase' ? snapshot + bump : snapshot - bump;
+    // 往下的建议值可能落到 0 以下（体脂 1.5% 减 3），那不是个能填的目标
+    return raw > 0 ? roundTo(raw, 1) : null;
+  }, [snapshot, metric, direction]);
+
   const valid =
     title.trim() !== '' &&
     Number(targetValue) > 0 &&
@@ -459,7 +497,7 @@ function GoalEditor({
           inputMode="decimal"
           value={targetValue}
           onChange={(e) => setTargetValue(e.target.value)}
-          placeholder={snapshot !== null ? String(roundTo(snapshot + 3, 1)) : '0'}
+          placeholder={suggestedTarget !== null ? String(suggestedTarget) : '0'}
         />
         <span className="field__suffix">{unit}</span>
       </div>
@@ -519,10 +557,21 @@ function GoalEditor({
         }}
       >
         {snapshot !== null ? (
-          <>
-            起点自动取当前值 <strong style={{ color: 'var(--text)' }}>{roundTo(snapshot, 1)}{unit}</strong>
-            {needsExercise ? '（该动作的历史最佳）' : ''}，这样进度百分比才有意义。
-          </>
+          // 编辑时 snapshot 是**创建那一刻**的值，不是当前值。照抄新建时那句
+          // 「起点自动取当前值」，会和它自己显示的数字打架 —— 比如这里写着 100kg、
+          // 而现在的历史最佳已经是 120kg
+          initial ? (
+            <>
+              起点固定为创建时的{' '}
+              <strong style={{ color: 'var(--text)' }}>{roundTo(snapshot, 1)}{unit}</strong>
+              {needsExercise ? '（该动作当时的历史最佳）' : ''}，之后不再变，进度百分比才有参照。
+            </>
+          ) : (
+            <>
+              起点自动取当前值 <strong style={{ color: 'var(--text)' }}>{roundTo(snapshot, 1)}{unit}</strong>
+              {needsExercise ? '（该动作的历史最佳）' : ''}，这样进度百分比才有意义。
+            </>
+          )
         ) : (
           <>还没有可用于这个指标的数据，先记录几次再来设目标。</>
         )}
