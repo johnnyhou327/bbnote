@@ -26,8 +26,12 @@ const PROTOCOLS: LLMProtocol[] = ['openai', 'anthropic'];
  * 私有网段的地址。判断依据对应 Info.plist 里 NSAllowsLocalNetworking 覆盖的范围：
  * 私有网段、localhost、`.local`，以及不含点的裸主机名（那类名字只可能在本地解析）。
  *
- * 裸名字那一支不是凑数：normalizeBaseUrl 会把 `localhost:11434/v1` 补成 http，
- * 用户填 `ollama:11434` 这种内网名也一样，它们恰恰是 ATS 例外放行的那一类。
+ * 裸名字那一支不是凑数，但它的来路和我一开始写的注释不一样（实测过）：
+ * normalizeBaseUrl 的「补协议头」白名单只认 localhost / 127. / 0.0.0.0 / 私有网段，
+ * 所以 `ollama:11434/v1`、`nas:8080/v1` 这类内网名会被补成 **https**，不是 http ——
+ * 也就是说这一支只对「用户自己写了 `http://ollama:11434/v1`」才生效。
+ * 那种写法恰恰是 ATS 的 NSAllowsLocalNetworking 明确放行的一类（不含点的非限定
+ * 主机名），所以不能对它报警。
  */
 const LAN_ADDRESS =
   /^(localhost$|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/;

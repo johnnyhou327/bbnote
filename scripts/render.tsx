@@ -82,6 +82,7 @@ const {
   listBodyMetrics,
   listExercises,
   listMeasures,
+  listSetsBySession,
   appendAIMessage,
   createAIProvider,
   createAIThread,
@@ -91,6 +92,9 @@ const {
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
 const { todayStr } = await import('../src/lib/date');
+// 平台标志的写入口。不在这里自己拼 '__bbnote_isNative' 字符串 ——
+// 名字一旦改了，测试会安静地继续测网页分支，而不是报错
+const { setNative } = await import('../src/lib/platform');
 
 let passed = 0;
 let failed = 0;
@@ -735,6 +739,149 @@ async function main() {
     // 用户会据此判断「发出去的数据没人看见」
     check('设置页不再声称不联网', !has('纯本地运行，不联网'));
     check('备份卡说明了会发给服务商', has('会直接发给模型服务商'));
+
+    // ── 原生模式下同一屏 ──
+    //
+    // isNative() 是**渲染时**读全局标志的（src/lib/platform.ts），所以翻一下
+    // 再重渲染就能走另一条分支，不必重新 import App —— 重新 import 会换掉
+    // App 的身份，导航栈连同「现在停在设置页」这件事一起重来。
+    //
+    // 这一屏必须两种模式各测一遍：WKWebView 里 matchMedia('(display-mode:
+    // standalone)') 与 navigator.standalone 都是 false，不特判的话，一个
+    // 已经装在主屏幕上的 app 会叫用户去添加主屏幕图标。而下面那条
+    // 「未安装时提示加到主屏幕」在原生下**照样会通过** —— 断言通过而应用是错的
+    setNative(true);
+    await render(createElement(App));
+    check('切到原生后仍在设置页', headerTitle() === '设置', `实际「${headerTitle()}」`);
+    check('原生下不再提示添加到主屏幕', !has('添加到主屏幕'), `实际：${text().slice(0, 200)}`);
+    check('原生下备份提醒改说「删除 app」', has('删除 app 就会一起没了'));
+    check('原生下不提 Safari 清数据', !has('长期不打开后清除'));
+
+    // 翻回去，并确认刚才那几条是真的由这个标志决定的，而不是碰巧
+    setNative(false);
+    await render(createElement(App));
+    check('翻回网页模式后提示又出现', has('添加到主屏幕'));
+    check('网页模式下仍是 Safari 那套说辞', has('长期不打开后清除'));
+  });
+
+  console.log('\n▸ 备份导出与导入');
+  await step('备份导出与导入', async () => {
+    // 这条通路原先零覆盖，而它在 Capacitor 的 WKWebView 里曾经是**坏的**：
+    // canShare({files}) 通常为 false、`<a download>` 不被支持，于是它什么都
+    // 不做 —— 调用方却照样写 lastBackupAt 并显示「备份已导出」。所以断言必须
+    // 落到「导出的那份 JSON 里到底有什么」，而不是「界面上说了什么」。
+    //
+    // jsdom 没有 URL.createObjectURL，这里补的是「浏览器能力」而不是本项目
+    // 代码，和上面补 ResizeObserver 一个道理；顺带把传进去的 Blob 截下来。
+    // <a> 的点击同理：真点下去 jsdom 会尝试导航并报错
+    const realCreateObjectURL = URL.createObjectURL;
+    const realRevokeObjectURL = URL.revokeObjectURL;
+    const realAnchorClick = dom.window.HTMLAnchorElement.prototype.click;
+    let exportedName = '';
+    let exportedBlob: Blob | null = null;
+    URL.createObjectURL = ((b: Blob) => {
+      exportedBlob = b;
+      return 'blob:bbnote-test';
+    }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL;
+    dom.window.HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+      exportedName = this.download;
+    } as () => void;
+
+    try {
+      await clickExactButton('导出备份');
+      check(
+        '导出后有成功提示',
+        await waitFor(() => has('备份已导出')),
+        `实际：${text().slice(0, 200)}`,
+      );
+      check('导出后状态从「从未备份」变成日期', !has('从未备份'));
+      check(
+        '文件名是 bbnote-backup-日期.json',
+        /^bbnote-backup-\d{4}-\d{2}-\d{2}\.json$/.test(exportedName),
+        `实际「${exportedName}」`,
+      );
+
+      if (!exportedBlob) throw new Error('导出按钮点下去了，但没有任何文件被交给浏览器');
+      const backup = JSON.parse(await exportedBlob.text()) as {
+        format: string;
+        schemaVersion: number;
+        data: {
+          exercises: unknown[];
+          sets: { id: string; sessionId: string; reps: number; updatedAt: number }[];
+        };
+      };
+      eq('导出的是 bbnote 备份格式', backup.format, 'bbnote-backup');
+      eq('schemaVersion 仍是 3', backup.schemaVersion, 3);
+      check(
+        '导出的 JSON 里装着真数据而不是空壳',
+        backup.data.exercises.length > 0 && backup.data.sets.length > 0,
+        `动作 ${backup.data.exercises.length} 个、组 ${backup.data.sets.length} 条`,
+      );
+
+      // ── 导入 ──
+      //
+      // 光看「导入完成」证明不了什么：importBackup 只在 updatedAt 更新时才写，
+      // 往一个已有的库里导入一份旧备份会**一条都不写**却照样返回 ok。所以把
+      // 其中一条记录改成更新、改成一个不会自然出现的数值，再验证它真的落库
+      const target = backup.data.sets[0];
+      if (!target) throw new Error('备份里一组都没有，导入验证无从谈起');
+      const originalReps = target.reps;
+      const marker = 987;
+      target.reps = marker;
+      target.updatedAt = Date.now() + 60_000;
+
+      const input = rootEl.querySelector('input[type="file"]');
+      if (!input) throw new Error('设置页里找不到文件选择框');
+      /** 把一个备份对象当成用户选的文件喂进去 */
+      const pickFile = async (payload: unknown) => {
+        const file = new File([JSON.stringify(payload)], 'bbnote-backup-test.json', {
+          type: 'application/json',
+        });
+        // jsdom 的 input.files 是只读的 FileList，只能整个换掉
+        Object.defineProperty(input, 'files', { value: [file], configurable: true });
+        await act(async () => {
+          input.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+        });
+        await settle();
+      };
+
+      await pickFile(backup);
+      check('选了文件之后弹出确认框', dialogOpen());
+      check('确认框说明了要合并多少条', has('将合并其中的'));
+      await clickDialogButton('导入');
+      check(
+        '导入完成后有提示',
+        await waitFor(() => has('导入完成')),
+        `实际：${text().slice(0, 200)}`,
+      );
+
+      eq(
+        '导入确实写进了库（不是只弹了句提示）',
+        (await listSetsBySession(target.sessionId)).find((s) => s.id === target.id)?.reps,
+        marker,
+      );
+
+      // 上面是拿一条真记录做的变异，测完必须还原 —— 否则后面每个步骤都在一份
+      // 被动过手脚的数据上跑，将来某条断言挂了会先从这上面怀疑起。
+      // 先把「导入完成」那条提示关掉：它不会自动消失，留着的话下面那句
+      // waitFor 会立刻返回，等于在写入落库之前就去读
+      await clickExactButton('好');
+      target.reps = originalReps;
+      target.updatedAt = Date.now() + 120_000;
+      await pickFile(backup);
+      await clickDialogButton('导入');
+      await waitFor(() => has('导入完成'));
+      eq(
+        '再次导入把这条改回去了',
+        (await listSetsBySession(target.sessionId)).find((s) => s.id === target.id)?.reps,
+        originalReps,
+      );
+    } finally {
+      URL.createObjectURL = realCreateObjectURL;
+      URL.revokeObjectURL = realRevokeObjectURL;
+      dom.window.HTMLAnchorElement.prototype.click = realAnchorClick;
+    }
   });
 
   console.log('\n▸ AI 助手');
@@ -933,6 +1080,53 @@ async function main() {
   });
   // 无论上面哪一步抛了异常，桩都必须拆掉
   restoreFetch();
+
+  console.log('\n▸ 模型配置（原生）');
+  await step('模型配置（原生）', async () => {
+    // 这一屏此前一次都没被打开过，而 1.4 恰好改了它最关键的那条判据：
+    // 原来用 `location.protocol === 'https:'` 判混合内容，在 Capacitor 里
+    // `capacitor://localhost` 既不是 https 也不是 http ⇒ 恒为 false ⇒ **永远不告警**。
+    // 原生下真正拦人的是 ATS，判据换成了地址本身，于是多了「哪些地址算局域网」
+    // 这个新逻辑 —— 它必须两种结果都验到：该警的警、不该警的不警。
+    // 判错的两种代价都真实：对局域网地址乱警是凭空吓人，放过了公网 http 则是
+    // 用户点了发送才失败，而报错完全看不出是 ATS 干的
+    setNative(true);
+    try {
+      await clickTab('训练');
+      await click('⚙');
+      await click('模型配置');
+      check('进入了模型配置页', headerTitle() === '模型配置', `实际「${headerTitle()}」`);
+      await clickExactButton('新建');
+      check('弹出了新建配置表单', has('新建配置'), `实际：${text().slice(0, 160)}`);
+
+      const warn = 'iOS 默认不允许发出明文 http 请求';
+      await typeInto('接口地址', 'http://example.com/v1');
+      check('原生下公网明文 http 会告警', has(warn), `实际：${text().slice(0, 200)}`);
+      await typeInto('接口地址', 'http://192.168.1.5:11434/v1');
+      // 先确认这一串真的进了输入框：下面几条都是「不出现某个东西」的断言，
+      // 输入没填进去的话它们会因为地址为空而全部空过 —— 那是假绿
+      check(
+        '地址确实填进去了（否则下面几条是空过）',
+        has('http://192.168.1.5:11434/v1/chat/completions'),
+      );
+      check('原生下私有网段不告警', !has(warn));
+      await typeInto('接口地址', 'http://ollama:11434/v1');
+      check('原生下不带点的内网名不告警', !has(warn));
+      await typeInto('接口地址', 'https://api.example.com/v1');
+      check('原生下 https 不告警', !has(warn));
+      check('原生下说 Key 存在 app 的本地数据库里', has('app 的本地数据库里'));
+
+      // 网页分支的同一句话是另一套说法，别把两平台的文案弄串
+      setNative(false);
+      await render(createElement(App));
+      check('切回网页后那句话跟着变', has('浏览器本地数据库里'));
+      check('网页下不再出现原生专属的告警文案', !has(warn));
+    } finally {
+      // 中途抛异常时把标志还回去：留着 true 会让后面每个步骤都跑在原生分支上，
+      // 而那正是最难看懂的一类连带失败
+      setNative(false);
+    }
+  });
 
   console.log('\n▸ 卸载');
   await act(async () => {
