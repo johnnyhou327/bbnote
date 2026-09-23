@@ -148,21 +148,33 @@ select {
   flex-shrink: 0;
 }
 
+/* 标题与副标题都只能占一行。
+   会话标题取自用户的第一句话，训练标题是用户自己敲的，两者都可能很长 ——
+   放它们折行的话，顶栏会撑成两行高，右侧的操作按钮则被挤到只剩一个字宽，
+   「删除」会竖着排成「删/除」。iOS 导航栏的惯例是省略号，这里照做 */
 .header__title {
   font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.02em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .header__sub {
   font-size: 12px;
   color: var(--text-dim);
   margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .header__actions {
   display: flex;
   align-items: center;
+  /* 操作按钮永远保持自己的宽度，宁可标题被截断也不让按钮变形 */
+  flex-shrink: 0;
   gap: 4px;
 }
 
@@ -316,6 +328,20 @@ select {
 .btn-row {
   display: flex;
   gap: 8px;
+}
+
+/* 「删除 + 保存」这种一窄一宽的组合。
+   btn--block 的 width: 100% 在 flex 行里会参与收缩计算：它的基准宽度是整行，
+   于是「删除」这个按内容的短按钮要按比例承担绝大部分溢出量，被压到只剩一个字宽，
+   两个字竖着排。这里改成按内容定宽 + 只能由 block 那个按钮吸收伸缩 */
+.btn-row > .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.btn-row > .btn--block {
+  flex: 1 1 auto;
+  width: auto;
 }
 
 /* ── 徽标 ──────────────────────────────────────────────── */

@@ -28,13 +28,15 @@ export function Header({
 
   return (
     <div className="header">
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+      {/* flex: 1 把标题一侧撑满剩余宽度，右侧 actions 才不会被长标题挤扁。
+          少一个 minWidth: 0，省略号就不生效（flex 子项默认不肯缩到内容宽度以下） */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
         {onBack && (
           <button
             className="btn btn--ghost"
             onClick={onBack}
             aria-label="返回"
-            style={{ minHeight: 36, padding: '0 8px', marginLeft: -8, fontSize: 17 }}
+            style={{ minHeight: 36, padding: '0 8px', marginLeft: -8, fontSize: 17, flexShrink: 0 }}
           >
             ‹
           </button>
@@ -42,13 +44,13 @@ export function Header({
         {onTitleTap ? (
           <button
             onClick={onTitleTap}
-            style={{ minWidth: 0, textAlign: 'left' }}
+            style={{ flex: 1, minWidth: 0, textAlign: 'left' }}
             aria-label={`重命名：${title}`}
           >
             {titleNode}
           </button>
         ) : (
-          <div style={{ minWidth: 0 }}>{titleNode}</div>
+          <div style={{ flex: 1, minWidth: 0 }}>{titleNode}</div>
         )}
       </div>
       {actions && <div className="header__actions">{actions}</div>}
