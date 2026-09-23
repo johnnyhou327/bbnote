@@ -87,6 +87,9 @@ export function HistoryScreen() {
                       {s.durationMs > 0 && ` · ${formatDuration(s.durationMs)}`}
                     </div>
                   </div>
+                  {/* 没结束的训练也在历史里。不给个标记的话，它看起来就是一条
+                      「没有时长」的普通记录 */}
+                  {s.session.status === 'in_progress' && <span className="badge">进行中</span>}
                   <span className="row__chevron">›</span>
                 </button>
               ))}
@@ -140,7 +143,13 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
     <>
       <Header
         title={session.title || '训练'}
-        sub={`${humanDay(session.startedAt)} · ${formatDuration(durationMs)}`}
+        // 还没结束的训练算不出时长。endedAt 为空时 durationMs 是 0，写「0 分钟」
+        // 会让人以为自己练了 0 分钟，而不是「正在练」
+        sub={
+          session.status === 'in_progress'
+            ? `${humanDay(session.startedAt)} · 进行中`
+            : `${humanDay(session.startedAt)} · ${formatDuration(durationMs)}`
+        }
         onBack={() => nav.back()}
       />
 
@@ -157,7 +166,11 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
               }
               unit="kg"
             />
-            <Stat label="时长" value={Math.round(durationMs / 60_000)} unit="分" />
+            <Stat
+              label="时长"
+              value={session.status === 'in_progress' ? '进行中' : Math.round(durationMs / 60_000)}
+              unit={session.status === 'in_progress' ? undefined : '分'}
+            />
           </StatRow>
         </div>
 
@@ -189,9 +202,17 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
                   <span className="row__chevron">›</span>
                 </button>
               ))}
+              {/* 这是这张卡上唯一会删数据的按钮，得让人看出来它可点、且是危险动作。
+                  之前用 --text-faint 的灰字，看着跟禁用状态没区别 */}
               <button
-                className="btn btn--ghost"
-                style={{ marginTop: 6, color: 'var(--text-faint)', fontSize: 13, minHeight: 40 }}
+                className="btn btn--danger btn--block"
+                style={{
+                  marginTop: 8,
+                  borderTop: '1px solid var(--border)',
+                  borderRadius: 0,
+                  fontSize: 13,
+                  minHeight: 40,
+                }}
                 onClick={() => void removeWorkoutExercise(we.id)}
               >
                 移除这个动作及其全部组

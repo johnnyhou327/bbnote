@@ -174,6 +174,16 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
   }, [exercises]);
 
   const totalSets = [...setsByWe.values()].reduce((n, arr) => n + arr.length, 0);
+  /**
+   * 除去热身组的组数。顶栏和结束确认里报的都得是它 —— 这个数要和历史里的
+   * 「有效组数」、进步里的「本周组数」对得上。报总数的话，记完 4 组回头在
+   * 历史里看到 3 组，会以为丢了一组。
+   */
+  const workingTotal = [...setsByWe.values()].reduce(
+    (n, arr) => n + arr.filter((s) => !s.isWarmup).length,
+    0,
+  );
+  const warmupTotal = totalSets - workingTotal;
   const totalVolumeKg = [...setsByWe.values()]
     .flat()
     .filter((s) => !s.isWarmup)
@@ -258,7 +268,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
           setTitleDraft(session.title ?? '');
           setTitleEditing(true);
         }}
-        sub={`${formatTime(session.startedAt)} 开始 · ${formatDuration(now - session.startedAt)} · ${totalSets} 组`}
+        sub={`${formatTime(session.startedAt)} 开始 · ${formatDuration(now - session.startedAt)} · ${workingTotal} 组`}
         onBack={() => nav.back()}
         actions={
           <button
@@ -489,7 +499,9 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
           message={
             totalSets === 0
               ? '这次训练一组都还没记录，确定要结束吗？'
-              : `本次共记录 ${totalSets} 组。结束后仍可在「历史」里查看和修改。`
+              : `本次共记录 ${workingTotal} 组${
+                  warmupTotal > 0 ? `（另有 ${warmupTotal} 组热身不计入）` : ''
+                }。结束后仍可在「历史」里查看和修改。`
           }
           confirmLabel="完成"
           onConfirm={() => {
