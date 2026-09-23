@@ -21,6 +21,7 @@ import { useWakeLock } from '../hooks/useWakeLock';
 import { useNav } from '../nav';
 import { formatClock, formatDuration, formatTime } from '../lib/date';
 import { computeRecord, detectPR, estimate1RM, roundTo, setVolume } from '../lib/calc';
+import { isNative } from '../lib/platform';
 
 /** 休息结束的提示音。iOS 上 navigator.vibrate 不可用，声音是唯一能穿透耳机/嘈杂环境的通道 */
 function beep() {
@@ -421,7 +422,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
             textAlign: 'center',
           }}
         >
-          记录会实时保存。即使 iPhone 锁屏或 Safari 被关闭，数据也不会丢，
+          记录会实时保存。即使 iPhone 锁屏或{isNative() ? ' app 被切到后台' : ' Safari 被关闭'}，数据也不会丢，
           <br />
           重新打开应用会提示你继续。
           {totalVolumeKg > 0 && (

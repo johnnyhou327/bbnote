@@ -6,6 +6,7 @@ import { useNow } from '../hooks/useNow';
 import { useNav } from '../nav';
 import { formatDuration, formatTime } from '../lib/date';
 import { totalVolume, workingSets } from '../lib/calc';
+import { isNative } from '../lib/platform';
 
 const BACKUP_INTERVAL_MS = 7 * 86_400_000;
 
@@ -54,7 +55,9 @@ export function WorkoutScreen() {
               <div className="banner__title">
                 {settings?.lastBackupAt ? '该备份了' : '还没有备份过'}
               </div>
-              数据只存在这台手机上。iOS 会在长期不打开后清除本地数据，请到设置里导出备份。
+              {isNative()
+                ? '数据只存在这台设备上，删除 app 就会一起没了。请到设置里导出备份。'
+                : '数据只存在这台手机上。iOS 会在长期不打开后清除本地数据，请到设置里导出备份。'}
             </div>
             <button className="btn btn--ghost" onClick={() => nav.push({ name: 'settings' })}>
               去备份

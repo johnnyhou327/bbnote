@@ -5,6 +5,7 @@ import { ConfirmSheet, Header } from '../components/ui';
 import { useSettings } from '../hooks/useData';
 import { useNav } from '../nav';
 import { humanDay } from '../lib/date';
+import { isNative } from '../lib/platform';
 
 /** 是否以主屏幕 App 的形式运行。这直接决定了数据会不会被 Safari 清掉 */
 function useStandalone(): boolean {
@@ -18,6 +19,65 @@ function useStandalone(): boolean {
   return standalone;
 }
 
+/**
+ * 原生下的导出：写进 app 的 Documents，再交给系统分享面板。
+ *
+ * 插件一律动态 import。SettingsScreen 会被 scripts/render.tsx（Node + jsdom）
+ * 加载，静态引入插件会让那个 harness 一启动就求值 @capacitor/filesystem。
+ *
+ * 落点选 Documents 而不是 Cache：Cache 会被 iOS 在存储紧张时回收，那不是备份
+ * 该待的地方。Documents 在开了 UIFileSharingEnabled 之后会直接出现在「文件」
+ * app 里，不走分享面板也能自己拖走。
+ */
+async function exportBackupNative(filename: string, json: string): Promise<void> {
+  const { Filesystem, Directory, Encoding } = await import('@capacitor/filesystem');
+  const { Share } = await import('@capacitor/share');
+
+  const { uri } = await Filesystem.writeFile({
+    path: filename,
+    data: json,
+    directory: Directory.Documents,
+    encoding: Encoding.UTF8,
+  });
+
+  // 写成功之后的分享只是加分项：用户取消不该报错，而且此时文件已经落盘、
+  // 「文件」app 里看得到，确实没什么可报的。写失败才会走到外层 catch
+  try {
+    await Share.share({ files: [uri], title: 'bbnote 备份', dialogTitle: '导出 bbnote 备份' });
+  } catch {
+    // 忽略：备份已经写好了
+  }
+}
+
+/**
+ * 网页下的导出，保持原样。
+ *
+ * 注意这套在 Capacitor 的 WKWebView 里是**坏的**：canShare({files}) 通常为
+ * false、`<a download>` 不被支持 —— 于是它什么都不做，而调用方照样显示
+ * 「备份已导出」。所以原生分支必须走上面那条，不能靠这条兜底。
+ */
+async function exportBackupWeb(filename: string, json: string): Promise<void> {
+  const file = new File([json], filename, { type: 'application/json' });
+
+  // iOS 上优先走分享面板：可以直接「存储到文件」放进 iCloud Drive。
+  // 直接下载在 iOS Safari 上会落到下载目录，用户不容易找到
+  const navShare = navigator as Navigator & {
+    canShare?: (d: { files: File[] }) => boolean;
+    share?: (d: { files: File[]; title?: string }) => Promise<void>;
+  };
+  if (navShare.canShare?.({ files: [file] }) && navShare.share) {
+    await navShare.share({ files: [file], title: 'bbnote 备份' });
+    return;
+  }
+
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 interface StorageInfo {
   usage?: number;
   quota?: number;
@@ -27,6 +87,7 @@ export function SettingsScreen() {
   const nav = useNav();
   const settings = useSettings();
   const standalone = useStandalone();
+  const native = isNative();
   const [storage, setStorage] = useState<StorageInfo>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
@@ -56,23 +117,11 @@ export function SettingsScreen() {
       const json = JSON.stringify(backup, null, 2);
       const stamp = new Date().toISOString().slice(0, 10);
       const filename = `bbnote-backup-${stamp}.json`;
-      const file = new File([json], filename, { type: 'application/json' });
 
-      // iOS 上优先走分享面板：可以直接「存储到文件」放进 iCloud Drive。
-      // 直接下载在 iOS Safari 上会落到下载目录，用户不容易找到
-      const navShare = navigator as Navigator & {
-        canShare?: (d: { files: File[] }) => boolean;
-        share?: (d: { files: File[]; title?: string }) => Promise<void>;
-      };
-      if (navShare.canShare?.({ files: [file] }) && navShare.share) {
-        await navShare.share({ files: [file], title: 'bbnote 备份' });
+      if (isNative()) {
+        await exportBackupNative(filename, json);
       } else {
-        const url = URL.createObjectURL(file);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        a.click();
-        URL.revokeObjectURL(url);
+        await exportBackupWeb(filename, json);
       }
 
       await updateSettings({ lastBackupAt: Date.now() });
@@ -106,7 +155,10 @@ export function SettingsScreen() {
     <>
       <Header title="设置" onBack={() => nav.back()} />
       <div className="screen">
-        {!standalone && (
+        {/* 原生 app 里这条整段不渲染。WKWebView 里 matchMedia('(display-mode:
+            standalone)') 与 navigator.standalone 都是 false，不特判的话，一个
+            已经装在主屏幕上的 app 会叫用户去「添加到主屏幕」。 */}
+        {!native && !standalone && (
           <div className="banner banner--warn">
             <span style={{ fontSize: 17 }}>📲</span>
             <div className="banner__body">
@@ -187,7 +239,11 @@ export function SettingsScreen() {
           <div style={{ fontSize: 13, lineHeight: 1.65, color: 'var(--text-dim)' }}>
             数据只存在这台手机上，没有上传到任何服务器。
             开启 AI 助手后，你选择发送的数据会直接发给模型服务商。
-            但 iOS 会在长期不打开后清除网站数据，所以请定期导出备份。
+            {/* 这条备份提醒在两种平台下成立的理由不同：网页版是怕 Safari 清数据，
+                原生版是怕卸载 app（以及免费签名 7 天到期后重装）。提醒本身都要有 */}
+            {native
+              ? '但数据只在这一台设备上，删除 app 就会一起没了，所以请定期导出备份。'
+              : '但 iOS 会在长期不打开后清除网站数据，所以请定期导出备份。'}
             <br />
             <br />
             上次备份：

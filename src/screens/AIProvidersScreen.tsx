@@ -18,8 +18,30 @@ import {
   type LLMConfig,
   type ProviderPreset,
 } from '../lib/llm';
+import { isNative } from '../lib/platform';
 
 const PROTOCOLS: LLMProtocol[] = ['openai', 'anthropic'];
+
+/**
+ * 私有网段的地址。判断依据对应 Info.plist 里 NSAllowsLocalNetworking 覆盖的范围：
+ * 私有网段、localhost、`.local`，以及不含点的裸主机名（那类名字只可能在本地解析）。
+ *
+ * 裸名字那一支不是凑数：normalizeBaseUrl 会把 `localhost:11434/v1` 补成 http，
+ * 用户填 `ollama:11434` 这种内网名也一样，它们恰恰是 ATS 例外放行的那一类。
+ */
+const LAN_ADDRESS =
+  /^(localhost$|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/;
+
+function isLanAddress(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    // 解析不出主机名（用户写了一半），不当作局域网 —— 宁可多提醒一句
+    return false;
+  }
+  return LAN_ADDRESS.test(host) || !host.includes('.');
+}
 
 interface Draft {
   label: string;
@@ -282,9 +304,21 @@ function ProviderSheet({
   };
 
   const url = fullUrl(cfgOf(draft));
-  // https 页面请求 http 地址会被浏览器直接拦掉（混合内容），而报错只有
-  // 一句「请求发不出去」。PWA 是 https，局域网里的 Ollama 是 http，必撞
-  const mixedContent = window.location.protocol === 'https:' && /^http:\/\//i.test(url);
+  const httpUrl = /^http:\/\//i.test(url);
+  // 判据要分平台，因为拦人的是两套完全不同的东西：
+  //
+  // 网页版拦的是「混合内容」—— https 页面请求 http 地址会被浏览器直接掐掉，
+  // 报错只有干巴巴一句「请求发不出去」。PWA 是 https、局域网里的 Ollama 是
+  // http，必撞。
+  //
+  // 原生版拦人的是 ATS。capacitor://localhost 既不是 https 也不是 http，
+  // 所以照抄 location.protocol 的判据在原生下恒为 false（原先就是这个毛病，
+  // 只是恰好没暴露）。原生下改成看地址本身，并且只对 ATS 例外覆盖不到的地址
+  // 告警 —— 局域网地址已经由 Info.plist 的 NSAllowsLocalNetworking 放行了，
+  // 对它们告警等于凭空吓人。
+  const blockedUrl = isNative()
+    ? httpUrl && !isLanAddress(url)
+    : window.location.protocol === 'https:' && httpUrl;
   const canTest = draft.baseUrl.trim() !== '' && draft.model.trim() !== '';
 
   return (
@@ -454,12 +488,13 @@ function ProviderSheet({
           </div>
         </div>
 
-        {mixedContent && (
+        {blockedUrl && (
           <div className="banner banner--warn">
             <span>⚠️</span>
             <div className="banner__body">
-              当前页面是 https，浏览器会拦掉发往 http 地址的请求。本机的 Ollama / LM Studio 请改用
-              https 地址，或换一个能被 https 访问的地址。
+              {isNative()
+                ? 'iOS 默认不允许发出明文 http 请求。局域网内的地址已经放行，公网的 http 地址连不上 —— 请改用 https。'
+                : '当前页面是 https，浏览器会拦掉发往 http 地址的请求。本机的 Ollama / LM Studio 请改用 https 地址，或换一个能被 https 访问的地址。'}
             </div>
           </div>
         )}
@@ -467,7 +502,8 @@ function ProviderSheet({
         <div style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.7 }}>
           API Key 只保存在这台设备上，
           <span style={{ color: 'var(--text-dim)' }}>不会写进备份文件</span>
-          ，换手机后需要重新填写。密钥以明文存在浏览器本地数据库里，请不要在共用设备上填写。
+          ，换手机后需要重新填写。密钥以明文存在
+          {isNative() ? 'app 的本地数据库里' : '浏览器本地数据库里'}，请不要在共用设备上填写。
         </div>
 
         {existing && (
