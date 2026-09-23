@@ -59,9 +59,7 @@ export function ExercisesScreen() {
 
   const exercises = useLiveQuery(async () => {
     const all = (await db.exercises.toArray()).filter((e) => !e.deletedAt);
-    return all.sort(
-      (a, b) => a.muscleGroup.localeCompare(b.muscleGroup) || a.name.localeCompare(b.name, 'zh'),
-    );
+    return all.sort((a, b) => a.name.localeCompare(b.name, 'zh'));
   }, []);
 
   const { active, archived } = useMemo(() => {
@@ -72,15 +70,16 @@ export function ExercisesScreen() {
     };
   }, [exercises]);
 
-  const groups = useMemo(() => {
-    const map = new Map<MuscleGroup, Exercise[]>();
-    for (const e of active) {
-      const arr = map.get(e.muscleGroup) ?? [];
-      arr.push(e);
-      map.set(e.muscleGroup, arr);
-    }
-    return [...map.entries()];
-  }, [active]);
+  /** 按 MUSCLE_GROUPS 的顺序分组（胸背肩腿臀手臂核心有氧其他），与新建动作时的
+   *  肌群芯片同一套顺序。按 muscleGroup 的英文字面量排会得到「手臂、背、有氧、胸…」——
+   *  对中文用户来说那是随机顺序。组内的动作按中文名排 */
+  const groups = useMemo(
+    () =>
+      MUSCLE_GROUPS.map((g) => [g, active.filter((e) => e.muscleGroup === g)] as const).filter(
+        ([, list]) => list.length > 0,
+      ),
+    [active],
+  );
 
   return (
     <>
