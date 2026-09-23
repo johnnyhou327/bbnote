@@ -1149,6 +1149,64 @@ async function main() {
     }
   });
 
+  console.log('\n▸ 图表刻度');
+  await step('图表刻度', async () => {
+    // 直接渲染 BarChart 而不是点进「进步」页：这里要验的是刻度算法在**特定数据**
+    // 下的表现，而 1250/1800 这种峰值靠点界面是造不出来的
+    const { BarChart } = await import('../src/components/charts/BarChart');
+    const bars = (values: number[]) =>
+      values.map((value, i) => ({ key: `w${i}`, value, label: `w${i}` }));
+    const svgText = () =>
+      [...rootEl.querySelectorAll('svg text')].map((t) => t.textContent ?? '');
+
+    // 峰值 1800 会让刻度落在 0 / 500 / 1000 / 1500 / 2000。轴标签原来用
+    // Math.round(t / 1000)，1500 被写成「2k」，和 2000 那条线同名 ——
+    // 同一根轴上两个 2k，而 1500 的高度旁边写着 2000
+    await render(createElement(BarChart, { bars: bars([1800, 900, 640]), yUnit: 'kg' }));
+    const ticks = svgText();
+    check('y 轴刻度互不重名', new Set(ticks).size === ticks.length, `实际：${ticks.join(' / ')}`);
+    check('1500 老实写成 1.5k', ticks.includes('1.5k'), `实际：${ticks.join(' / ')}`);
+
+    // 一根柱子都没有值时（只练自重、或只记了热身），数值轴没有意义。原来会走到
+    // niceScale(0, 1) 的兜底，轴刻变成 0 / 0.3 / 0.5 / 0.8 / 1，单位还是 kg
+    await render(createElement(BarChart, { bars: bars([0, 0, 0]), yUnit: 'kg' }));
+    const zero = svgText();
+    check(
+      '全零时不画数值轴',
+      !zero.some((t) => t === '0.3' || t === '0.5' || t === '0.8'),
+      `实际：${zero.join(' / ')}`,
+    );
+    check(
+      '全零时给出解释',
+      zero.includes('这段时间没有可统计的容量'),
+      `实际：${zero.join(' / ')}`,
+    );
+
+    // 只有一个数据点（新用户第一次称重、只测过一次的化验项）时，首尾刻度是同一个
+    // 日期。原来两个标签都照印，左下一个「8/1」、右下一个「8/1」
+    const { LineChart } = await import('../src/components/charts/LineChart');
+    await render(
+      createElement(LineChart, {
+        series: [
+          {
+            key: 'w',
+            label: '体重',
+            color: '#3987e5',
+            points: [{ x: new Date('2026-08-01T00:00:00').getTime(), y: 71 }],
+          },
+        ],
+        formatX: () => '8/1',
+        formatTooltip: () => '8月1日',
+      }),
+    );
+    const onePoint = svgText();
+    check(
+      '只有一个数据点时日期只印一次',
+      onePoint.filter((t) => t === '8/1').length === 1,
+      `实际：${onePoint.join(' / ')}`,
+    );
+  });
+
   console.log('\n▸ 卸载');
   await act(async () => {
     root.unmount();

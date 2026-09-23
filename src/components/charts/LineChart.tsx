@@ -141,13 +141,35 @@ export function LineChart({
           </g>
         ))}
 
-        {/* x 轴只有首尾两个刻度。中间塞满日期在手机宽度上必然重叠成一团 */}
-        <text x={PAD.left} y={height - 6} fill={CHART.inkMuted} fontSize={10}>
-          {formatX(xMin)}
-        </text>
-        <text x={PAD.left + plotW} y={height - 6} textAnchor="end" fill={CHART.inkMuted} fontSize={10}>
-          {formatX(xMax)}
-        </text>
+        {/* x 轴只有首尾两个刻度。中间塞满日期在手机宽度上必然重叠成一团。
+            只有一个数据点时首尾是同一个日期，左右各印一遍就是同一个日期出现两次 ——
+            点落在正中，日期也该落在正中 */}
+        {xMax === xMin ? (
+          <text
+            x={PAD.left + plotW / 2}
+            y={height - 6}
+            textAnchor="middle"
+            fill={CHART.inkMuted}
+            fontSize={10}
+          >
+            {formatX(xMin)}
+          </text>
+        ) : (
+          <>
+            <text x={PAD.left} y={height - 6} fill={CHART.inkMuted} fontSize={10}>
+              {formatX(xMin)}
+            </text>
+            <text
+              x={PAD.left + plotW}
+              y={height - 6}
+              textAnchor="end"
+              fill={CHART.inkMuted}
+              fontSize={10}
+            >
+              {formatX(xMax)}
+            </text>
+          </>
+        )}
 
         {series.map((s) => {
           if (s.points.length === 0) return null;

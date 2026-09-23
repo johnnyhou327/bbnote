@@ -15,6 +15,17 @@ const MAX_BAR_W = 24;
 /** 相邻柱之间的空隙，用背景色留白分隔，而不是给柱子描边 */
 const GAP = 2;
 
+/**
+ * 轴刻度和柱子标签上的 k 缩写。
+ *
+ * **不能在这里四舍五入**：轴刻度的步长是 500 的时候会出现 1500 这样的刻度，
+ * `Math.round(1500/1000)` 写成「2k」，和它上面那条 2000 的网格线标签重名 ——
+ * 同一根轴上两个 2k。半 k 就得老实写成 1.5k
+ */
+function fmtK(v: number): string {
+  return v >= 1000 ? `${fmtTick(v / 1000)}k` : fmtTick(v);
+}
+
 /** 圆角只在数据端（顶部），基线一端保持方形 —— 柱子是从 0 长出来的，圆底会让它看起来悬空 */
 function barPath(x: number, y: number, w: number, h: number, r: number): string {
   const rr = Math.max(0, Math.min(r, w / 2, h));
@@ -65,11 +76,20 @@ export function BarChart({
   const barW = Math.max(3, Math.min(MAX_BAR_W, slot - GAP));
   const maxValue = Math.max(...bars.map((b) => b.value));
   const lastBar = bars[bars.length - 1];
+  /**
+   * 一根柱子都没有值时，数值轴没有意义。
+   *
+   * yScale 的兜底是 niceScale(0, 1)，于是轴刻会变成 0 / 0.3 / 0.5 / 0.8 / 1，
+   * 单位还写着 kg —— 而同一张卡片上的「本周容量」显示的是「—」。只练自重动作
+   * （重量记 0）或者只记了热身组的人，看到的就是这串 0.3kg
+   */
+  const allZero = maxValue <= 0;
 
   return (
     <div ref={ref} style={{ position: 'relative', width: '100%' }}>
       <svg width={width || 1} height={height} role="img" aria-label="柱状图" style={{ display: 'block' }}>
-        {yScale.ticks.map((t) => (
+        {/* 全零时只留基线和提示语，不画数值轴 */}
+        {(allZero ? [yScale.min] : yScale.ticks).map((t) => (
           <g key={t}>
             <line x1={PAD.left} x2={PAD.left + plotW} y1={sy(t)} y2={sy(t)} stroke={CHART.grid} strokeWidth={1} />
             <text
@@ -81,7 +101,7 @@ export function BarChart({
               fontSize={10}
               style={{ fontVariantNumeric: 'tabular-nums' }}
             >
-              {t >= 1000 ? `${Math.round(t / 1000)}k` : fmtTick(t)}
+              {fmtK(t)}
             </text>
           </g>
         ))}
@@ -128,7 +148,7 @@ export function BarChart({
             fontSize={10}
             fontWeight={650}
           >
-            {maxValue >= 1000 ? `${(maxValue / 1000).toFixed(1)}k` : fmtTick(maxValue)}
+            {fmtK(maxValue)}
           </text>
         )}
 
@@ -138,6 +158,19 @@ export function BarChart({
         {bars.length > 1 && (
           <text x={PAD.left + plotW} y={height - 6} textAnchor="end" fill={CHART.inkMuted} fontSize={10}>
             {lastBar?.label}
+          </text>
+        )}
+
+        {allZero && (
+          <text
+            x={PAD.left + plotW / 2}
+            y={PAD.top + plotH / 2}
+            textAnchor="middle"
+            dominantBaseline="middle"
+            fill={CHART.inkMuted}
+            fontSize={12}
+          >
+            这段时间没有可统计的容量
           </text>
         )}
       </svg>
