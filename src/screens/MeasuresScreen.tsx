@@ -27,7 +27,13 @@ const DECIMALS: number[] = [0, 1, 2];
 /** 分项数选项直接由上限推出，不另写一份常量，免得两处慢慢对不上 */
 const COMPONENT_COUNTS = Array.from({ length: MAX_COMPONENTS }, (_, i) => i + 1);
 
-/** 分项摘要，如「左手 / 右手 · kg」。单值指标只显示单位 */
+/**
+ * 分项摘要，如「左手 / 右手 · kg」。单值指标只显示单位。
+ *
+ * 只在**还没有记录**时才显示。有值的时候，formatValues 的输出里已经带了分项名和
+ * 单位（「左手 46.0 · 右手 51.0 kg」），再拼一遍摘要就成了
+ * 「左手 46.0 · 右手 51.0 kg · 左手 / 右手 · kg」—— 单位写两遍，还把行尾挤成省略号
+ */
 function describe(type: MeasureType): string {
   const parts: string[] = [];
   if (type.components.length > 1) {
@@ -109,10 +115,7 @@ export function MeasureTypesScreen() {
               </span>
             )}
           </div>
-          <div className="row__sub">
-            {values ?? '还没有记录'}
-            {summary ? ` · ${summary}` : ''}
-          </div>
+          <div className="row__sub">{values ?? (summary ? `还没有记录 · ${summary}` : '还没有记录')}</div>
         </button>
         <button
           className="btn btn--ghost"
@@ -300,7 +303,9 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
                     <Stat
                       key={c.key}
                       label={componentLabel(type, c.key)}
-                      value={v !== null ? Number(v.toFixed(type.decimals)) : '—'}
+                      // 保留小数位，和下面历史记录里的写法一致。之前套了层 Number()，
+                      // 46.0 被读成 46 —— 同一屏上同一个数字两种写法
+                      value={v !== null ? v.toFixed(type.decimals) : '—'}
                       unit={v !== null && type.unit ? type.unit : undefined}
                     />
                   );
@@ -629,7 +634,9 @@ function MeasureTypeEditor({
             value={count}
             onChange={setCount}
             labels={Object.fromEntries(COMPONENT_COUNTS.map((n) => [n, `${n} 项`]))}
-            hint="一次测量必然同时得到的几个数值才算一项指标：握力是左右手两项，血压是收缩压、舒张压两项。腰围和胸围是两次量的，各自单独建。"
+            // 「项」在这个页面有两种意思（一项指标 / 一个分项），前半句说前者、
+            // 后半句说后者，读起来会打架。分项一律叫「分项」，指标一律叫「指标」
+            hint="一次测量必然同时得到的几个数值，才算一项指标。握力分左右手两个分项，血压分收缩压、舒张压两个分项。腰围和胸围是分两次量的，各自单独建。"
           />
 
           {multi && (

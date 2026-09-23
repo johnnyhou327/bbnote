@@ -4,6 +4,7 @@ import { Empty, Header } from '../components/ui';
 import { startSessionWithExercises } from '../db/repo';
 import { EQUIPMENT_LABEL, type ID } from '../db/types';
 import { useExercises, useLastSessionTemplate } from '../hooks/useData';
+import { humanDay } from '../lib/date';
 import { useNav } from '../nav';
 
 /**
@@ -65,8 +66,13 @@ export function SetupScreen() {
     nav.replace({ name: 'log', sessionId: result.session.id });
   };
 
+  // 上次训练没写标题时用「日期 · 几个动作」代替。原本这里会掉出「未命名训练」
+  // 这种内部占位词，摆在按钮上像是哪里出了错
   const templateLabel = template
-    ? `复制上次：${template.session.title || '未命名训练'}`
+    ? `复制上次：${
+        template.session.title ||
+        `${humanDay(template.session.startedAt)} · ${template.exerciseIds.length} 个动作`
+      }`
     : null;
 
   return (

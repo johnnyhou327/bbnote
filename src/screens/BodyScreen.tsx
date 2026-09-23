@@ -265,7 +265,8 @@ export function BodyScreen() {
                 <Stat
                   label="周均速率"
                   value={trend.perWeek !== undefined ? `${trend.perWeek >= 0 ? '+' : ''}${trend.perWeek.toFixed(2)}` : '—'}
-                  unit={trend.perWeek !== undefined ? 'kg' : undefined}
+                  // 这是「每周变化多少」，不是体重本身。写成 kg 会读成「一周里 -0.23kg 就是当前体重」
+                  unit={trend.perWeek !== undefined ? 'kg/周' : undefined}
                   tone={deltaTone(trend.perWeek)}
                 />
               </StatRow>
