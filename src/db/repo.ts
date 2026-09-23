@@ -766,10 +766,21 @@ export interface AIProviderInput {
 
 export async function listAIProviders(): Promise<AIProvider[]> {
   const all = (await db.aiProviders.toArray()).filter((p) => !p.deletedAt);
-  // 启用中的排最前，其余按创建时间。整表只有几行，读进内存再排
+  // 启用中的排最前，其余按创建时间。整表只有几行，读进内存再排。
+  //
+  // 末尾的 id 不能省。createdAt 是毫秒精度，而用户连着建两份配置基本都落在
+  // 同一毫秒里；打平之后 sort 会退回输入顺序，输入顺序是 toArray() 的主键
+  // 顺序 —— 也就是 UUID 的字典序，每次运行都不一样。deleteAIProvider 正是靠
+  // 这个顺序决定「启用标记交给谁」，于是同一个操作会时灵时不灵（实测约 10%
+  // 的运行里交给了另一份）。
+  //
+  // 换成 SQLite 之后同样要收口，但原因不同：ORDER BY createdAt 的平局由
+  // rowid 决定，那是插入顺序，跟这里的 UUID 顺序又不是一回事 —— 不收口的话
+  // 这次移植会静默改掉「标记交给谁」。
   return all.sort((a, b) => {
     if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
-    return a.createdAt - b.createdAt;
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 }
 

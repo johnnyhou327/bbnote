@@ -613,7 +613,16 @@ async function main() {
   // 点发送只会得到一句「没有启用中的配置」
   const afterDel = await listAIProviders();
   eq('删掉启用中的那份后仍然恰好一份启用中', afterDel.filter((x) => x.isActive).length, 1);
-  eq('启用标记交给了幸存者', afterDel.find((x) => x.isActive)?.id, p1.id);
+  // 绝不在这里写死 p1.id：交给 p1 还是 p2，取决于两者 createdAt 是否落在同一
+  // 毫秒，同一毫秒时由 id 收口 —— 而 id 是随机 UUID，写死必然偶发失败
+  // （实测 20 次里挂 2 次）。要守的性质是「交给了剩下的一份，而不是跟着被删的
+  // 那份一起消失」，两份里是哪一份并不重要
+  const heir = afterDel.find((x) => x.isActive);
+  check(
+    '启用标记交给了幸存者',
+    heir !== undefined && (heir.id === p1.id || heir.id === p2.id),
+    `实际 ${String(heir?.id)}`,
+  );
 
   await deleteAIProvider(p1.id);
   eq('删掉启用中的那份后标记再次转移', (await getActiveProvider())?.id, p2.id);
