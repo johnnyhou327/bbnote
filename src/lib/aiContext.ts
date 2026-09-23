@@ -1,0 +1,376 @@
+import type { AIMessage, DateStr, GoalMetric, MuscleGroup } from '../db/types';
+import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT, MUSCLE_GROUP_LABEL } from '../db/types';
+import type { ChatTurn } from './llm';
+
+/**
+ * 送给模型的「用户数据」文本。
+ *
+ * 分成「repo 采集、lib 格式化」两半，是为了让这里的每一行输出都能脱离
+ * Dexie 单测到字符级 —— 这段文本会被真的发出去，也是用户点「ⓘ」时看到的
+ * 东西，两者必须是同一份。
+ */
+
+/**
+ * 上下文里各段的条数上限。集中放在这里，好按实际效果调。
+ * repo 采集时按它取数，格式化时按它输出。
+ */
+export const AI_CONTEXT_LIMITS = {
+  weeks: 8,
+  weightLog: 8,
+  records: 8,
+  sessions: 6,
+  /** 一次训练的典型动作数是 4–6，取 6 是为了让常见训练完整呈现 */
+  exercisesPerSession: 6,
+  measures: 6,
+  /** 「其他指标」往回看的日历天数 */
+  measureDays: 90,
+};
+
+/**
+ * 「用户数据」段的硬上限。
+ *
+ * 不是洁癖：这一段会占掉每次请求的输入 token，而一次对话每轮都要重发。
+ * 没有上限的话，练了两年的库会长到几万字，用户每问一句都在为一份自己
+ * 没看过的报告付钱。
+ */
+export const MAX_CONTEXT_CHARS = 4000;
+
+/**
+ * 历史窗口。按条数和字符数双限，谁先到算谁。
+ * 只限条数，遇到几条超长的回复照样会撑爆；只限字符数，又会把很多条
+ * 短对话挤掉。两个都要有。
+ */
+export const MAX_HISTORY_TURNS = 20;
+export const MAX_HISTORY_CHARS = 8000;
+
+export interface AIContextSnapshot {
+  today: DateStr;
+  heightCm: number | null;
+  weight: { value: number; date: DateStr } | null;
+  bodyFat: { value: number; date: DateStr } | null;
+  /** 由身高和最新体重派生 */
+  bmi: number | null;
+  /** 近 28 天累计变化 */
+  weightDelta28Kg: number | null;
+  /** 近 28 天的周均速率 */
+  weightPerWeekKg: number | null;
+  weightLog: { date: DateStr; weightKg: number; bodyFatPct: number | null }[];
+  weeks: {
+    weekStart: DateStr;
+    sessionCount: number;
+    setCount: number;
+    volumeKg: number;
+    /**
+     * 各肌群的**组数**，按组数降序，只留大于零的。
+     * 不用容量：自重动作（引体、俯卧撑）容量恒为 0，只看容量会得出
+     * 「背练得少」的错误结论，组数才是跨动作可比的
+     */
+    byMuscle: [MuscleGroup, number][];
+  }[];
+  records: {
+    exerciseName: string;
+    /** 最重的那一组 */
+    maxWeightKg: number;
+    maxWeightReps: number;
+    maxWeightDate: DateStr;
+    bestE1RM: number | null;
+    workingSets: number;
+  }[];
+  sessions: {
+    date: DateStr;
+    title: string;
+    exercises: { name: string; setCount: number; topWeightKg: number; topReps: number }[];
+  }[];
+  measures: {
+    label: string;
+    unit: string;
+    decimals: number;
+    date: DateStr;
+    /** 分项。label 为空串表示单值指标，不显示分项名 */
+    parts: { label: string; value: number }[];
+  }[];
+  goals: {
+    title: string;
+    metric: GoalMetric;
+    /** 算不出来的目标（比如没绑动作的 1RM 目标）为 null */
+    current: number | null;
+    target: number;
+    targetDate: DateStr;
+    direction: 'increase' | 'decrease';
+  }[];
+  /** 库里累计完成的训练次数。「更早的还有 N 次未列出」要用 */
+  totalSessions: number;
+}
+
+/**
+ * 系统提示词。
+ *
+ * 每一条都对应一类真实的坏回答，不是客套话：第 1 条防编造历史成绩
+ * （模型看到「深蹲」两个字就会开始聊你「上个月的 140kg」，而库里没有），
+ * 第 3 条禁表格是因为手机上一张表会横向溢出、根本读不了。
+ */
+export function buildSystemPrompt(): string {
+  return [
+    '你是 bbnote 的训练助手，帮用户理解自己的训练与身体数据、给出可执行的训练建议。',
+    '',
+    '规则：',
+    '1. 只根据「用户数据」里给出的数字说话。数据里没有的，直接说没有记录，不要推测，更不要编造历史成绩。',
+    '2. 引用纪录、容量、体重时带上日期和单位，写清是哪个动作。',
+    '3. 用中文回答，简洁口语化，先给结论再给理由。不要用 Markdown 表格（手机上显示不下），列表最多 5 条。',
+    '4. 用户要训练计划时，先确认每周能练几天、有没有伤病，再给方案，不要一上来给一份 12 周的完整计划。',
+    '5. 你不是医生。涉及疼痛、伤病、用药、极端减重时，先建议就医或咨询专业人士，不给具体医疗方案。',
+    '6. 与训练无关的闲聊可以简短回应，然后拉回训练与身体数据。',
+  ].join('\n');
+}
+
+/**
+ * 把数据作为**一次性首条 user 消息**拼进去，而不是塞进 system：
+ * system 在各家协议里的位置和权限规则都不一样（Anthropic 是顶层字段，
+ * OpenAI 是 messages[0]），首条 user 消息则两边都吃。这段也不落库、
+ * 每轮重新生成 —— 所以模型每一轮看到的都是最新数据。
+ */
+export function buildFirstUserMessage(context: string): string {
+  return `[以下是用户的最新数据，每次对话都会重新生成]\n${context}\n[数据结束。下面是正常的对话]`;
+}
+
+interface ContextView {
+  exercisesPerSession: number;
+  records: number;
+  weightLog: number;
+  weeks: number;
+}
+
+/** 一位小数，去掉浮点尾巴 */
+function r1(v: number): string {
+  return String(Math.round(v * 10) / 10);
+}
+
+/** 带符号的小数，用于「+0.4」「-0.15」 */
+function signed(v: number, digits = 1): string {
+  const n = Math.round(v * 10 ** digits) / 10 ** digits;
+  return `${n >= 0 ? '+' : ''}${n.toFixed(digits)}`;
+}
+
+/** 千分位。容量动辄五位数，不分位读起来要一位一位数 */
+function group(n: number): string {
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/** '2026-09-20' → '09-20'。上下文里全是同年日期，年份是噪声 */
+function md(date: DateStr): string {
+  return date.length >= 10 ? date.slice(5) : date;
+}
+
+/** 被截断的小节要说明截掉了多少，否则模型会以为自己看到了全部 */
+function omitted(shown: number, total: number): string {
+  const n = total - shown;
+  return n > 0 ? `（已省略 ${n} 条）` : '';
+}
+
+/**
+ * 格式化。长度超出上限时按「最不重要先砍」逐条降级：
+ * 每场训练的动作数 → 个人纪录条数 → 体重记录条数 → 周数。
+ * 顺序是刻意的：动作明细只是佐证，而周训练量是「我最近练得够不够」的
+ * 主要依据，最后一个才动。
+ */
+export function formatAIContext(snap: AIContextSnapshot): string {
+  const view: ContextView = {
+    exercisesPerSession: AI_CONTEXT_LIMITS.exercisesPerSession,
+    records: snap.records.length,
+    weightLog: snap.weightLog.length,
+    weeks: snap.weeks.length,
+  };
+
+  let text = render(snap, view);
+
+  const steps: { key: keyof ContextView; floor: number }[] = [
+    { key: 'exercisesPerSession', floor: 1 },
+    { key: 'records', floor: 0 },
+    { key: 'weightLog', floor: 0 },
+    { key: 'weeks', floor: 0 },
+  ];
+  for (const { key, floor } of steps) {
+    while (text.length > MAX_CONTEXT_CHARS && view[key] > floor) {
+      view[key] -= 1;
+      text = render(snap, view);
+    }
+  }
+
+  // 兜底。照上面的降级顺序正常走不到这里（全砍到 0 只剩百来字），
+  // 但上限是硬保证，留一道保险比超长好
+  if (text.length > MAX_CONTEXT_CHARS) {
+    return `${text.slice(0, MAX_CONTEXT_CHARS)}\n（内容过长，已截断）`;
+  }
+  return text;
+}
+
+function render(snap: AIContextSnapshot, view: ContextView): string {
+  // 实际显示的条数。**不能写成 slice(-n)**：view 降到 0 时 slice(-0)
+  // 等价于 slice(0)，会把整段原样还回来，上限就形同虚设
+  const shownLog = Math.min(snap.weightLog.length, view.weightLog);
+  const shownWeeks = Math.min(snap.weeks.length, view.weeks);
+  const shownRecords = Math.min(snap.records.length, view.records);
+
+  const out: string[] = [];
+
+  // —— 今天 ——
+  out.push('## 今天', snap.today);
+
+  // —— 身体 ——
+  out.push('## 身体');
+  const body: string[] = [];
+  body.push(snap.heightCm ? `身高 ${r1(snap.heightCm)}cm` : '身高：没有记录');
+  body.push(
+    snap.weight ? `最新体重 ${r1(snap.weight.value)}kg（${md(snap.weight.date)}）` : '体重：没有记录',
+  );
+  if (snap.bodyFat) body.push(`体脂 ${r1(snap.bodyFat.value)}%（${md(snap.bodyFat.date)}）`);
+  if (snap.bmi) body.push(`BMI ${r1(snap.bmi)}`);
+  out.push(body.join('，'));
+  if (snap.weightDelta28Kg !== null && snap.weightPerWeekKg !== null) {
+    out.push(
+      `近 28 天体重：累计 ${signed(snap.weightDelta28Kg)}kg，平均每周 ${signed(snap.weightPerWeekKg, 2)}kg`,
+    );
+  } else if (snap.weight) {
+    out.push('近 28 天体重：记录不足两周，算不出趋势');
+  }
+
+  // —— 体重记录 ——
+  const log = snap.weightLog.slice(snap.weightLog.length - shownLog).reverse();
+  out.push(
+    `## 体重记录（最近 ${shownLog} 条，新→旧）${omitted(shownLog, snap.weightLog.length)}`,
+  );
+  if (shownLog === 0) {
+    out.push('（还没有任何体重记录）');
+  } else {
+    for (const w of log) {
+      const fat = w.bodyFatPct ? `，体脂 ${r1(w.bodyFatPct)}%` : '';
+      out.push(`${md(w.date)} ${r1(w.weightKg)}kg${fat}`);
+    }
+  }
+
+  // —— 训练量 ——
+  const weeks = snap.weeks.slice(snap.weeks.length - shownWeeks).reverse();
+  out.push(`## 训练量（按周，最近 ${shownWeeks} 周，新→旧）${omitted(shownWeeks, snap.weeks.length)}`);
+  if (shownWeeks === 0) {
+    out.push('（还没有任何训练记录）');
+  } else {
+    for (const w of weeks) {
+      const top = w.byMuscle.slice(0, 3).filter(([, v]) => v > 0);
+      // 占比按**组数**算，不按容量 —— 自重动作容量为 0，按容量算会把
+      // 「背练得不少」显示成「背 0%」
+      const share =
+        w.setCount > 0 && top.length > 0
+          ? `（${top.map(([g, v]) => `${MUSCLE_GROUP_LABEL[g]} ${Math.round((v / w.setCount) * 100)}%`).join(' ')}）`
+          : '';
+      out.push(
+        `${md(w.weekStart)} 那周：${w.sessionCount} 次训练，${w.setCount} 组，容量 ${group(w.volumeKg)}kg${share}`,
+      );
+    }
+  }
+
+  // —— 个人纪录 ——
+  const records = snap.records.slice(0, shownRecords);
+  out.push(
+    `## 个人纪录（按累计组数取前 ${shownRecords} 个动作）${omitted(shownRecords, snap.records.length)}`,
+  );
+  if (shownRecords === 0) {
+    out.push('（还没有任何训练记录）');
+  } else {
+    for (const p of records) {
+      const e1rm = p.bestE1RM ? `，估算 1RM ${r1(p.bestE1RM)}kg` : '';
+      out.push(
+        `${p.exerciseName}：最重 ${r1(p.maxWeightKg)}kg×${p.maxWeightReps}（${md(p.maxWeightDate)}）${e1rm}，累计 ${p.workingSets} 组`,
+      );
+    }
+  }
+
+  // —— 最近几次训练 ——
+  out.push(`## 最近 ${snap.sessions.length} 次训练（新→旧）`);
+  if (snap.sessions.length === 0) {
+    out.push('（还没有任何训练记录）');
+  } else {
+    for (const s of snap.sessions) {
+      const name = s.title.trim() === '' ? '训练' : s.title;
+      const ex = s.exercises.slice(0, view.exercisesPerSession);
+      const detail =
+        ex.length === 0
+          ? '没有记录动作'
+          : `${ex.map((e) => `${e.name} ${e.setCount}组 ${r1(e.topWeightKg)}kg×${e.topReps}`).join('，')}${omitted(ex.length, s.exercises.length)}`;
+      out.push(`${md(s.date)} ${name}：${detail}`);
+    }
+  }
+
+  // —— 其他指标 ——
+  out.push('## 其他指标（近 90 天）');
+  if (snap.measures.length === 0) {
+    out.push('（还没有记录任何身体指标）');
+  } else {
+    for (const m of snap.measures) {
+      const parts = m.parts
+        .map((p) =>
+          p.label === '' ? p.value.toFixed(m.decimals) : `${p.label} ${p.value.toFixed(m.decimals)}`,
+        )
+        .join(' / ');
+      const unit = m.unit ? ` ${m.unit}` : '';
+      out.push(`${m.label}：${parts}${unit}（${md(m.date)}）`);
+    }
+  }
+
+  // —— 目标 ——
+  out.push('## 目标');
+  if (snap.goals.length === 0) {
+    out.push('（还没有设定目标）');
+  } else {
+    for (const g of snap.goals) {
+      const unit = GOAL_METRIC_UNIT[g.metric];
+      const cur = g.current === null ? '当前值未知' : `当前 ${r1(g.current)}${unit}`;
+      const gap = g.current === null ? '' : `，还差 ${r1(Math.abs(g.target - g.current))}${unit}`;
+      out.push(
+        `${g.title}（${GOAL_METRIC_LABEL[g.metric]}，${g.direction === 'increase' ? '往上' : '往下'}）：${cur} → ${g.target}${unit}${gap}，截止 ${g.targetDate}`,
+      );
+    }
+  }
+
+  // —— 说明 ——
+  // 这一段是防幻觉的关键：明确告诉模型它没看到什么。少了它，
+  // 模型会把「没列出来」当成「没有」，直接回一句「你没有更早的训练记录」
+  out.push('## 说明');
+  out.push(
+    `以上是用户最近的数据，不是全部。为控制长度，训练量只列最近 ${shownWeeks} 周、` +
+      `训练只列最近 ${snap.sessions.length} 次、体重只列最近 ${shownLog} 条。`,
+  );
+  const hiddenSessions = snap.totalSessions - snap.sessions.length;
+  if (hiddenSessions > 0) {
+    out.push(`更早的还有 ${hiddenSessions} 次训练没有列出。需要时问用户，不要凭空推测。`);
+  }
+  out.push('用户数据里没有的（睡眠、饮食、伤病、日常活动量），你并不知道，需要时直接问用户。');
+
+  return out.join('\n');
+}
+
+/**
+ * 把已落库的消息整理成发给模型的历史。
+ *
+ * 丢掉**内容为空**的消息：那是我们自己造的出错占位，模型不该看到。
+ * 被停止但有内容的照常发 —— 用户确实在屏幕上看到了那段文字，
+ * 模型不接着它说反而会让下一轮答非所问。
+ *
+ * 从最新往回取，直到条数或字符数到顶。第一条无论多长都保留，
+ * 不然刚发的那句话可能被它自己挤掉。
+ */
+export function buildTurns(messages: AIMessage[]): ChatTurn[] {
+  const usable = messages.filter((m) => m.content.trim() !== '');
+  const picked: ChatTurn[] = [];
+  let chars = 0;
+
+  for (let i = usable.length - 1; i >= 0; i -= 1) {
+    const m = usable[i];
+    if (!m) continue;
+    if (picked.length >= MAX_HISTORY_TURNS) break;
+    if (chars + m.content.length > MAX_HISTORY_CHARS && picked.length > 0) break;
+    picked.push({ role: m.role, content: m.content });
+    chars += m.content.length;
+  }
+
+  return picked.reverse();
+}

@@ -1,0 +1,960 @@
+/**
+ * 界面挂载测试：在 jsdom 里真正把 App 挂载起来，再把每个界面都点一遍。
+ *
+ * 存在的理由：TypeScript 编译通过、数据层测试通过，都不能说明界面不会白屏。
+ * 一个 undefined 的属性访问就能让整个应用在真机上变成一片黑 —— 而那是最难
+ * 远程排查的故障。这里让它在 Node 里先崩一次。
+ */
+import 'fake-indexeddb/auto';
+import { JSDOM } from 'jsdom';
+
+// ── 搭 jsdom 环境 ────────────────────────────────────────
+const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+  url: 'http://localhost/',
+  pretendToBeVisual: true,
+});
+
+const g = globalThis as unknown as Record<string, unknown>;
+
+/**
+ * Node 把 window/navigator 这类名字定义成了只有 getter 的访问器，
+ * 直接赋值会抛 TypeError，必须走 defineProperty
+ */
+function setGlobal(name: string, value: unknown) {
+  Object.defineProperty(g, name, { value, writable: true, configurable: true });
+}
+
+setGlobal('window', dom.window);
+setGlobal('document', dom.window.document);
+setGlobal('navigator', dom.window.navigator);
+setGlobal('HTMLElement', dom.window.HTMLElement);
+setGlobal('Element', dom.window.Element);
+setGlobal('Node', dom.window.Node);
+setGlobal('Event', dom.window.Event);
+setGlobal('CustomEvent', dom.window.CustomEvent);
+setGlobal('getComputedStyle', dom.window.getComputedStyle);
+setGlobal('requestAnimationFrame', (cb: (t: number) => void) => setTimeout(() => cb(Date.now()), 0));
+setGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+// React 靠这个标志决定 act() 是否需要模拟批处理，不设会让每个状态更新都打警告
+g.IS_REACT_ACT_ENVIRONMENT = true;
+
+/**
+ * 真的 fetch 先留一份。AI 那一段要用桩替换掉它，段末必须换回来，
+ * 否则后面每个步骤都在打桩的空气上跑。
+ */
+const realFetch = g.fetch as typeof fetch | undefined;
+
+// jsdom 没有实现这几个，但界面用到了。补的是「浏览器能力」而不是「本项目代码」，
+// 不会掩盖真实缺陷；反过来，缺了它们测试会因为环境而红，那更糟
+class RO {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+setGlobal('ResizeObserver', RO);
+(dom.window as unknown as Record<string, unknown>).ResizeObserver = RO;
+
+const matchMedia = (query: string) => ({
+  matches: false,
+  media: query,
+  onchange: null,
+  addListener: () => {},
+  removeListener: () => {},
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  dispatchEvent: () => false,
+});
+(dom.window as unknown as Record<string, unknown>).matchMedia = matchMedia;
+setGlobal('matchMedia', matchMedia);
+
+// ── 导入应用（必须在环境就绪之后） ────────────────────────
+const { createRoot } = await import('react-dom/client');
+const { createElement, act } = await import('react');
+const { default: App } = await import('../src/App');
+const {
+  bootstrap,
+  startSession,
+  addWorkoutExercise,
+  addSet,
+  getActiveSession,
+  upsertBodyMetric,
+  createGoal,
+  listBodyMetrics,
+  listExercises,
+  listMeasures,
+  appendAIMessage,
+  createAIProvider,
+  createAIThread,
+  deleteAIProvider,
+  listAIMessages,
+  setActiveProvider,
+} = await import('../src/db/repo');
+const { db } = await import('../src/db/db');
+const { todayStr } = await import('../src/lib/date');
+
+let passed = 0;
+let failed = 0;
+const errors: string[] = [];
+
+function check(name: string, cond: boolean, detail?: string) {
+  if (cond) {
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } else {
+    failed++;
+    console.error(`  ✗ ${name}${detail ? ` — ${detail}` : ''}`);
+  }
+}
+
+/** 值相等断言。和 smoke.ts 同名同义，省得在两处各写一遍字符串拼接 */
+function eq(name: string, actual: unknown, expected: unknown) {
+  check(name, Object.is(actual, expected), `期望 ${String(expected)}，实际 ${String(actual)}`);
+}
+
+// React 会把渲染期的异常打到这里，这正是我们要抓的白屏来源
+const originalError = console.error;
+console.error = (...args: unknown[]) => {
+  const text = args.map(String).join(' ');
+  if (/not wrapped in act|deprecated|ReactDOMTestUtils/i.test(text)) return;
+  // 我自己 check() 失败也是走 console.error 打印的，别把它当成应用的错误，
+  // 否则一条断言失败会连带报出「控制台有渲染错误」，掩盖真正的信号
+  if (/^\s*✗/.test(text)) {
+    originalError(...args);
+    return;
+  }
+  errors.push(text);
+  originalError(...args);
+};
+
+const rootEl = dom.window.document.getElementById('root')!;
+const root = createRoot(rootEl);
+
+/** React 的并发渲染要包在 act 里才会同步跑完 */
+async function render(node: ReturnType<typeof createElement>) {
+  await act(async () => {
+    root.render(node);
+  });
+  await settle(60);
+}
+
+/** 让 Dexie 的异步查询和 useLiveQuery 的微任务跑完 */
+async function settle(ms = 25) {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, ms));
+  });
+}
+
+/**
+ * 轮询等条件成立，而不是睡固定的一段时间。
+ *
+ * 「点开始训练 → 事务写入 → 重新查询 → 重渲染」这条链上，fake-indexeddb 的每一次
+ * 读写都是一个独立的宏任务，事务里好几个往返加起来会超过 25ms。把 settle 统一调大会
+ * 让整套测试变慢，而且仍然只是在赌一个更大的数字 —— 睡多久都不如轮询到条件真成立。
+ */
+async function waitFor(cond: () => boolean, timeoutMs = 3000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (cond()) return true;
+    if (Date.now() > deadline) return false;
+    await settle(15);
+  }
+}
+
+/** 同上，但条件本身是异步的（比如「库里现在有几条」） */
+async function waitForAsync(cond: () => Promise<boolean>, timeoutMs = 3000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await cond()) return true;
+    if (Date.now() > deadline) return false;
+    await settle(25);
+  }
+}
+
+/*
+ * ── 网络桩 ───────────────────────────────────────────────
+ * 聊天是这套代码里唯一会出网的地方。测试绝不允许真的出网：
+ * 慢、不稳、还会把请求发到用户填的真实服务商那里去。
+ * 桩替换的是「浏览器能力」而不是本项目代码，和上面补 ResizeObserver 一个道理。
+ */
+type FetchHandler = (
+  url: string,
+  init: { headers: Record<string, string>; body: string },
+) => Promise<Response>;
+
+let fetchHandler: FetchHandler | null = null;
+
+function stubFetch(handler: FetchHandler) {
+  fetchHandler = handler;
+  setGlobal('fetch', (input: unknown, init?: { headers?: unknown; body?: unknown }) =>
+    fetchHandler!(String(input), {
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      body: String(init?.body ?? ''),
+    }),
+  );
+}
+
+function restoreFetch() {
+  fetchHandler = null;
+  setGlobal('fetch', realFetch);
+}
+
+function text(): string {
+  return (rootEl.textContent ?? '').replace(/\s+/g, ' ');
+}
+
+function has(s: string): boolean {
+  return text().includes(s);
+}
+
+/**
+ * 精确读当前屏幕的表头标题。
+ * 「现在在哪一屏」必须用这个判断：整页文本包含匹配会被别的屏上的同名文字骗到
+ * —— 训练标签页的快捷入口里就有一行叫「动作库」。
+ */
+function headerTitle(): string {
+  return (rootEl.querySelector('.header__title')?.textContent ?? '').replace(/\s+/g, '').trim();
+}
+
+/** 已记录的组行数。用于验证「加了一组」这类计数断言，而不是看某个文案在不在 */
+function setRowCount(): number {
+  return [...rootEl.querySelectorAll('button')].filter((n) =>
+    /\d+(?:\.\d+)?kg × \d+/.test(n.textContent ?? ''),
+  ).length;
+}
+
+/** 按可见文字点按钮 */
+async function click(label: string) {
+  const norm = (s: string) => s.replace(/\s+/g, '');
+  const nodes = [...rootEl.querySelectorAll('button, .row, .tabbar__item')];
+  const target = nodes.find((n) => norm(n.textContent ?? '').includes(norm(label)));
+  if (!target) throw new Error(`找不到可点击元素：${label}`);
+  await act(async () => {
+    (target as HTMLElement).click();
+  });
+  await settle();
+}
+
+/**
+ * 精确点底部标签。
+ * 不能用文字包含匹配 —— 「继续训练」里也有「训练」两个字，
+ * 那样会在训练页上误点按钮，测试就测了别的东西
+ */
+async function clickTab(label: string) {
+  const items = [...rootEl.querySelectorAll('.tabbar__item')];
+  const target = items.find((n) => (n.textContent ?? '').trim() === label);
+  if (!target) throw new Error(`找不到标签页：${label}`);
+  await act(async () => {
+    (target as HTMLElement).click();
+  });
+  await settle();
+}
+
+/**
+ * 点弹出层里的动作条目，按条目名做**精确等值**比对。
+ *
+ * 不能复用 click()：它扫全页、且只做子串匹配 —— 背后那张页面上的同名文字会先被命中，
+ * 而「上斜杠铃卧推」里又恰好含有「杠铃卧推」
+ */
+async function clickDialogRow(exactName: string) {
+  const dialog = rootEl.querySelector('[role="dialog"]');
+  if (!dialog) throw new Error(`当前没有弹出层，点不到：${exactName}`);
+  const row = [...dialog.querySelectorAll('.row')].find(
+    (n) => (n.querySelector('.row__title')?.textContent ?? '').trim() === exactName,
+  );
+  if (!row) throw new Error(`弹出层里找不到动作：${exactName}`);
+  await act(async () => {
+    (row as HTMLElement).click();
+  });
+  await settle();
+}
+
+/**
+ * 往受控输入框里打字。
+ *
+ * 直接 `input.value = x` 是不行的：React 会给节点装一个 instance 级的 value 存取器，
+ * 顺手记下「我上次设进去的值」，再收到内容相同的 input 事件就当没发生过、直接丢弃。
+ * 绕过它的办法是从 HTMLInputElement.prototype 上取原始 setter —— 这样 React 的
+ * 记录停在旧值，事件就不再被判为重复，onChange 才会真的跑。
+ */
+async function typeInto(ariaLabel: string, value: string) {
+  const el = rootEl.querySelector(`input[aria-label="${ariaLabel}"]`);
+  if (!el) throw new Error(`找不到输入框：${ariaLabel}`);
+  const setter = Object.getOwnPropertyDescriptor(
+    dom.window.HTMLInputElement.prototype,
+    'value',
+  )!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+  await settle();
+}
+
+/**
+ * 往受控的**多行**输入框里打字。
+ *
+ * 不能复用 typeInto：它从 HTMLInputElement.prototype 上取原始 setter，
+ * 而 textarea 的 setter 在 HTMLTextAreaElement.prototype 上 —— 拿错了
+ * 描述符会直接取到 undefined 抛错，或者更糟：赋值成功但 React 收不到。
+ */
+async function typeIntoTextarea(ariaLabel: string, value: string) {
+  const el = rootEl.querySelector(`textarea[aria-label="${ariaLabel}"]`);
+  if (!el) throw new Error(`找不到多行输入框：${ariaLabel}`);
+  const setter = Object.getOwnPropertyDescriptor(
+    dom.window.HTMLTextAreaElement.prototype,
+    'value',
+  )!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+  await settle();
+}
+
+/** 按**精确等值**点按钮。身体页上「记录」「体重记录」这类词到处都是，子串匹配会点错 */
+async function clickExactButton(label: string) {
+  const btn = [...rootEl.querySelectorAll('button')].find(
+    (b) => (b.textContent ?? '').trim() === label,
+  );
+  if (!btn) throw new Error(`找不到按钮：${label}`);
+  await act(async () => {
+    btn.click();
+  });
+  await settle();
+}
+
+/**
+ * 按 aria-label 精确点元素。
+ * 列表行的 aria-label（「查看 最大握力」）和它的可见文字（一长串数值）不是一回事，
+ * 按文字找不着它
+ */
+async function clickAria(ariaLabel: string) {
+  const el = rootEl.querySelector(`[aria-label="${ariaLabel}"]`);
+  if (!el) throw new Error(`找不到 aria-label：${ariaLabel}`);
+  await act(async () => {
+    (el as HTMLElement).click();
+  });
+  await settle();
+}
+
+/** 点某个列表行尾部的按钮。行与按钮的对应关系只能从行内文字认，不能按序号猜 */
+async function clickRowAction(rowTitle: string, btnLabel: string) {
+  const row = [...rootEl.querySelectorAll('.row')].find(
+    (n) => (n.querySelector('.row__title')?.textContent ?? '').trim() === rowTitle,
+  );
+  if (!row) throw new Error(`找不到列表行：${rowTitle}`);
+  const btn = [...row.querySelectorAll('button')].find(
+    (b) => (b.textContent ?? '').trim() === btnLabel,
+  );
+  if (!btn) {
+    throw new Error(`「${rowTitle}」这一行里找不到按钮：${btnLabel}`);
+  }
+  await act(async () => {
+    btn.click();
+  });
+  await settle();
+}
+
+/** 点弹出层里的按钮。同样必须精确比对，记录页表头就有一个叫「完成」的按钮 */
+async function clickDialogButton(exactLabel: string) {
+  const dialog = rootEl.querySelector('[role="dialog"]');
+  if (!dialog) throw new Error(`当前没有弹出层，点不到：${exactLabel}`);
+  const btn = [...dialog.querySelectorAll('button')].find(
+    (n) => (n.textContent ?? '').trim() === exactLabel,
+  );
+  if (!btn) throw new Error(`弹出层里找不到按钮：${exactLabel}`);
+  await act(async () => {
+    (btn as HTMLElement).click();
+  });
+  await settle();
+}
+
+/** 弹出层是否还开着 */
+function dialogOpen(): boolean {
+  return rootEl.querySelector('[role="dialog"]') !== null;
+}
+
+/**
+ * 把一步操作包起来。某个界面渲染崩了的时候，我们要的是「哪个界面、什么错」，
+ * 而不是在第一个异常上中断、让后面几个界面有没有问题变成未知。
+ * 抛出的异常一律记成一条失败断言 —— 所以吞掉异常不会让测试假通过。
+ */
+async function step(label: string, fn: () => Promise<void>): Promise<boolean> {
+  try {
+    await fn();
+    return true;
+  } catch (e) {
+    check(`${label}（渲染异常）`, false, (e as Error).message);
+    return false;
+  }
+}
+
+async function main() {
+  console.log('\n▸ 初始数据准备');
+  await bootstrap();
+  const exs = await listExercises();
+  const squat = exs.find((e) => e.name === '杠铃深蹲')!;
+  const bench = exs.find((e) => e.name === '杠铃卧推')!;
+
+  // 造一批数据，让各个界面都有东西可渲染。
+  // 空库只能测到空状态分支，真正容易出问题的是有数据时的布局和计算
+  const s1 = await startSession('腿日 A');
+  const we1 = await addWorkoutExercise(s1.id, squat.id);
+  await addSet({ workoutExerciseId: we1.id, sessionId: s1.id, exerciseId: squat.id, weightKg: 100, reps: 5 });
+  await addSet({ workoutExerciseId: we1.id, sessionId: s1.id, exerciseId: squat.id, weightKg: 110, reps: 3, rir: 1 });
+  const we2 = await addWorkoutExercise(s1.id, bench.id);
+  await addSet({ workoutExerciseId: we2.id, sessionId: s1.id, exerciseId: bench.id, weightKg: 80, reps: 8 });
+  await upsertBodyMetric('2026-09-01', { weightKg: 70, bodyFatPct: 18 });
+  await upsertBodyMetric('2026-09-10', { weightKg: 70.6, bodyFatPct: 17.5 });
+  await upsertBodyMetric('2026-09-20', { weightKg: 71.2, bodyFatPct: 17 });
+  await createGoal({
+    title: '增重到 73kg', metric: 'weight', exerciseId: null,
+    startValue: 70, targetValue: 73,
+    startDate: '2026-09-01', targetDate: '2026-12-01',
+    direction: 'increase', status: 'active',
+  });
+  check(`测试数据已就绪（${exs.length} 个动作）`, exs.length > 40);
+
+  console.log('\n▸ 首屏挂载');
+  await step('首屏挂载', async () => {
+    await render(createElement(App));
+    check('挂载后根节点有内容', (rootEl.textContent ?? '').trim().length > 0, '疑似白屏');
+    check(
+      '渲染了六个标签页',
+      ['训练', '历史', '进步', '身体', '目标', 'AI'].every((t) => has(t)),
+    );
+    check('进行中的训练被识别出来', has('继续训练'));
+    check('首页统计有本周组数', has('总组数'));
+  });
+
+  console.log('\n▸ 训练记录页');
+  let names: string[] = [];
+  await step('训练记录页', async () => {
+    await click('继续训练');
+    check('进入记录页', has('杠铃深蹲'));
+    check('逐组显示重量×次数', has('100kg × 5'));
+    check('显示动作 PB 徽标', has('PB 110kg'));
+    check('显示 RIR', has('RIR 1'));
+    check('高重量组标了破纪录', has('重量PB'));
+
+    const before = setRowCount();
+    check(`读到了 ${before} 组`, before === 3);
+    await click('＋ 添加一组');
+    check(
+      '点「添加一组」后组数 +1',
+      setRowCount() === before + 1,
+      `加之前 ${before}，加之后 ${setRowCount()}`,
+    );
+
+    await click('添加动作');
+    // 断言要限定在弹出层内部 —— 背后的记录页也写着「杠铃深蹲」，
+    // 不限定范围的话这条断言永远为真，等于没测
+    const dialog = rootEl.querySelector('[role="dialog"]');
+    const dlgText = dialog?.textContent ?? '';
+    // 用条目名精确比对，不用文本包含：「上斜杠铃卧推」里就含有「杠铃卧推」
+    names = [...(dialog?.querySelectorAll('.row__title') ?? [])].map((n) =>
+      (n.textContent ?? '').trim(),
+    );
+    check('弹出动作选择器', dialog !== null);
+    check('选择器按肌群分组', dlgText.includes('胸'), `实际：${dlgText.slice(0, 140)}`);
+    check(
+      '已在本次训练里的动作不重复出现',
+      !names.includes('杠铃深蹲') && !names.includes('杠铃卧推'),
+      `清单：${names.slice(0, 8).join('、')}`,
+    );
+    check('可选动作里有绳索夹胸', names.includes('绳索夹胸'));
+
+    await click('绳索夹胸');
+    check('新动作已加入本次训练', has('绳索夹胸'));
+
+    await click('‹');
+    check('返回后回到训练页', has('继续训练'));
+  });
+
+  console.log('\n▸ 各标签页');
+  for (const [tab, expect] of [
+    ['历史', '腿日 A'],
+    ['进步', '个人纪录'],
+    ['身体', '体重'],
+    ['目标', '增重到 73kg'],
+  ] as const) {
+    await step(`${tab}页`, async () => {
+      await clickTab(tab);
+      check(`${tab}页渲染正常`, has(expect), `未找到「${expect}」，实际：${text().slice(0, 140)}`);
+    });
+  }
+
+  console.log('\n▸ 目标页');
+  await step('目标页', async () => {
+    await clickTab('目标');
+    check('显示目标值', has('→ 73'), `实际：${text().slice(0, 140)}`);
+    check('显示还差多少', has('还差'));
+  });
+
+  console.log('\n▸ 身体页');
+  await step('身体页', async () => {
+    await clickTab('身体');
+    // 进身体页第一眼要看到「现在是多少」：体重、体脂率、BMI、身高四块都在最上面
+    check('顶部有「最新数据」区块', has('最新数据'), `实际：${text().slice(0, 200)}`);
+    check('显示最新体重', has('71.2'));
+    check('有 BMI 卡片', has('BMI'));
+    check('身高也在首屏', has('身高') && has('只需要填一次'), `实际：${text().slice(0, 240)}`);
+    check(
+      '身高未填时标出缺口而不是藏起来',
+      rootEl.querySelector('.screen .card')?.textContent?.includes('填了身高才能算') === true,
+    );
+    check('图表两条序列都有图例', has('7 日平均') && has('每日体重'));
+    check('折线图渲染了矢量图元', rootEl.querySelectorAll('.screen svg path').length > 0);
+    await click('看表格');
+    check('表格视图可切换', has('体脂'), `实际：${text().slice(0, 140)}`);
+  });
+
+  console.log('\n▸ 身体指标：每日记录弹层');
+  await step('身体指标录入', async () => {
+    await clickTab('身体');
+    // 这一块必须独立于体重存在 —— 只记握力、还没记过体重的人也得看得见自己的数据
+    check('身体页有「其他指标」区块', has('其他指标'), `实际：${text().slice(0, 200)}`);
+    check('默认已加入的最大握力在列', has('最大握力'), `实际：${text().slice(0, 200)}`);
+    check('身体页有指标库入口', has('指标库'));
+
+    await clickExactButton('记录');
+    check('记录弹层打开了', dialogOpen());
+    check('弹层里有身高的输入框', rootEl.querySelector('input[aria-label="身高"]') !== null);
+    check(
+      '弹层里有左右手两个输入框',
+      rootEl.querySelector('input[aria-label="最大握力 左手"]') !== null &&
+        rootEl.querySelector('input[aria-label="最大握力 右手"]') !== null,
+    );
+
+    await typeInto('最大握力 左手', '52.5');
+    await typeInto('最大握力 右手', '55');
+    await clickDialogButton('保存');
+    check('保存后弹层关闭', !dialogOpen());
+    check('身体页显示刚记的握力', has('左手 52.5 · 右手 55.0 kg'), `实际：${text().slice(0, 240)}`);
+
+    // 只记了握力的那天不该凭空多出一条空体重记录 —— 那会让「那天到底称没称」说不清
+    const rows = await listBodyMetrics();
+    check(
+      '没为握力造出一条空体重记录',
+      !rows.some((m) => m.date === todayStr()),
+      `今天多出了 ${rows.filter((m) => m.date === todayStr()).length} 条`,
+    );
+    check('握力落库了', (await listMeasures()).length === 1);
+
+    // 再记一次体重和身高：BMI 应该由身高和体重实时算出来
+    await clickExactButton('记录');
+    check('重开弹层带出了刚才的握力', (rootEl.querySelector('input[aria-label="最大握力 左手"]') as HTMLInputElement)?.value === '52.5');
+    await typeInto('体重', '71.5');
+    await typeInto('身高', '175');
+    await clickDialogButton('保存');
+    check('BMI 出现了', has('BMI'));
+    check('BMI 随身高体重算出', has('23.3'), `实际：${text().slice(0, 240)}`);
+    check('身高存进了设置', !has('设置身高以计算 BMI'), '仍然提示未设身高');
+    // textContent 把相邻元素直接拼起来，中间没有空格 —— 断言得按实际的串写
+    check('最新数据里显示了身高', has('身高175cm'), `实际：${text().slice(0, 260)}`);
+    check('最新数据里显示了刚记的体重', has('体重71.5kg'), `实际：${text().slice(0, 260)}`);
+    // 今天这条没填体脂，但 09/20 填过 —— 体脂率要回溯到自己最近有值的那天，
+    // 不能被今天这条只填了体重的记录盖成「—」
+    check('体脂率回溯到最近一次实测', has('体脂率17%3天前'), `实际：${text().slice(0, 260)}`);
+    check('BMI 用最新体重算', has('BMI23.3'), `实际：${text().slice(0, 260)}`);
+
+    // 其他指标要紧跟最新数据。原来是整页最底下一块，得滚过趋势图和记录列表才看得见
+    const sections = text();
+    check(
+      '「其他指标」排在「体重趋势」前面',
+      sections.indexOf('其他指标') > -1 &&
+        sections.indexOf('其他指标') < sections.indexOf('体重趋势'),
+      `其他指标@${sections.indexOf('其他指标')}，体重趋势@${sections.indexOf('体重趋势')}`,
+    );
+  });
+
+  console.log('\n▸ 指标库');
+  await step('指标库', async () => {
+    await click('指标库');
+    check('进入指标库', headerTitle() === '指标库', `实际落在「${headerTitle()}」`);
+    check('列出了内置指标', has('最大握力') && has('静息心率') && has('血脂四项'));
+    check(
+      '内置指标一共 14 项',
+      rootEl.querySelectorAll('.row').length === 14,
+      `实际 ${rootEl.querySelectorAll('.row').length} 行`,
+    );
+    check('顶部标出已加入每日记录的项数', has('1 项加入每日记录'), `实际：${text().slice(0, 160)}`);
+
+    // 从库里把静息心率加进每日记录
+    check('静息心率默认没进每日记录', has('＋ 每日'));
+    await clickRowAction('静息心率', '＋ 每日');
+    check('加入后按钮变成已加入', has('2 项加入每日记录'), `实际：${text().slice(0, 160)}`);
+
+    // 自建指标：用户以后想加什么就得能加什么，这是这套模型存在的理由
+    await clickExactButton('新建');
+    check('弹出新建指标的弹层', dialogOpen());
+    await typeInto('指标名称', '颈围');
+    await typeInto('单位', 'cm');
+    await clickDialogButton('2 项');
+    await typeInto('第 1 项名称', '放松');
+    await typeInto('第 2 项名称', '用力');
+    await clickDialogButton('保存');
+    check('新建后弹层关闭', !dialogOpen());
+    check('自建指标出现在库里', has('颈围'), `实际：${text().slice(0, 240)}`);
+    check('自建指标落在围度分类下', has('围度'));
+    check(
+      '自建指标默认不进每日记录',
+      has('2 项加入每日记录'),
+      `实际：${text().slice(0, 160)}`,
+    );
+    check(
+      '新建的是 15 项',
+      rootEl.querySelectorAll('.row').length === 15,
+      `实际 ${rootEl.querySelectorAll('.row').length} 行`,
+    );
+
+    // 进最大握力详情：曲线必须真的画出来
+    await clickAria('查看 最大握力');
+    check('进入指标详情', headerTitle() === '最大握力', `实际落在「${headerTitle()}」`);
+    check('详情页显示最新值', has('52.5') && has('55'), `实际：${text().slice(0, 240)}`);
+    check('趋势图画出了线', rootEl.querySelectorAll('.screen svg path').length > 0);
+    check('两个分项各有一条线', rootEl.querySelectorAll('.screen svg path').length === 2);
+    check('多分项给了图例', has('左手') && has('右手'));
+    await click('看表格');
+    check('详情页表格可切换', has('日期'), `实际：${text().slice(0, 240)}`);
+
+    await click('‹');
+    check('返回落在指标库', headerTitle() === '指标库', `实际落在「${headerTitle()}」`);
+    await click('‹');
+    check('再返回落在身体页', headerTitle() === '身体', `实际落在「${headerTitle()}」`);
+
+    // 新加入的指标要出现在每日记录弹层里
+    await clickExactButton('记录');
+    check(
+      '刚加入的指标出现在记录弹层里',
+      rootEl.querySelector('input[aria-label="静息心率"]') !== null,
+    );
+    await clickDialogButton('关闭');
+  });
+
+  console.log('\n▸ 进步页');
+  await step('进步页', async () => {
+    await clickTab('进步');
+    check('容量图渲染了柱体', rootEl.querySelector('svg rect') !== null);
+    check('显示肌群组数分布', has('本周各部位组数'));
+  });
+
+  console.log('\n▸ 动作库');
+  await step('动作库', async () => {
+    await clickTab('训练');
+    await click('动作库');
+    check('动作库列出内置动作', has('杠铃深蹲'));
+    await click('杠铃深蹲');
+    check('进入动作详情', has('最大重量') || has('累计组数'), `实际：${text().slice(0, 140)}`);
+    await click('‹');
+    // 从动作详情返回必须落回动作库，而不是一路弹回训练标签页
+    check('返回落在动作库', headerTitle() === '动作库', `实际落在「${headerTitle()}」`);
+    // 走回标签页。动作库是全屏独占的一层，不回去的话后面所有
+    // clickTab(...) 都会因为页面上没有 .tabbar__item 而失败
+    await click('‹');
+  });
+
+  console.log('\n▸ 准备页：选好动作再开始');
+  await step('准备页', async () => {
+    // 先把手上这次训练走完。有进行中的训练时首页显示的是「继续训练」，
+    // 「新建训练」这个入口根本不出现
+    await click('继续训练');
+    await click('完成');
+    await clickDialogButton('完成');
+    check('完成训练后回到首页', has('＋ 新建训练'), `实际：${text().slice(0, 160)}`);
+
+    // 用户报的就是这个：点进训练页的那一刻计时就该还没开始
+    await click('＋ 新建训练');
+    check('进入准备页', headerTitle() === '准备训练', `实际落在「${headerTitle()}」`);
+    check('进准备页不产生任何训练记录', (await getActiveSession()) === undefined);
+    check('准备页提示还没选动作', has('还没有选动作'));
+    check('准备页不显示任何计时', !has('开始 ·'));
+
+    // 禁用态要靠 disabled 属性断言，不能靠点一下试试：
+    // .btn:disabled 有 pointer-events:none，但 jsdom 的 click() 根本不看这个
+    const startBtn = [...rootEl.querySelectorAll('button')].find(
+      (b) => (b.textContent ?? '').trim() === '开始训练',
+    );
+    check('没选动作时「开始训练」不可点', startBtn?.disabled === true, '按钮不存在或没禁用');
+
+    check('空态提供「复制上次」', has('复制上次：腿日 A'), `实际：${text().slice(0, 200)}`);
+    await click('复制上次：腿日 A');
+    check('复制上次把整套动作填了进来', has('本次动作（3）'), `实际：${text().slice(0, 200)}`);
+    // 移除按钮就是那一行本身
+    for (const name of ['杠铃深蹲', '杠铃卧推', '绳索夹胸']) await click(name);
+    check('逐个移除后回到空态', has('今天练什么？'));
+
+    await click('＋ 选择动作');
+    check('弹出选择动作的弹层', dialogOpen());
+    check('多选弹层没有「关闭」，只有「完成」', !(rootEl.querySelector('[role="dialog"]')?.textContent ?? '').includes('关闭'));
+
+    await clickDialogRow('杠铃深蹲');
+    check('多选模式下点一行不会关掉弹层', dialogOpen());
+    check(
+      '选中的那行标了勾',
+      (rootEl.querySelector('[role="dialog"]')?.textContent ?? '').includes('✓'),
+    );
+
+    await clickDialogButton('完成（1）');
+    check('点「完成」才关掉弹层', !dialogOpen());
+    check('动作进了本次清单', has('本次动作（1）'));
+
+    // 再挑一个，验证多选是累加而不是替换
+    await click('＋ 选择动作');
+    await clickDialogRow('杠铃卧推');
+    await clickDialogButton('完成（2）');
+    check('连续挑选会累加', has('本次动作（2）'), `实际：${text().slice(0, 200)}`);
+
+    // 这一步要等事务写完、记录页的查询再跑一轮，是整条链最长的一处
+    await click('开始训练');
+    check('落在记录页', await waitFor(() => has('＋ 添加一组')), `实际：${text().slice(0, 160)}`);
+    check('挑的动作已落库', has('杠铃深蹲') && has('杠铃卧推'));
+    check('计时从这一刻起算', has('开始 ·'), `实际：${text().slice(0, 160)}`);
+    check('点「开始训练」才真正建训练', (await getActiveSession()) !== undefined);
+
+    await click('‹');
+    check('返回落在训练页而不是过期的准备页', headerTitle() === '训练', `实际落在「${headerTitle()}」`);
+    check('首页此时提示可以继续训练', has('继续训练'));
+
+    // 收尾：把刚建的那次结束掉，别把进行中的训练留给后面的用例
+    await click('继续训练');
+    await click('完成');
+    await clickDialogButton('完成');
+    check('收尾后没有进行中的训练', (await getActiveSession()) === undefined);
+  });
+
+  console.log('\n▸ 设置页');
+  await step('设置页', async () => {
+    await clickTab('训练');
+    await click('⚙');
+    check('进入设置页', has('备份'));
+    check('未安装时提示加到主屏幕', has('添加到主屏幕'));
+    check('显示备份状态', has('从未备份'));
+    check('设置页有模型配置入口', has('模型配置'));
+    // 加了 AI 之后这句话就是假话了。留着它比没有更糟：
+    // 用户会据此判断「发出去的数据没人看见」
+    check('设置页不再声称不联网', !has('纯本地运行，不联网'));
+    check('备份卡说明了会发给服务商', has('会直接发给模型服务商'));
+  });
+
+  console.log('\n▸ AI 助手');
+  await step('AI 助手', async () => {
+    // 先用 repo 把配置、会话、消息都摆好。界面负责的是渲染和交互，
+    // 让它自己走一遍「新建配置」的表单只会把这一段变成表单测试
+    const prov = await createAIProvider({
+      label: '冒烟用服务',
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-ui-secret',
+      model: 'test-model',
+      maxTokens: 0,
+    });
+    const thread = await createAIThread(prov.id);
+    await appendAIMessage(thread.id, 'user', '我最近三个月进步了吗？');
+    await appendAIMessage(thread.id, 'assistant', '杠铃深蹲从 100kg 涨到了 110kg。');
+
+    // 设置页不是标签根，上面没有标签栏，得先退回训练页
+    await clickAria('返回');
+    await clickTab('AI');
+    check('AI 标签页是会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
+    check('列表里能看到刚才那条回复', has('杠铃深蹲从 100kg 涨到了 110kg'));
+    check('标签栏现在是六格', rootEl.querySelectorAll('.tabbar__item').length === 6);
+
+    await click('我最近三个月进步了吗？');
+    check('点进会话后不再渲染标签栏', rootEl.querySelector('.tabbar') === null);
+    check('历史消息完整显示', has('杠铃深蹲从 100kg 涨到了 110kg'));
+    check('表头标出了当前模型', has('test-model'));
+
+    // 「本次会发送什么」—— 把看不见的东西给用户看，这是这个功能的信任基础
+    await clickAria('本次会发送的内容');
+    check('上下文预览弹层打开了', dialogOpen());
+    const previewOk = await waitFor(() => has('## 今天'));
+    check('预览里是真正的数据段', previewOk, text().slice(0, 140));
+    check('预览里有库里最新的体重', has('71.2'));
+    await clickDialogButton('关闭');
+    check('预览弹层能关掉', !dialogOpen());
+
+    // ── 流式回复 ──
+    // 分两个 chunk、中间卡住，才能观察到「流没结束时」的中间态
+    const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const sse = (text: string) => `data: {"choices":[{"delta":{"content":"${text}"}}]}\n\n`;
+    const enc = new TextEncoder();
+
+    stubFetch(async (url, init) => {
+      calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      const stream = new ReadableStream<Uint8Array>({
+        async start(c) {
+          c.enqueue(enc.encode(sse('可以加')));
+          await gate;
+          c.enqueue(enc.encode(`${sse('到 115kg')}data: [DONE]\n\n`));
+          c.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+
+    await typeIntoTextarea('输入消息', '那我该加量吗？');
+    await click('发送');
+    // 这是本应用第一次往外发数据，必须用户明确同意之后才动
+    check('第一次发送前先要用户同意', dialogOpen() && has('第一次联网'));
+    check('同意页说清了发给谁', has('冒烟用服务'));
+    check('同意之前一个请求都没有发出去', calls.length === 0, `实际发了 ${calls.length} 次`);
+
+    await clickDialogButton('同意并发送');
+    const partialOk = await waitFor(() => has('可以加'));
+    check('流还没结束时就能看到部分文本', partialOk, text().slice(-120));
+    check('流还没结束时按钮是「停止」', has('停止'));
+    // 提问是先落库再发请求的（失败了重试才不必让用户重打一遍），
+    // 所以此刻多出来的是那条用户消息；**半截回复只在内存里** ——
+    // 这正是「结束时落一次」与「逐帧打补丁」的可观测差别
+    const mid = await listAIMessages(thread.id);
+    eq('流还没结束时库里只有刚存下的提问', mid.length, 3);
+    eq('半截回复还没有落库', mid.at(-1)?.role, 'user');
+    eq('半截文本在库里一个字都找不到', mid.at(-1)?.content, '那我该加量吗？');
+
+    release();
+    const fullOk = await waitFor(() => has('可以加到 115kg'));
+    check('流结束后完整文本上屏', fullOk);
+    check('完整文本上屏后按钮变回「发送」', !has('停止'));
+    const savedOk = await waitForAsync(async () => (await listAIMessages(thread.id)).length === 4);
+    check('流结束后才落库，且只落一条', savedOk, `实际 ${(await listAIMessages(thread.id)).length} 条`);
+    const stored = await listAIMessages(thread.id);
+    eq('落库的 finish 是 ok', stored.at(-1)?.finish, 'ok');
+    eq('落库的内容是完整的', stored.at(-1)?.content, '可以加到 115kg');
+
+    eq(
+      '请求打到的是 chat/completions',
+      calls[0]?.url,
+      'https://api.example.com/v1/chat/completions',
+    );
+    eq('带上了 Bearer Key', calls[0]?.headers.Authorization, 'Bearer sk-ui-secret');
+    const sent = calls[0]?.body.messages as { role: string; content: string }[];
+    eq('system 是第一条', sent[0]?.role, 'system');
+    check('首条对话轮次带上了用户数据摘要', (sent[1]?.content ?? '').includes('## 今天'));
+    check('摘要里是库里的真实数字', (sent[1]?.content ?? '').includes('71.2'));
+    check('历史消息也发出去了', sent.some((m) => m.content.includes('100kg 涨到了 110kg')));
+    check('提问本身也在里面', sent.some((m) => m.content === '那我该加量吗？'));
+
+    // ── 换 Anthropic 协议再发一次 ──
+    const anthProv = await createAIProvider({
+      label: 'Anthropic 冒烟',
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-ui',
+      model: 'claude-sonnet-4-5',
+      maxTokens: 0,
+    });
+    await setActiveProvider(anthProv.id);
+    await settle();
+    await typeIntoTextarea('输入消息', '换个模型再问一次');
+    await click('发送');
+    const secondOk = await waitFor(() => calls.length === 2);
+    check('第二次请求发出去了', secondOk);
+    eq('Anthropic 打的是 /messages', calls[1]?.url, 'https://api.anthropic.com/v1/messages');
+    // 漏了这个头就是 CORS 预检失败，浏览器只给一句「Failed to fetch」
+    eq(
+      'Anthropic 带上了浏览器直连头',
+      calls[1]?.headers['anthropic-dangerous-direct-browser-access'],
+      'true',
+    );
+    const sent2 = calls[1]?.body.messages as { role: string; content: string }[];
+    check('Anthropic 的 messages 里没有 system 角色', !sent2.some((m) => m.role === 'system'));
+    check('Anthropic 的 system 是顶层字段', typeof calls[1]?.body.system === 'string');
+    check('消息顺序是 user 开头', sent2[0]?.role === 'user');
+    await waitForAsync(async () => (await listAIMessages(thread.id)).length === 6);
+
+    // ── 出错路径 ──
+    stubFetch(async () =>
+      new Response('{"error":{"message":"内容太长了"}}', { status: 400 }),
+    );
+    await typeIntoTextarea('输入消息', '再来一次');
+    await click('发送');
+    const errOk = await waitFor(() => has('内容太长了'));
+    check('服务端给的原话直接上屏', errOk, text().slice(-140));
+    check('错误里带上了状态码', has('请求被拒绝（400）'));
+    check('失败的回复给了重试入口', has('重试'));
+    // 失败的回复也落库，失败原因挂在消息自己身上 —— 切走再回来，
+    // 「为什么没答上来」和重试入口都还在
+    const afterErr = await listAIMessages(thread.id);
+    eq('失败的回复也落了库', afterErr.at(-1)?.finish, 'error');
+    eq('失败的那条内容为空', afterErr.at(-1)?.content, '');
+    check('失败原因存在消息上', (afterErr.at(-1)?.errorText ?? '').includes('内容太长了'));
+    const beforeRetry = afterErr.length;
+
+    stubFetch(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(enc.encode(`${sse('好的')}data: [DONE]\n\n`));
+          c.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+    await click('重试');
+    const retryOk = await waitForAsync(
+      async () => (await listAIMessages(thread.id)).at(-1)?.finish === 'ok',
+    );
+    check('重试成功后留下的是正常回复', retryOk);
+    // 重试是「删掉失败的那条再重来」，所以总数不变而不是多一条
+    eq('失败的那条被替换掉了，条数不变', (await listAIMessages(thread.id)).length, beforeRetry);
+
+    // ── 配置被删 / 没有启用的配置 ──
+    await deleteAIProvider(prov.id);
+    await settle();
+    check('原配置被删后历史照常显示', has('杠铃深蹲从 100kg 涨到了 110kg'));
+    check('并且说明了现在由谁在答', has('原来的模型配置已被删除'));
+    check('输入框还在，可以继续聊', rootEl.querySelector('textarea[aria-label="输入消息"]') !== null);
+
+    // 走应用自己的接口到不了「有历史但一份配置都没启用」这个状态
+    // （setActiveProvider 保证恰好一份，deleteAIProvider 拒绝删最后一份），
+    // 但旧版本或手工改过的库里会有。界面必须扛得住，而不是白屏
+    await db.aiProviders.update(anthProv.id, { isActive: false });
+    await settle();
+    const box = rootEl.querySelector('textarea[aria-label="输入消息"]') as
+      | HTMLTextAreaElement
+      | null;
+    check('没有启用的配置时输入框被禁用', box?.disabled === true);
+    check('并且告诉用户先去配置', has('还没有可用的模型配置'));
+    await setActiveProvider(anthProv.id);
+    await settle();
+
+    // 段末必须回到标签根：非 tabs 路由下不渲染标签栏，
+    // 后面任何一次 clickTab 都会直接抛「找不到标签页」
+    await clickAria('返回');
+    check('返回后回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
+    check('标签栏又回来了', rootEl.querySelector('.tabbar') !== null);
+  });
+  // 无论上面哪一步抛了异常，桩都必须拆掉
+  restoreFetch();
+
+  console.log('\n▸ 卸载');
+  await act(async () => {
+    root.unmount();
+  });
+  check('卸载后 DOM 已清空', (rootEl.textContent ?? '') === '');
+
+  console.log('\n▸ 渲染期未捕获错误');
+  const real = errors.filter((e) => !/Warning:|ResizeObserver loop|Could not parse CSS/i.test(e));
+  check(
+    real.length === 0 ? '控制台无渲染错误' : `控制台有 ${real.length} 条渲染错误`,
+    real.length === 0,
+    real.slice(0, 3).join(' | '),
+  );
+
+  console.log(`\n${'─'.repeat(46)}`);
+  console.log(failed === 0 ? `✅ 全部通过：${passed} 项` : `❌ ${failed} 项失败，${passed} 项通过`);
+  console.log('─'.repeat(46));
+  process.exit(failed === 0 ? 0 : 1);
+}
+
+main().catch((err) => {
+  console.error('\n界面测试执行出错：', err);
+  process.exit(1);
+});

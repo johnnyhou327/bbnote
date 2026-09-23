@@ -1,0 +1,472 @@
+import { useMemo, useState } from 'react';
+import { updateSettings } from '../db/repo';
+import type { BodyMetric, DateStr, MeasureType } from '../db/types';
+import { Empty, Header, Sheet, Stat, StatGrid, StatRow } from '../components/ui';
+import { Legend, LineChart, type LineSeries } from '../components/charts/LineChart';
+import { CHART } from '../components/charts/chartUtils';
+import { BodyDaySheet, componentLabel } from '../components/BodyDaySheet';
+import {
+  useBodyMetrics,
+  useLatestMeasureByType,
+  useMeasureTypes,
+  useSettings,
+} from '../hooks/useData';
+import { useNav } from '../nav';
+import { fromDateStr, humanDay, todayStr } from '../lib/date';
+import { bmi, bmiCategory, movingAverage, weightTrend } from '../lib/calc';
+
+function fmtDate(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+/**
+ * 某一项最近一个有值的记录，连同那天的日期。
+ *
+ * 刻意**不**取「最新那条记录」：体脂不是每次称重都测，取整条的话，
+ * 今天只填了体重，体脂率就会立刻变成「—」，把上周测的那个数盖掉。
+ * 每一项各自回溯到自己最近有值的那天，日期跟着一起显示，就不存在张冠李戴。
+ */
+function latestOf(
+  rows: BodyMetric[],
+  pick: (m: BodyMetric) => number | null | undefined,
+): { value: number; date: DateStr } | null {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (!row) continue;
+    const v = pick(row);
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      return { value: v, date: row.date };
+    }
+  }
+  return null;
+}
+
+export function BodyScreen() {
+  const nav = useNav();
+  const metrics = useBodyMetrics();
+  const settings = useSettings();
+  const measureTypes = useMeasureTypes();
+  const latestMeasures = useLatestMeasureByType();
+  // 弹层按「哪一天」打开。null = 关着
+  const [sheetDate, setSheetDate] = useState<DateStr | null>(null);
+  const [showTable, setShowTable] = useState(false);
+  const [askHeight, setAskHeight] = useState(false);
+
+  const withWeight = useMemo(
+    () => (metrics ?? []).filter((m) => typeof m.weightKg === 'number' && (m.weightKg ?? 0) > 0),
+    [metrics],
+  );
+
+  const tracked = useMemo(
+    () => (measureTypes ?? []).filter((t) => t.isTracked),
+    [measureTypes],
+  );
+
+  const trend = useMemo(() => weightTrend(metrics ?? []), [metrics]);
+
+  const series = useMemo((): LineSeries[] => {
+    if (withWeight.length === 0) return [];
+    const points = withWeight.map((m) => ({
+      x: fromDateStr(m.date).getTime(),
+      y: m.weightKg as number,
+    }));
+    const ma = movingAverage(points.map((p) => p.y), 7);
+    const maPoints = points
+      .map((p, i) => ({ x: p.x, y: ma[i] }))
+      .filter((p): p is { x: number; y: number } => p.y !== null && p.y !== undefined);
+
+    return [
+      // 每日体重是原始观测，作为上下文压成灰色；移动平均才是信号。
+      // 两者不是并列的两个「身份」，所以不给它配第二个分类色
+      {
+        key: 'daily',
+        label: '每日体重',
+        color: CHART.context,
+        points,
+        width: 1.5,
+      },
+      {
+        key: 'ma',
+        label: '7 日平均',
+        color: CHART.series1,
+        points: maPoints,
+        area: true,
+        endLabel: true,
+      },
+    ];
+  }, [withWeight]);
+
+  const latest = trend.latest;
+  const latestWeight = latestOf(metrics ?? [], (m) => m.weightKg);
+  const latestFat = latestOf(metrics ?? [], (m) => m.bodyFatPct);
+  const heightCm =
+    settings?.heightCm ?? latestOf(metrics ?? [], (m) => m.heightCm)?.value ?? null;
+  // BMI 用的是「最新体重」而不是「最新那条记录里的体重」：两者的区别在于
+  // 一条只有体脂的记录会不会把体重盖成空
+  const currentBmi = latestWeight && heightCm ? bmi(latestWeight.value, heightCm) : null;
+  const bmiInfo = currentBmi ? bmiCategory(currentBmi) : null;
+
+  // 一条记录都没有才算空。要等查询真的回来再判断，否则首帧会闪一下空态 ——
+  // 加载中是 undefined，那时候说「你还没记过」是错的
+  const loaded = metrics !== undefined && latestMeasures !== undefined;
+  const nothingAtAll = loaded && (metrics?.length ?? 0) === 0 && (latestMeasures?.size ?? 0) === 0;
+
+  const deltaTone = (d?: number) => {
+    if (d === undefined) return 'dim' as const;
+    return Math.abs(d) < 0.15 ? ('dim' as const) : ('accent' as const);
+  };
+
+  return (
+    <>
+      <Header
+        title="身体"
+        sub={latest ? `最近记录 ${humanDay(latest.date)}` : undefined}
+        actions={
+          <button
+            className="btn btn--primary"
+            style={{ minHeight: 36 }}
+            onClick={() => setSheetDate(todayStr())}
+          >
+            记录
+          </button>
+        }
+      />
+
+      <div className="screen">
+        {nothingAtAll && (
+          <Empty
+            icon="⚖️"
+            title="还没有身体数据"
+            body="每天固定时间称一次体重（建议早上空腹、上完厕所后），连续记录两周以上才看得出趋势"
+            action={
+              <button className="btn btn--primary" onClick={() => setSheetDate(todayStr())}>
+                记录一条
+              </button>
+            }
+          />
+        )}
+
+        {!nothingAtAll && (
+          <>
+            {/* 最新数据放在最前面：进身体页第一眼要看到的就是「现在是多少」，
+                而不是先滚过趋势图和记录列表 */}
+            <div className="section-label">最新数据</div>
+            <div className="card">
+              <StatGrid>
+                <Stat
+                  label="体重"
+                  value={latestWeight ? Number(latestWeight.value.toFixed(1)) : '—'}
+                  unit={latestWeight ? 'kg' : undefined}
+                  hint={latestWeight ? humanDay(latestWeight.date) : '还没有记录'}
+                />
+                <Stat
+                  label="体脂率"
+                  value={latestFat ? Number(latestFat.value.toFixed(1)) : '—'}
+                  unit={latestFat ? '%' : undefined}
+                  hint={latestFat ? humanDay(latestFat.date) : '还没有记录'}
+                />
+                <Stat
+                  label="BMI"
+                  value={currentBmi ? Number(currentBmi.toFixed(1)) : '—'}
+                  hint={bmiInfo?.label ?? (heightCm ? undefined : '填了身高才能算')}
+                  tone={
+                    bmiInfo?.tone === 'normal'
+                      ? 'green'
+                      : bmiInfo?.tone === 'low'
+                        ? 'dim'
+                        : bmiInfo
+                          ? 'gold'
+                          : undefined
+                  }
+                />
+                <Stat
+                  label="身高"
+                  value={heightCm ? Number(heightCm.toFixed(1)) : '—'}
+                  unit={heightCm ? 'cm' : undefined}
+                  hint={heightCm ? undefined : '只需要填一次'}
+                />
+              </StatGrid>
+              {!heightCm && (
+                <button
+                  className="btn btn--ghost"
+                  style={{ marginTop: 12, fontSize: 13, minHeight: 40 }}
+                  onClick={() => setAskHeight(true)}
+                >
+                  设置身高以计算 BMI ›
+                </button>
+              )}
+            </div>
+
+            {/* 其他指标紧跟最新数据，不放到页面最底下 ——
+                只记握力、还没记过体重的人，翻到最底才能看见自己记的东西 */}
+            <div className="section-label">其他指标</div>
+            {tracked.length > 0 ? (
+              <div className="card card--flush">
+                {tracked.map((t) => (
+                  <MeasureRow
+                    key={t.id}
+                    type={t}
+                    latest={latestMeasures?.get(t.id)?.values}
+                    onTap={() => nav.push({ name: 'measure-detail', typeId: t.id })}
+                  />
+                ))}
+                <button
+                  className="row row--tap"
+                  style={{ width: '100%', textAlign: 'left' }}
+                  onClick={() => nav.push({ name: 'measure-types' })}
+                >
+                  <div className="row__main">
+                    <div className="row__title" style={{ color: 'var(--accent)' }}>
+                      指标库
+                    </div>
+                    <div className="row__sub">添加握力、血压、围度等你关心的指标</div>
+                  </div>
+                  <span className="row__chevron">›</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                className="card card--flush"
+                style={{ width: '100%', display: 'block', textAlign: 'left' }}
+                onClick={() => nav.push({ name: 'measure-types' })}
+              >
+                <div className="row">
+                  <div className="row__main">
+                    <div className="row__title">去指标库挑几个</div>
+                    <div className="row__sub">
+                      握力、静息心率、血压、腰围这些，挑中的会出现在每天的记录弹层里
+                    </div>
+                  </div>
+                  <span className="row__chevron">›</span>
+                </div>
+              </button>
+            )}
+          </>
+        )}
+
+        {withWeight.length > 0 && (
+          <>
+            <div className="section-label">变化</div>
+            <div className="card">
+              <StatRow>
+                <Stat
+                  label="近 7 天"
+                  value={trend.delta7 !== undefined ? `${trend.delta7 >= 0 ? '+' : ''}${trend.delta7.toFixed(1)}` : '—'}
+                  unit={trend.delta7 !== undefined ? 'kg' : undefined}
+                  tone={deltaTone(trend.delta7)}
+                />
+                <Stat
+                  label="近 28 天"
+                  value={trend.delta28 !== undefined ? `${trend.delta28 >= 0 ? '+' : ''}${trend.delta28.toFixed(1)}` : '—'}
+                  unit={trend.delta28 !== undefined ? 'kg' : undefined}
+                  tone={deltaTone(trend.delta28)}
+                />
+                <Stat
+                  label="周均速率"
+                  value={trend.perWeek !== undefined ? `${trend.perWeek >= 0 ? '+' : ''}${trend.perWeek.toFixed(2)}` : '—'}
+                  unit={trend.perWeek !== undefined ? 'kg' : undefined}
+                  tone={deltaTone(trend.perWeek)}
+                />
+              </StatRow>
+              <div
+                style={{
+                  marginTop: 12,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--border)',
+                  fontSize: 11,
+                  color: 'var(--text-faint)',
+                  lineHeight: 1.6,
+                }}
+              >
+                {trend.perWeek !== undefined ? (
+                  <>
+                    增肌期每周增重 0.25–0.5kg 是较快的速度，再快多半是脂肪。
+                    减脂期每周减 0.5–1% 体重比较稳，掉得太快会连带掉肌肉。
+                  </>
+                ) : (
+                  <>记录两周以上才能算趋势。单日体重受水分、糖原和排便影响，波动 1–2kg 是正常的。</>
+                )}
+              </div>
+            </div>
+
+            <div className="section-label">体重趋势</div>
+            <div className="card">
+              <div className="card__head">
+                <div className="card__title">每日体重与 7 日平均</div>
+                <button
+                  className="btn btn--ghost"
+                  style={{ minHeight: 30, fontSize: 12, padding: '0 8px' }}
+                  onClick={() => setShowTable((v) => !v)}
+                >
+                  {showTable ? '看图表' : '看表格'}
+                </button>
+              </div>
+
+              {showTable ? (
+                <div style={{ maxHeight: 260, overflowY: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                    <thead>
+                      <tr style={{ color: 'var(--text-faint)', fontSize: 11, textAlign: 'left' }}>
+                        <th style={{ padding: '6px 0', fontWeight: 500 }}>日期</th>
+                        <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'right' }}>
+                          体重 (kg)
+                        </th>
+                        <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'right' }}>
+                          体脂 (%)
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[...withWeight].reverse().map((m) => (
+                        <tr key={m.id} style={{ borderTop: '1px solid var(--border)' }}>
+                          <td style={{ padding: '8px 0' }}>{m.date.slice(5).replace('-', '/')}</td>
+                          <td className="num" style={{ padding: '8px 0', textAlign: 'right' }}>
+                            {m.weightKg?.toFixed(1)}
+                          </td>
+                          <td
+                            className="num"
+                            style={{ padding: '8px 0', textAlign: 'right', color: 'var(--text-dim)' }}
+                          >
+                            {m.bodyFatPct ? m.bodyFatPct.toFixed(1) : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <>
+                  {/* 两条线必须给图例 —— 不能让读者只靠颜色去猜哪条是哪条 */}
+                  <Legend
+                    items={[
+                      { color: CHART.series1, label: '7 日平均（趋势）' },
+                      { color: CHART.context, label: '每日体重（原始）' },
+                    ]}
+                  />
+                  <div style={{ marginTop: 8 }}>
+                    <LineChart
+                      series={series}
+                      yUnit=""
+                      height={188}
+                      formatX={fmtDate}
+                      formatTooltip={(x) =>
+                        `${new Date(x).getMonth() + 1}月${new Date(x).getDate()}日`
+                      }
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="section-label">体重记录</div>
+            <div className="card card--flush">
+              {[...(metrics ?? [])].reverse().map((m) => (
+                <button
+                  key={m.id}
+                  className="row row--tap"
+                  style={{ width: '100%', textAlign: 'left' }}
+                  aria-label={`修改 ${m.date} 的身体数据`}
+                  onClick={() => setSheetDate(m.date)}
+                >
+                  <div className="row__main">
+                    <div className="row__title num">
+                      {m.weightKg ? `${m.weightKg.toFixed(1)} kg` : '—'}
+                      {m.bodyFatPct ? (
+                        <span style={{ color: 'var(--text-dim)', fontSize: 13, marginLeft: 8 }}>
+                          体脂 {m.bodyFatPct.toFixed(1)}%
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="row__sub">{humanDay(m.date)}</div>
+                  </div>
+                  <span className="row__chevron">›</span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+
+      {sheetDate && <BodyDaySheet initialDate={sheetDate} onClose={() => setSheetDate(null)} />}
+
+      {askHeight && (
+        <HeightPrompt
+          onClose={() => setAskHeight(false)}
+          onSave={(cm) => void updateSettings({ heightCm: cm })}
+        />
+      )}
+    </>
+  );
+}
+
+/** 身体页上的一行指标：最新值 + 名称，点进详情 */
+function MeasureRow({
+  type,
+  latest,
+  onTap,
+}: {
+  type: MeasureType;
+  latest: Record<string, number> | undefined;
+  onTap: () => void;
+}) {
+  const multi = type.components.length > 1;
+  const parts = type.components
+    .map((c) => {
+      const v = latest?.[c.key];
+      if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+      const n = v.toFixed(type.decimals);
+      return multi ? `${componentLabel(type, c.key)} ${n}` : n;
+    })
+    .filter((s): s is string => s !== null);
+
+  return (
+    <button className="row row--tap" style={{ width: '100%', textAlign: 'left' }} onClick={onTap}>
+      <div className="row__main">
+        <div className="row__title">{type.label}</div>
+        <div className="row__sub">
+          {parts.length > 0 ? `${parts.join(' · ')}${type.unit ? ` ${type.unit}` : ''}` : '还没有记录'}
+        </div>
+      </div>
+      <span className="row__chevron">›</span>
+    </button>
+  );
+}
+
+function HeightPrompt({ onClose, onSave }: { onClose: () => void; onSave: (cm: number) => void }) {
+  const [value, setValue] = useState('');
+  return (
+    <Sheet
+      title="设置身高"
+      onClose={onClose}
+      footer={
+        <button
+          className="btn btn--primary btn--block"
+          disabled={!(Number(value) > 0)}
+          onClick={() => {
+            onSave(Number(value));
+            onClose();
+          }}
+        >
+          保存
+        </button>
+      }
+    >
+      <div className="field" style={{ padding: 0 }}>
+        <div className="field__label">身高</div>
+        <input
+          className="input input--num"
+          inputMode="decimal"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder="175"
+          autoFocus
+        />
+        <span className="field__suffix">cm</span>
+      </div>
+      <div style={{ marginTop: 14, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+        身高只用于计算 BMI，存在设置里，不需要每次记录都填。
+      </div>
+    </Sheet>
+  );
+}

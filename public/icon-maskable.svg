@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="bbnote">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6f9bff"/>
+      <stop offset="1" stop-color="#3a63cf"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 全出血方形，不带圆角、不留透明：
+       iOS 主屏幕和 Android maskable 都会自己套遮罩，
+       预先切好圆角反而会在四角露出底色 -->
+  <rect width="512" height="512" fill="url(#bg)"/>
+
+  <!-- 图形收进中心安全区。maskable 图标可能被裁成圆形，
+       贴边的元素会被切掉，所以整体缩到 86% -->
+  <g transform="translate(256,256) scale(0.86) translate(-256,-256)">
+    <rect x="128" y="238" width="256" height="36" rx="18" fill="#ffffff"/>
+    <rect x="88" y="168" width="48" height="176" rx="24" fill="#ffffff"/>
+    <rect x="148" y="196" width="38" height="120" rx="19" fill="#ffffff" opacity="0.82"/>
+    <rect x="376" y="168" width="48" height="176" rx="24" fill="#ffffff"/>
+    <rect x="326" y="196" width="38" height="120" rx="19" fill="#ffffff" opacity="0.82"/>
+  </g>
+</svg>

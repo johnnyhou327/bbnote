@@ -1,0 +1,466 @@
+import type { LLMProtocol } from '../db/types';
+import { assertNever } from './assert';
+import { createSSEDecoder, type SSEFrame } from './sse';
+
+/**
+ * 与大模型服务通信的唯一入口。
+ *
+ * 只支持两套协议：OpenAI 兼容（绝大多数厂商都提供）和 Anthropic 原生。
+ * 所有厂商差异都收敛在 buildRequest 那一个 switch 里 —— 这是刻意的：
+ * 真机上的网络行为在测试里跑不到（服务商的真实响应、真实 CORS），
+ * 能测的只有这个纯函数，所以差异必须只有一处，才锁得住。
+ */
+
+/** Anthropic 不给 max_tokens 直接 400，所以总得给一个 */
+export const DEFAULT_MAX_TOKENS = 2048;
+
+/** Anthropic 要求显式声明 API 版本 */
+const ANTHROPIC_VERSION = '2023-06-01';
+
+/**
+ * 探活用的回复上限。刻意取小 —— 只为看通不通，真跑一次 2048 token 的生成太贵。
+ * 不给到 1 是因为带思考的模型需要更高的下限。
+ */
+const PROBE_MAX_TOKENS = 64;
+
+export interface LLMConfig {
+  protocol: LLMProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  maxTokens: number;
+}
+
+export interface ChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface LLMRequest {
+  url: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+/**
+ * 把用户粘进来的地址收拾成 baseUrl。
+ *
+ * 三件事，都是照着真实误操作来的：粘了整条 URL（……/v1/chat/completions）、
+ * 结尾多一个斜杠、忘了写 https://。放任不管的话拼出来的地址是 404，
+ * 而 404 的报错看不出是地址的问题。
+ *
+ * 刻意**不**自动补 /v1：有些服务商的路径不是 /v1（智谱是 /api/paas/v4），
+ * 猜错了反而更难查。界面上实时显示拼出来的完整地址，让人自己看。
+ */
+export function normalizeBaseUrl(raw: string): string {
+  let s = raw.trim();
+  if (s === '') return '';
+
+  // 缺协议头。本机地址补 http，其余补 https —— 局域网里的 Ollama 没有证书
+  if (!/^https?:\/\//i.test(s)) {
+    const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(
+      s,
+    );
+    s = `${isLocal ? 'http' : 'https'}://${s}`;
+  }
+
+  // 误粘了整条路径：剥到 base 为止
+  for (const suffix of ['/chat/completions', '/completions', '/messages']) {
+    if (s.toLowerCase().endsWith(suffix)) {
+      s = s.slice(0, -suffix.length);
+      break;
+    }
+  }
+
+  return s.replace(/\/+$/, '');
+}
+
+/** 拼出这次请求要打的完整地址。界面上那份「完整地址」预览用的也是它 */
+export function fullUrl(cfg: LLMConfig): string {
+  const base = normalizeBaseUrl(cfg.baseUrl);
+  return cfg.protocol === 'anthropic' ? `${base}/messages` : `${base}/chat/completions`;
+}
+
+/**
+ * 造一次请求。
+ *
+ * 表格式的差异说明见两套协议各自的注释。有两个坑必须写在这里，
+ * 因为它们都属于「报错完全看不出原因」那一类：
+ *
+ * 1. Anthropic 必须带 `anthropic-dangerous-direct-browser-access`，
+ *    漏了就是 CORS 预检失败，浏览器只给一句 `TypeError: Failed to fetch`。
+ *    这是整个功能里最容易漏、又最难自查的一项 —— 名字里那个
+ *    "dangerous" 就是它存在的理由（官方默认禁止浏览器直连）。
+ * 2. **不发 temperature。** 当前 Claude 4.6+ 全家、以及一部分 OpenAI
+ *    推理模型收到它会直接 400。不发就绕开一整类用户看不懂的报错，
+ *    而各家默认值本来就够用。max_tokens 在 OpenAI 协议里同理保持可选。
+ */
+export function buildRequest(
+  cfg: LLMConfig,
+  system: string,
+  turns: ChatTurn[],
+  stream: boolean,
+): LLMRequest {
+  const base = normalizeBaseUrl(cfg.baseUrl);
+
+  switch (cfg.protocol) {
+    case 'openai':
+      return {
+        url: `${base}/chat/completions`,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: {
+          model: cfg.model,
+          // system 走 messages[0]
+          messages: system ? [{ role: 'system', content: system }, ...turns] : turns,
+          stream,
+          // 用户没填就不发这个字段 —— 省略在 OpenAI 协议里是合法的，
+          // 而且能绕开「推理模型只认 max_completion_tokens」那类兼容问题
+          ...(cfg.maxTokens > 0 ? { max_tokens: cfg.maxTokens } : {}),
+        },
+      };
+
+    case 'anthropic':
+      return {
+        url: `${base}/messages`,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': cfg.apiKey,
+          'anthropic-version': ANTHROPIC_VERSION,
+          'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        body: {
+          model: cfg.model,
+          max_tokens: cfg.maxTokens > 0 ? cfg.maxTokens : DEFAULT_MAX_TOKENS,
+          // system 是顶层字段。塞进 messages 数组会被 400
+          ...(system ? { system } : {}),
+          messages: turns,
+          stream,
+        },
+      };
+
+    default:
+      return assertNever(cfg.protocol);
+  }
+}
+
+/** 服务端返回的错误。status 为 null 表示错误来自流中途而不是 HTTP 状态码 */
+export class LLMError extends Error {
+  status: number | null;
+
+  constructor(message: string, status: number | null) {
+    super(message);
+    this.name = 'LLMError';
+    this.status = status;
+  }
+}
+
+function parseJSON(text: string): Record<string, unknown> | null {
+  const s = text.trim();
+  if (s === '' || (s[0] !== '{' && s[0] !== '[')) return null;
+  try {
+    const v: unknown = JSON.parse(s);
+    return v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : null;
+  } catch {
+    // 坏 JSON 返回 null 而不是抛错：流里混进一个半截帧不该让整条流断掉
+    return null;
+  }
+}
+
+/** 从各种形态的 error 字段里抠出人话 */
+function errorMessage(err: unknown): string | null {
+  if (typeof err === 'string' && err.trim() !== '') return err;
+  if (err !== null && typeof err === 'object') {
+    const m = (err as { message?: unknown }).message;
+    if (typeof m === 'string' && m.trim() !== '') return m;
+  }
+  return null;
+}
+
+/**
+ * 从出错的响应里抠出人话。
+ *
+ * 两种形态都吃：OpenAI 兼容的 `{error:{message}}`、Anthropic 的
+ * `{type:'error',error:{message}}`。都解析不出来就退回正文前 200 字 ——
+ * 地址填错时网关常常返回一页 HTML，不截断的话会往界面上糊一屏标签。
+ *
+ * **密钥永远不进这里**：只读服务端的响应正文，绝不回显请求头。
+ */
+export async function readErrorBody(res: Response): Promise<string> {
+  let text = '';
+  try {
+    text = await res.text();
+  } catch {
+    // 正文读不出来（连接已经断了）也要给出状态码，不能把错误吞掉
+  }
+  const payload = parseJSON(text);
+  const detail = payload ? (errorMessage(payload.error) ?? errorMessage(payload)) : null;
+  if (detail) return detail;
+
+  const trimmed = text.trim();
+  if (trimmed === '') return `HTTP ${res.status}`;
+  return trimmed.slice(0, 200);
+}
+
+/**
+ * 把各种失败翻成中文。集中在这一处，聊天页和「测试连接」共用同一套说法。
+ *
+ * 状态码那几条给的是**下一步做什么**，不是状态码的含义 ——
+ * 用户看到「404」不知道该改哪儿，看到「检查地址是否漏了 /v1」才知道。
+ */
+export function describeLLMError(err: unknown): string {
+  // 用户自己点了停止，不是错误
+  if (err instanceof Error && err.name === 'AbortError') return '已停止';
+
+  if (err instanceof LLMError) {
+    const s = err.status;
+    if (s === 401 || s === 403) return 'API Key 无效，或这把 Key 没有这个模型的权限';
+    if (s === 404) return '地址或模型名不对（404）。检查地址是否漏了 /v1，以及模型名是否正确';
+    if (s === 429) return '被限流了，等一会儿再试';
+    if (s !== null && s >= 500) return `服务商出错了（${s}），稍后再试`;
+    if (s !== null && s >= 400) return `请求被拒绝（${s}）：${err.message}`;
+    return err.message;
+  }
+
+  // fetch 在网络层失败时抛 TypeError，浏览器的 message 只有干巴巴一句
+  // "Failed to fetch"，不说原因。这里把可能的原因一次列全
+  if (err instanceof TypeError) {
+    return '请求发不出去。常见原因：地址填错、Key 无效、断网，或该服务不允许浏览器直接调用（CORS）';
+  }
+
+  if (err instanceof Error && err.message) return err.message;
+  return '请求失败，未知原因';
+}
+
+/**
+ * 流式聊天。逐段吐出增量文本。
+ *
+ * 分帧交给 sse.ts，这里只管 HTTP 和「什么时候算结束」。
+ */
+export async function* streamChat(
+  cfg: LLMConfig,
+  system: string,
+  turns: ChatTurn[],
+  signal: AbortSignal,
+): AsyncGenerator<string, void, void> {
+  const { url, headers, body } = buildRequest(cfg, system, turns, true);
+
+  // 调用裸 fetch，不写 window.fetch —— 测试环境里 dom.window 上没有 fetch
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!res.ok) throw new LLMError(await readErrorBody(res), res.status);
+  if (!res.body) {
+    throw new LLMError('服务商没有返回流式内容，可能它不支持 stream', null);
+  }
+
+  const decode = createSSEDecoder();
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      // 没见到结束哨兵就断了 = 正常收尾，不是错误。有些厂商不发 [DONE]
+      if (done) break;
+
+      for (const frame of decode(value)) {
+        if (isStreamEnd(cfg.protocol, frame)) return;
+
+        const streamErr = extractStreamError(cfg.protocol, frame);
+        if (streamErr) throw new LLMError(streamErr, null);
+
+        const delta = extractDelta(cfg.protocol, frame);
+        if (delta !== null) yield delta;
+      }
+    }
+  } finally {
+    // 停止 / 出错 / 组件卸载时把连接关掉。少了这一步，「停止」之后请求
+    // 仍在服务端跑完并计费
+    void reader.cancel().catch(() => {});
+  }
+}
+
+/**
+ * 这一帧是不是结束哨兵。
+ *
+ * OpenAI 兼容发 `data: [DONE]`；Anthropic 发 `event: message_stop`。
+ * Anthropic 这边看的是 JSON 里的 type 而不是 SSE 的 event: 行 ——
+ * 有网关会把 event: 行吃掉，type 字段则一直都在。
+ */
+export function isStreamEnd(protocol: LLMProtocol, frame: SSEFrame): boolean {
+  if (protocol === 'openai') return frame.data.trim() === '[DONE]';
+  return parseJSON(frame.data)?.type === 'message_stop';
+}
+
+/**
+ * 流中途下发的错误。返回 null 表示这一帧不是错误。
+ *
+ * 服务端已经用 200 开头之后才出错时走这条路（限流、内容审核、上游超时），
+ * 不认的话表现就是「回答答到一半没了」，而用户完全不知道发生了什么。
+ */
+export function extractStreamError(protocol: LLMProtocol, frame: SSEFrame): string | null {
+  const payload = parseJSON(frame.data);
+  if (!payload) return null;
+
+  if (protocol === 'openai') {
+    if (payload.error === undefined) return null;
+    return errorMessage(payload.error) ?? '服务端返回了一个错误';
+  }
+
+  if (payload.type !== 'error') return null;
+  return errorMessage(payload.error) ?? '服务端返回了一个错误';
+}
+
+/**
+ * 从一帧里取增量文本。返回 null 表示这一帧没有文本 ——
+ * 心跳、角色帧、`choices: []`、结束帧都走这里，**都不是错误**。
+ * 坏帧绝不能中断整条流，否则一句中文里夹一个空帧就前功尽弃。
+ */
+export function extractDelta(protocol: LLMProtocol, frame: SSEFrame): string | null {
+  if (frame.data === '[DONE]') return null;
+  const payload = parseJSON(frame.data);
+  if (!payload) return null;
+
+  if (protocol === 'openai') {
+    const choices = payload.choices;
+    if (!Array.isArray(choices) || choices.length === 0) return null;
+    const delta = (choices[0] as { delta?: { content?: unknown } } | undefined)?.delta;
+    const content = delta?.content;
+    // 带推理的模型会另发 reasoning_content 帧（甚至和 content 同帧）。
+    // 那是模型的草稿，不是回答，不给用户看
+    return typeof content === 'string' && content !== '' ? content : null;
+  }
+
+  if (payload.type !== 'content_block_delta') return null;
+  const delta = payload.delta as { type?: unknown; text?: unknown } | undefined;
+  if (delta?.type !== 'text_delta') return null;
+  return typeof delta.text === 'string' && delta.text !== '' ? delta.text : null;
+}
+
+/**
+ * 打一次非流式请求，只为确认「地址 / Key / 模型名」这三样都对。
+ *
+ * 列为必做而非可选：真机上不可测的那部分（服务商的真实行为、真实 CORS）
+ * 只能靠它把结果交回用户自查。
+ */
+export async function testConnection(cfg: LLMConfig): Promise<{ ok: boolean; detail: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+
+  try {
+    // Anthropic 的 max_tokens 是必填的，探活时按 PROBE_MAX_TOKENS 封顶；
+    // OpenAI 兼容这边保持用户自己的设置（0 = 干脆不发这个字段）
+    const probe: LLMConfig =
+      cfg.protocol === 'anthropic'
+        ? { ...cfg, maxTokens: Math.min(cfg.maxTokens || PROBE_MAX_TOKENS, PROBE_MAX_TOKENS) }
+        : cfg;
+
+    const { url, headers, body } = buildRequest(probe, '', [{ role: 'user', content: 'hi' }], false);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const detail = await readErrorBody(res);
+      // 与聊天失败共用一套说法，用户在两个地方看到的是同一种解释
+      return { ok: false, detail: describeLLMError(new LLMError(detail, res.status)) };
+    }
+    return { ok: true, detail: '连接成功，模型可用' };
+  } catch (err) {
+    if (controller.signal.aborted) return { ok: false, detail: '超时了：20 秒没有响应' };
+    return { ok: false, detail: describeLLMError(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface ProviderPreset {
+  label: string;
+  protocol: LLMProtocol;
+  /** 空串表示「自定义」：选了不覆盖用户已经填的内容 */
+  baseUrl: string;
+  /**
+   * 模型名。**只作 placeholder 与「选择预设时填入空框」用** ——
+   * 各家的模型名迭代很快，写死的值过几个月就会 404，
+   * 所以界面上要标一句「以服务商文档为准」，让人知道这里可以改。
+   */
+  modelHint?: string;
+}
+
+/**
+ * 常见服务商的预设。选预设 = 帮忙填字段，不加锁：所有字段随时可改。
+ *
+ * 地址是各家文档里的 OpenAI 兼容端点。它们仍可能变，所以界面上要实时
+ * 显示拼出来的完整地址、并提供「测试连接」—— 真伪交给那两样，而不是这里。
+ */
+export const PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    label: 'Anthropic',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com/v1',
+    modelHint: 'claude-sonnet-5',
+  },
+  {
+    label: 'OpenAI',
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    modelHint: 'gpt-4o',
+  },
+  {
+    label: 'DeepSeek',
+    protocol: 'openai',
+    baseUrl: 'https://api.deepseek.com/v1',
+    modelHint: 'deepseek-chat',
+  },
+  {
+    label: '月之暗面 Kimi',
+    protocol: 'openai',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    modelHint: 'moonshot-v1-8k',
+  },
+  {
+    label: '智谱 GLM',
+    protocol: 'openai',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    modelHint: 'glm-4-plus',
+  },
+  {
+    label: '阿里通义',
+    protocol: 'openai',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    modelHint: 'qwen-plus',
+  },
+  {
+    label: '硅基流动',
+    protocol: 'openai',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    modelHint: 'deepseek-ai/DeepSeek-V3',
+  },
+  {
+    label: 'OpenRouter',
+    protocol: 'openai',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    modelHint: 'anthropic/claude-sonnet-5',
+  },
+  {
+    label: 'Ollama（本机）',
+    protocol: 'openai',
+    baseUrl: 'http://localhost:11434/v1',
+    modelHint: 'qwen2.5:14b',
+  },
+  {
+    label: 'LM Studio（本机）',
+    protocol: 'openai',
+    baseUrl: 'http://localhost:1234/v1',
+    modelHint: 'local-model',
+  },
+  { label: '自定义', protocol: 'openai', baseUrl: '' },
+];

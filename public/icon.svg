@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="bbnote">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6f9bff"/>
+      <stop offset="1" stop-color="#3a63cf"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="114" fill="url(#bg)"/>
+
+  <!-- 杠铃：中间横杆 -->
+  <rect x="128" y="238" width="256" height="36" rx="18" fill="#ffffff"/>
+
+  <!-- 左侧配重片 -->
+  <rect x="88" y="168" width="48" height="176" rx="24" fill="#ffffff"/>
+  <rect x="148" y="196" width="38" height="120" rx="19" fill="#ffffff" opacity="0.82"/>
+
+  <!-- 右侧配重片 -->
+  <rect x="376" y="168" width="48" height="176" rx="24" fill="#ffffff"/>
+  <rect x="326" y="196" width="38" height="120" rx="19" fill="#ffffff" opacity="0.82"/>
+</svg>

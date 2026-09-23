@@ -1,0 +1,401 @@
+/**
+ * bbnote 数据模型
+ *
+ * 三条贯穿所有实体的约定，是为「未来多端共用」留的口子，不是洁癖：
+ *  1. 主键一律 UUID 字符串 —— 自增整数在多设备合并时必然冲突
+ *  2. 每张表都有 createdAt / updatedAt —— 未来同步靠它做冲突裁决
+ *  3. 删除一律软删除（deletedAt）—— 否则「删除」这个动作无法传播到其他设备
+ */
+
+export type ID = string;
+export type Millis = number;
+/** 'YYYY-MM-DD'，本地日期。刻意不用 Date/时间戳：体重是「哪一天」的属性，不是「哪一刻」 */
+export type DateStr = string;
+
+export type MuscleGroup =
+  | 'chest'
+  | 'back'
+  | 'shoulders'
+  | 'legs'
+  | 'glutes'
+  | 'arms'
+  | 'core'
+  | 'cardio'
+  | 'other';
+
+export type Equipment =
+  | 'barbell'
+  | 'dumbbell'
+  | 'machine'
+  | 'cable'
+  | 'bodyweight'
+  | 'other';
+
+/**
+ * 记录方式，决定记录界面的表单长什么样。
+ * weight_reps 深蹲/卧推 | reps_only 引体/俯卧撑 | weight_time 负重平板 | time 平板支撑
+ */
+export type MetricType = 'weight_reps' | 'reps_only' | 'weight_time' | 'time';
+
+export type SessionStatus = 'in_progress' | 'completed' | 'discarded';
+
+export type GoalMetric =
+  | 'weight'
+  | 'body_fat'
+  | 'exercise_1rm'
+  | 'exercise_max_weight'
+  | 'weekly_volume';
+
+export type GoalStatus = 'active' | 'achieved' | 'abandoned';
+
+/** 所有实体的公共字段 */
+export interface BaseEntity {
+  id: ID;
+  createdAt: Millis;
+  updatedAt: Millis;
+  deletedAt?: Millis | null;
+}
+
+/** 动作库定义。用户可自定义、可归档 */
+export interface Exercise extends BaseEntity {
+  name: string;
+  nameEn?: string;
+  muscleGroup: MuscleGroup;
+  secondaryMuscles?: MuscleGroup[];
+  equipment: Equipment;
+  metricType: MetricType;
+  /** 归档而非删除：历史训练记录仍然引用它，删掉会让旧记录变成孤儿 */
+  isArchived: boolean;
+  /** 是否内置种子动作。种子动作允许改名和归档，但不允许删除 */
+  isSeed?: boolean;
+  notes?: string;
+}
+
+/** 一次训练 */
+export interface WorkoutSession extends BaseEntity {
+  startedAt: Millis;
+  endedAt?: Millis | null;
+  status: SessionStatus;
+  title?: string;
+  notes?: string;
+  /** 当天体重快照，用于自重动作的容量估算 */
+  bodyweightKg?: number | null;
+}
+
+/** 一次训练里的某个动作（与动作库是多对一） */
+export interface WorkoutExercise extends BaseEntity {
+  sessionId: ID;
+  exerciseId: ID;
+  order: number;
+  notes?: string;
+  /**
+   * 动作名快照。动作库里改了名或归档后，历史训练记录仍应显示当时的名字 ——
+   * 否则回看三个月前的训练会看到一堆陌生的新名字。
+   */
+  exerciseNameSnapshot: string;
+}
+
+/** 单组记录 —— 整个应用最核心的一张表 */
+export interface SetEntry extends BaseEntity {
+  workoutExerciseId: ID;
+  /** 冗余字段：按次取全部组只走一个索引，不必先查 workoutExercises */
+  sessionId: ID;
+  /** 冗余字段：算容量、算 PR 只走一个索引 */
+  exerciseId: ID;
+  /** 该动作内的第几组，1 起 */
+  setIndex: number;
+  /** 自重动作为 0 */
+  weightKg: number;
+  reps: number;
+  /** metricType 为 time / weight_time 时使用 */
+  durationSec?: number | null;
+  /** 剩余次数 Reps In Reserve，0 表示力竭 */
+  rir?: number | null;
+  restSec?: number | null;
+  /** 热身组不计入容量统计，也不参与 PR 判定 */
+  isWarmup: boolean;
+  isFailure?: boolean;
+  completedAt: Millis;
+}
+
+/** 身体数据。date 上有唯一索引，一天只允许一条 */
+export interface BodyMetric extends BaseEntity {
+  date: DateStr;
+  weightKg?: number | null;
+  bodyFatPct?: number | null;
+  heightCm?: number | null;
+  note?: string;
+  // BMI 不入库：由 weightKg / (heightCm/100)^2 实时派生，存了就要担心两处不一致
+}
+
+/**
+ * 身体指标的分类，只影响指标库里的分组和文案（对齐动作库按肌群分组）
+ */
+export type MeasureCategory = 'training' | 'cardio' | 'girth' | 'blood' | 'other';
+
+/**
+ * 指标的一项子值。
+ *
+ * key 创建之后不可变 —— 已记录的数值是按 key 存的，改了 key 那些值就成了孤儿。
+ * 名字（label）随时能改，key 不能。
+ */
+export interface MeasureComponent {
+  key: string;
+  label: string;
+}
+
+/**
+ * 身体指标的定义（内置的最大握力是一种，用户自建的血压也是同一种）。
+ *
+ * 注意和上面的 MetricType 区分：那是「一组训练怎么记录」（重量×次数 / 仅次数），
+ * 说的是动作；这里说的是「身体上量出来的一项数值」。两个名字很像，别串了。
+ *
+ * 分项用来装「一次测量必然同时产出」的数值：血压的收缩压/舒张压、握力的左右手、
+ * 一份化验单上的血脂四项。互相独立的数值（腰围和胸围）各自做成独立指标 ——
+ * 否则用户只想记腰围，却被迫连胸围一起加进每日记录。
+ *
+ * 单值指标的 components 恰好一项、key 为 'value'、label 为空串，
+ * 这样所有读写路径统一按 key 取值，代码里不必到处判断「有没有分项」。
+ */
+export interface MeasureType extends BaseEntity {
+  label: string;
+  /** 无量纲时为空串 */
+  unit: string;
+  components: MeasureComponent[];
+  /** 显示与输入的小数位，0–2 */
+  decimals: number;
+  category: MeasureCategory;
+  /** 是否已加入每日记录。库里的指标不一定都要天天记 */
+  isTracked: boolean;
+  isArchived: boolean;
+  /** 内置指标：可改名、可归档，但不允许删除 */
+  isSeed?: boolean;
+  sortOrder: number;
+}
+
+/**
+ * 某天某项指标的值。唯一索引 [typeId+date] 强制「一项指标一天只有一条」，
+ * 与 BodyMetric 的「一天一条」是同一条规矩。
+ */
+export interface Measure extends BaseEntity {
+  date: DateStr;
+  typeId: ID;
+  /** 只存填过的分项。缺项 = 那天没测这一项，与 BodyMetric 里 null 同义 */
+  values: Record<string, number>;
+}
+
+export interface Goal extends BaseEntity {
+  title: string;
+  metric: GoalMetric;
+  /** metric 与动作相关时必填 */
+  exerciseId?: ID | null;
+  startValue: number;
+  targetValue: number;
+  startDate: DateStr;
+  targetDate: DateStr;
+  /** 只影响文案和配色，不参与计算 */
+  direction: 'increase' | 'decrease';
+  status: GoalStatus;
+}
+
+/**
+ * 大模型接口协议。只有这两种 —— 其余厂商几乎都提供 OpenAI 兼容端点，
+ * 用 openai 这一支加上改地址就能接上。
+ */
+export type LLMProtocol = 'openai' | 'anthropic';
+
+/**
+ * 一份大模型服务的配置。用户可以存多份（DeepSeek 一份、本机 Ollama 一份），
+ * 启用其中一份，聊天时用启用中的那份。
+ *
+ * 这张表**不进备份文件**。理由见 repo.ts 里 exportBackup 的注释：
+ * 备份是一个会被分享出去的 JSON，而 API Key 一旦进去就跟着到处跑。
+ */
+export interface AIProvider extends BaseEntity {
+  label: string;
+  protocol: LLMProtocol;
+  /** 规范化后的地址，见 llm.ts 的 normalizeBaseUrl */
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  /**
+   * 回复长度上限。Anthropic 必填（不给直接 400）；
+   * OpenAI 兼容协议留空表示干脆不发这个字段，省掉「推理模型只认
+   * max_completion_tokens」那一类兼容性问题。
+   */
+  maxTokens: number;
+  isActive: boolean;
+}
+
+/** 一个会话。消息另存，靠 threadId 关联 */
+export interface AIThread extends BaseEntity {
+  title: string;
+  /** 用的是哪份配置。配置被删后这里会悬空，历史记录照常可读 */
+  providerId: ID;
+  /** 以下三个是列表页的冗余字段：免得为了画一列标题把全部消息读一遍 */
+  lastMessageAt: Millis;
+  lastMessagePreview: string;
+  messageCount: number;
+}
+
+export type AIMessageRole = 'user' | 'assistant';
+
+/** ok 正常答完 ｜ stopped 用户点了停止 ｜ error 出错或超时 */
+export type AIMessageFinish = 'ok' | 'stopped' | 'error';
+
+export interface AIMessage extends BaseEntity {
+  threadId: ID;
+  role: AIMessageRole;
+  content: string;
+  /**
+   * 会话内序号，0 起。
+   *
+   * **刻意不用 createdAt 排序**：用户消息和它的回复可能落在同一毫秒里
+   * （本地写完用户消息就发请求，模型答得快时确实会撞），靠时间戳排顺序
+   * 会随机翻转。序号是唯一稳定的依据。
+   */
+  seq: number;
+  finish: AIMessageFinish;
+  /** finish 为 error 时给用户看的原因 */
+  errorText?: string;
+  /** 答这条用的模型名快照，回看时知道是谁答的 */
+  model?: string;
+}
+
+/** 全局设置，单例 */
+export interface AppSettings {
+  id: 'singleton';
+  heightCm?: number | null;
+  unit: 'kg' | 'lb';
+  defaultRestSec: number;
+  /** 上次导出备份的时间，超过 7 天首页提醒 */
+  lastBackupAt?: Millis | null;
+  /**
+   * 第一次发送消息前的知情同意时间。这个 app 原本是纯本地的，
+   * 往外发数据必须是用户明确点过头的 —— 为空时不允许发出任何请求。
+   */
+  aiConsentedAt?: Millis | null;
+  createdAt: Millis;
+  updatedAt: Millis;
+}
+
+/** 键值表，存 schemaVersion 之类的元信息 */
+export interface MetaKV {
+  key: string;
+  value: unknown;
+}
+
+/** 导出/导入的备份格式。同时也是未来接同步时的传输格式 */
+export interface BackupFile {
+  format: 'bbnote-backup';
+  schemaVersion: number;
+  exportedAt: Millis;
+  appVersion: string;
+  data: {
+    exercises: Exercise[];
+    sessions: WorkoutSession[];
+    workoutExercises: WorkoutExercise[];
+    sets: SetEntry[];
+    bodyMetrics: BodyMetric[];
+    goals: Goal[];
+    // v2 新增。v1 的备份里没有这两项，导入时按空数组处理
+    measureTypes: MeasureType[];
+    measures: Measure[];
+    // v3 新增的对话记录（v1/v2 备份里没有，导入按空数组处理）。
+    // 注意这里**没有 aiProviders** —— 模型配置不进备份，API Key 不该跟着备份文件走。
+    // 那个类型定义在文件上方，跟这里缺席是同一件事的两面。
+    aiThreads: AIThread[];
+    aiMessages: AIMessage[];
+  };
+}
+
+/** v3：AI 助手（模型配置 + 对话记录） */
+export const SCHEMA_VERSION = 3;
+
+/** 肌群的中文名 */
+export const MUSCLE_GROUP_LABEL: Record<MuscleGroup, string> = {
+  chest: '胸',
+  back: '背',
+  shoulders: '肩',
+  legs: '腿',
+  glutes: '臀',
+  arms: '手臂',
+  core: '核心',
+  cardio: '有氧',
+  other: '其他',
+};
+
+export const EQUIPMENT_LABEL: Record<Equipment, string> = {
+  barbell: '杠铃',
+  dumbbell: '哑铃',
+  machine: '固定器械',
+  cable: '绳索',
+  bodyweight: '自重',
+  other: '其他',
+};
+
+export const METRIC_TYPE_LABEL: Record<MetricType, string> = {
+  weight_reps: '重量 × 次数',
+  reps_only: '仅次数',
+  weight_time: '负重 × 时间',
+  time: '仅时间',
+};
+
+export const MEASURE_CATEGORY_LABEL: Record<MeasureCategory, string> = {
+  training: '训练相关',
+  cardio: '心肺',
+  girth: '围度',
+  blood: '血液代谢',
+  other: '其他',
+};
+
+export const GOAL_METRIC_LABEL: Record<GoalMetric, string> = {
+  weight: '体重',
+  body_fat: '体脂率',
+  exercise_1rm: '动作估算 1RM',
+  exercise_max_weight: '动作最大重量',
+  weekly_volume: '周训练容量',
+};
+
+export const GOAL_METRIC_UNIT: Record<GoalMetric, string> = {
+  weight: 'kg',
+  body_fat: '%',
+  exercise_1rm: 'kg',
+  exercise_max_weight: 'kg',
+  weekly_volume: 'kg',
+};
+
+export const LLM_PROTOCOL_LABEL: Record<LLMProtocol, string> = {
+  openai: 'OpenAI 兼容',
+  anthropic: 'Anthropic',
+};
+
+/** 单值指标那个唯一分项的 key */
+export const SINGLE_COMPONENT_KEY = 'value';
+
+/** 分项数上限。血脂四项是常规化验单里分项最多的一项，图表分类色也到 4 色为止 */
+export const MAX_COMPONENTS = 4;
+
+/**
+ * 取某个分项的值。
+ * 开着 noUncheckedIndexedAccess，values[key] 的类型是 number | undefined，
+ * 这里统一收敛成 number | null，免得每个调用点各写一遍兜底。
+ */
+export function componentValue(m: Measure | undefined, key: string): number | null {
+  const v = m?.values[key];
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+/**
+ * 每种器材的配重步进（kg）。用于记录界面的 +/- 按钮。
+ * 杠铃最小配重是 2.5kg（一边 1.25kg 片），哑铃通常 1kg 起步，
+ * 固定器械多为 5kg 一档，绳索可微调到 2.5kg。
+ */
+export const WEIGHT_STEP: Record<Equipment, number> = {
+  barbell: 2.5,
+  dumbbell: 1,
+  machine: 5,
+  cable: 2.5,
+  bodyweight: 2.5,
+  other: 1,
+};

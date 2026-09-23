@@ -1,0 +1,1386 @@
+import { db } from './db';
+import { buildSeedExercises, buildSeedMeasureTypes, isSeedId } from './seed';
+import { AI_CONTEXT_LIMITS, type AIContextSnapshot } from '../lib/aiContext';
+import { bmi, computeRecord, weeklyBuckets, weightTrend, workingSets } from '../lib/calc';
+import { addDays, recentWeekStarts, toDateStr, todayStr, weekKey } from '../lib/date';
+import { normalizeBaseUrl } from '../lib/llm';
+import {
+  LLM_PROTOCOL_LABEL,
+  SCHEMA_VERSION,
+  SINGLE_COMPONENT_KEY,
+  type AIMessage,
+  type AIMessageFinish,
+  type AIMessageRole,
+  type AIProvider,
+  type AIThread,
+  type AppSettings,
+  type BackupFile,
+  type BodyMetric,
+  type DateStr,
+  type Exercise,
+  type Goal,
+  type ID,
+  type LLMProtocol,
+  type Measure,
+  type MeasureCategory,
+  type MeasureComponent,
+  type MeasureType,
+  type Millis,
+  type MuscleGroup,
+  type SetEntry,
+  type WorkoutExercise,
+  type WorkoutSession,
+} from './types';
+
+/**
+ * 全部数据读写的唯一入口。
+ *
+ * 组件不直接碰 Dexie —— 将来加多端同步时，脏标记、变更日志、冲突裁决
+ * 都只需要在这一个文件里做，不必去改任何界面代码。
+ */
+
+export function newId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  // crypto.randomUUID() 只在安全上下文（HTTPS / localhost）可用。
+  // 用局域网 http 在手机上调试时会拿不到，这里退化处理。
+  // 对本应用的数据量来说，时间戳 + 随机后缀的碰撞概率可以忽略。
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const now = (): Millis => Date.now();
+
+// ─────────────────────────────────────────────────────────
+// 初始化
+// ─────────────────────────────────────────────────────────
+
+const SETTINGS_ID = 'singleton' as const;
+
+export async function bootstrap(): Promise<void> {
+  await db.transaction('rw', db.exercises, db.measureTypes, db.meta, db.settings, async () => {
+    // 播种动作库。只补缺的，不覆盖已有的：用户改了内置动作的名字或把它归档了，
+    // 下次启动不该被种子定义改回去。
+    const seeded = buildSeedExercises(now());
+    const existing = await db.exercises.bulkGet(seeded.map((e) => e.id));
+    const missing = seeded.filter((_, i) => !existing[i]);
+    if (missing.length > 0) {
+      await db.exercises.bulkAdd(missing);
+    }
+
+    // 播种指标库。规矩同上：用户把「最大握力」移出了每日记录、给「血压」改了名，
+    // 都不该被下一次启动的种子定义抹掉。
+    const seededMeasures = buildSeedMeasureTypes(now());
+    const existingMeasures = await db.measureTypes.bulkGet(seededMeasures.map((m) => m.id));
+    const missingMeasures = seededMeasures.filter((_, i) => !existingMeasures[i]);
+    if (missingMeasures.length > 0) {
+      await db.measureTypes.bulkAdd(missingMeasures);
+    }
+
+    const settings = await db.settings.get(SETTINGS_ID);
+    if (!settings) {
+      const t = now();
+      await db.settings.add({
+        id: SETTINGS_ID,
+        unit: 'kg',
+        defaultRestSec: 90,
+        heightCm: null,
+        lastBackupAt: null,
+        createdAt: t,
+        updatedAt: t,
+      });
+    }
+
+    await db.meta.put({ key: 'schemaVersion', value: SCHEMA_VERSION });
+  });
+}
+
+export async function getSettings(): Promise<AppSettings> {
+  const s = await db.settings.get(SETTINGS_ID);
+  if (s) return s;
+  const t = now();
+  const fresh: AppSettings = {
+    id: SETTINGS_ID,
+    unit: 'kg',
+    defaultRestSec: 90,
+    heightCm: null,
+    lastBackupAt: null,
+    createdAt: t,
+    updatedAt: t,
+  };
+  await db.settings.put(fresh);
+  return fresh;
+}
+
+export async function updateSettings(patch: Partial<Omit<AppSettings, 'id'>>): Promise<void> {
+  const current = await getSettings();
+  await db.settings.put({ ...current, ...patch, id: SETTINGS_ID, updatedAt: now() });
+}
+
+// ─────────────────────────────────────────────────────────
+// 动作库
+// ─────────────────────────────────────────────────────────
+
+export async function listExercises(includeArchived = false): Promise<Exercise[]> {
+  const all = await db.exercises.toArray();
+  const alive = all.filter((e) => !e.deletedAt);
+  return (includeArchived ? alive : alive.filter((e) => !e.isArchived)).sort(
+    (a, b) => a.muscleGroup.localeCompare(b.muscleGroup) || a.name.localeCompare(b.name, 'zh'),
+  );
+}
+
+export async function getExercise(id: ID): Promise<Exercise | undefined> {
+  const e = await db.exercises.get(id);
+  return e && !e.deletedAt ? e : undefined;
+}
+
+export async function createExercise(
+  input: Pick<Exercise, 'name' | 'muscleGroup' | 'equipment' | 'metricType'> &
+    Partial<Pick<Exercise, 'nameEn' | 'secondaryMuscles' | 'notes'>>,
+): Promise<Exercise> {
+  const t = now();
+  const exercise: Exercise = {
+    id: newId(),
+    name: input.name.trim(),
+    nameEn: input.nameEn?.trim() || undefined,
+    muscleGroup: input.muscleGroup,
+    secondaryMuscles: input.secondaryMuscles ?? [],
+    equipment: input.equipment,
+    metricType: input.metricType,
+    isArchived: false,
+    isSeed: false,
+    notes: input.notes,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.exercises.add(exercise);
+  return exercise;
+}
+
+export async function updateExercise(id: ID, patch: Partial<Exercise>): Promise<void> {
+  const existing = await db.exercises.get(id);
+  if (!existing) return;
+  // 禁止通过 patch 改写主键和时间戳
+  const { id: _ignoredId, createdAt: _ignoredCreatedAt, ...safe } = patch;
+  await db.exercises.put({ ...existing, ...safe, id, updatedAt: now() });
+}
+
+export async function setExerciseArchived(id: ID, archived: boolean): Promise<void> {
+  await updateExercise(id, { isArchived: archived });
+}
+
+/**
+ * 删除动作。内置动作只能归档不能删 —— 删掉它们不会省事，
+ * 只会让「为什么我少了个动作」变成以后要查的 bug。
+ */
+export async function deleteExercise(id: ID): Promise<{ ok: boolean; reason?: string }> {
+  if (isSeedId(id)) {
+    return { ok: false, reason: '内置动作不能删除，可以改为归档' };
+  }
+  const used = await db.sets.where('exerciseId').equals(id).count();
+  if (used > 0) {
+    return { ok: false, reason: `该动作有 ${used} 组历史记录，不能删除，请改为归档` };
+  }
+  await updateExercise(id, { deletedAt: now() });
+  return { ok: true };
+}
+
+// ─────────────────────────────────────────────────────────
+// 训练
+// ─────────────────────────────────────────────────────────
+
+/** 取进行中的训练。同一时间最多只应有一个 */
+export async function getActiveSession(): Promise<WorkoutSession | undefined> {
+  const list = await db.sessions.where('status').equals('in_progress').toArray();
+  return list.filter((s) => !s.deletedAt).sort((a, b) => b.startedAt - a.startedAt)[0];
+}
+
+function makeInProgressSession(title: string | undefined, t: Millis): WorkoutSession {
+  return {
+    id: newId(),
+    startedAt: t,
+    endedAt: null,
+    status: 'in_progress',
+    title,
+    notes: undefined,
+    bodyweightKg: null,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+}
+
+export async function startSession(title?: string): Promise<WorkoutSession> {
+  // 先收尾可能残留的进行中训练，避免出现两个 in_progress
+  const existing = await getActiveSession();
+  if (existing) return existing;
+
+  const session = makeInProgressSession(title, now());
+  await db.sessions.add(session);
+  return session;
+}
+
+export interface StartSessionResult {
+  session: WorkoutSession;
+  /** true = 这次新建了训练；false = 复用了已有的一次进行中训练 */
+  created: boolean;
+}
+
+/**
+ * 建一次训练并挂上选好的动作 —— 准备页点「开始训练」走的就是这里。
+ *
+ * 整个写入是一个事务：训练头和它的全部动作要么一起存在，要么都不存在。
+ * 否则中途失败会留下一次「进行中」但没有任何动作的训练，
+ * 首页挂着「继续训练」，点进去却是空的。
+ *
+ * 动作全都解析不出来（或压根没传）时返回 null，不建空 session。
+ */
+export async function startSessionWithExercises(
+  exerciseIds: ID[],
+  title?: string,
+): Promise<StartSessionResult | null> {
+  // 去重但保持用户挑选的顺序 —— 顺序就是今天打算练的顺序
+  const unique: ID[] = [];
+  for (const id of exerciseIds) {
+    if (!unique.includes(id)) unique.push(id);
+  }
+
+  return db.transaction('rw', db.sessions, db.workoutExercises, db.exercises, async () => {
+    // 解析动作放在事务里：用户可能挑完动作之后又去动作库把它删了。
+    // 解析不出来的直接丢掉，而不是建完再报错
+    const resolved: Exercise[] = [];
+    for (const id of unique) {
+      const e = await getExercise(id);
+      if (e) resolved.push(e);
+    }
+    if (resolved.length === 0) return null;
+
+    // 复用进行中的训练，与 startSession() 保持同一套语义。
+    // 这一读必须在事务内 —— 放在事务外，两个入口前后脚进来会各建一个 session
+    const active = await getActiveSession();
+    const created = !active;
+    const t = now();
+    const session = active ?? makeInProgressSession(title, t);
+    if (created) await db.sessions.add(session);
+
+    // 基数必须在插入之前一次性算出来。边插边读的话，read 会把刚写进去的算进来，
+    // 序号会变成 0、2、5…… 这种跳着的值
+    const siblings = await db.workoutExercises.where('sessionId').equals(session.id).toArray();
+    const base = nextOrder(siblings);
+
+    await db.workoutExercises.bulkAdd(
+      resolved.map((e, i) => ({
+        id: newId(),
+        sessionId: session.id,
+        exerciseId: e.id,
+        order: base + i,
+        // 存名字快照，动作改名后历史记录仍显示当时的名字
+        exerciseNameSnapshot: e.name,
+        createdAt: t,
+        updatedAt: t,
+        deletedAt: null,
+      })),
+    );
+
+    return { session, created };
+  });
+}
+
+/**
+ * 下一个可用的排序号 = 现有最大 order + 1。
+ *
+ * 不能用「存活动作个数」：中间移除过一个动作之后，个数会比最大 order 小，
+ * 新动作就会拿到一个已经被人占着的号，两个动作的先后变成不确定的
+ */
+function nextOrder(siblings: WorkoutExercise[]): number {
+  let max = -1;
+  for (const we of siblings) {
+    if (we.deletedAt) continue;
+    if (we.order > max) max = we.order;
+  }
+  return max + 1;
+}
+
+/**
+ * 「复制上次」用的模板：最近一次**真正练过**的训练（至少有一个动作）。
+ *
+ * 只看最近的若干次 —— 完成但一个动作都没有的训练是空壳，
+ * 拿它当模板等于什么都没复制，所以遇到就继续往回找。
+ */
+export async function getLastSessionTemplate(): Promise<
+  { session: WorkoutSession; exerciseIds: ID[] } | undefined
+> {
+  const completed = (await db.sessions.where('status').equals('completed').toArray())
+    .filter((s) => !s.deletedAt)
+    .sort((a, b) => b.startedAt - a.startedAt)
+    // 往回找 20 次足够了。不设上限的话，极端数据下这里会把整张表扫一遍，
+    // 而它是每次打开准备页都要跑的
+    .slice(0, 20);
+
+  for (const session of completed) {
+    const list = await listWorkoutExercises(session.id);
+    if (list.length > 0) {
+      return { session, exerciseIds: list.map((we) => we.exerciseId) };
+    }
+  }
+  return undefined;
+}
+
+export async function updateSession(id: ID, patch: Partial<WorkoutSession>): Promise<void> {
+  const existing = await db.sessions.get(id);
+  if (!existing) return;
+  const { id: _id, createdAt: _createdAt, ...safe } = patch;
+  await db.sessions.put({ ...existing, ...safe, id, updatedAt: now() });
+}
+
+export async function finishSession(id: ID): Promise<void> {
+  await updateSession(id, { status: 'completed', endedAt: now() });
+}
+
+export async function discardSession(id: ID): Promise<void> {
+  await updateSession(id, { status: 'discarded', endedAt: now() });
+}
+
+/** 彻底删除一次训练及其全部动作和组 */
+export async function deleteSession(id: ID): Promise<void> {
+  await db.transaction('rw', db.sessions, db.workoutExercises, db.sets, async () => {
+    const t = now();
+    await db.sets.where('sessionId').equals(id).modify({ deletedAt: t, updatedAt: t });
+    await db.workoutExercises.where('sessionId').equals(id).modify({ deletedAt: t, updatedAt: t });
+    await db.sessions.update(id, { deletedAt: t, updatedAt: t });
+  });
+}
+
+export async function listSessions(limit?: number): Promise<WorkoutSession[]> {
+  const all = (await db.sessions.orderBy('startedAt').reverse().toArray()).filter(
+    (s) => !s.deletedAt && s.status !== 'discarded',
+  );
+  return typeof limit === 'number' ? all.slice(0, limit) : all;
+}
+
+export async function getSession(id: ID): Promise<WorkoutSession | undefined> {
+  const s = await db.sessions.get(id);
+  return s && !s.deletedAt ? s : undefined;
+}
+
+// ── 训练中的动作 ────────────────────────────────────────
+
+export async function listWorkoutExercises(sessionId: ID): Promise<WorkoutExercise[]> {
+  const list = await db.workoutExercises.where('sessionId').equals(sessionId).toArray();
+  return list.filter((we) => !we.deletedAt).sort((a, b) => a.order - b.order);
+}
+
+export async function addWorkoutExercise(sessionId: ID, exerciseId: ID): Promise<WorkoutExercise> {
+  const exercise = await getExercise(exerciseId);
+  if (!exercise) throw new Error(`动作不存在: ${exerciseId}`);
+
+  const siblings = await listWorkoutExercises(sessionId);
+  const t = now();
+  const we: WorkoutExercise = {
+    id: newId(),
+    sessionId,
+    exerciseId,
+    order: nextOrder(siblings),
+    // 存名字快照，动作改名后历史记录仍显示当时的名字
+    exerciseNameSnapshot: exercise.name,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.workoutExercises.add(we);
+  return we;
+}
+
+export async function removeWorkoutExercise(id: ID): Promise<void> {
+  await db.transaction('rw', db.workoutExercises, db.sets, async () => {
+    const t = now();
+    await db.sets.where('workoutExerciseId').equals(id).modify({ deletedAt: t, updatedAt: t });
+    await db.workoutExercises.update(id, { deletedAt: t, updatedAt: t });
+  });
+}
+
+// ── 组 ──────────────────────────────────────────────────
+
+export async function listSetsByWorkoutExercise(workoutExerciseId: ID): Promise<SetEntry[]> {
+  const list = await db.sets.where('workoutExerciseId').equals(workoutExerciseId).toArray();
+  return list.filter((s) => !s.deletedAt).sort((a, b) => a.setIndex - b.setIndex);
+}
+
+export async function listSetsBySession(sessionId: ID): Promise<SetEntry[]> {
+  const list = await db.sets.where('sessionId').equals(sessionId).toArray();
+  return list
+    .filter((s) => !s.deletedAt)
+    .sort((a, b) => a.completedAt - b.completedAt || a.setIndex - b.setIndex);
+}
+
+export interface NewSetInput {
+  workoutExerciseId: ID;
+  sessionId: ID;
+  exerciseId: ID;
+  weightKg: number;
+  reps: number;
+  rir?: number | null;
+  durationSec?: number | null;
+  isWarmup?: boolean;
+}
+
+/** 追加一组。这必须在用户点下按钮的瞬间就落库 —— 手机随时可能被系统杀掉 */
+export async function addSet(input: NewSetInput): Promise<SetEntry> {
+  const siblings = await listSetsByWorkoutExercise(input.workoutExerciseId);
+  const t = now();
+  const entry: SetEntry = {
+    id: newId(),
+    workoutExerciseId: input.workoutExerciseId,
+    sessionId: input.sessionId,
+    exerciseId: input.exerciseId,
+    setIndex: siblings.length + 1,
+    weightKg: input.weightKg,
+    reps: input.reps,
+    durationSec: input.durationSec ?? null,
+    rir: input.rir ?? null,
+    restSec: null,
+    isWarmup: input.isWarmup ?? false,
+    isFailure: false,
+    completedAt: t,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.sets.add(entry);
+  return entry;
+}
+
+export async function updateSet(id: ID, patch: Partial<SetEntry>): Promise<void> {
+  const existing = await db.sets.get(id);
+  if (!existing) return;
+  const { id: _id, createdAt: _createdAt, ...safe } = patch;
+  await db.sets.put({ ...existing, ...safe, id, updatedAt: now() });
+}
+
+export async function deleteSet(id: ID): Promise<void> {
+  const t = now();
+  await db.sets.update(id, { deletedAt: t, updatedAt: t });
+}
+
+// ─────────────────────────────────────────────────────────
+// 身体数据
+// ─────────────────────────────────────────────────────────
+
+export async function listBodyMetrics(): Promise<BodyMetric[]> {
+  const all = await db.bodyMetrics.orderBy('date').toArray();
+  return all.filter((m) => !m.deletedAt);
+}
+
+export async function getBodyMetricByDate(date: DateStr): Promise<BodyMetric | undefined> {
+  const m = await db.bodyMetrics.where('date').equals(date).first();
+  return m && !m.deletedAt ? m : undefined;
+}
+
+export async function getLatestBodyMetric(): Promise<BodyMetric | undefined> {
+  const list = await listBodyMetrics();
+  return list[list.length - 1];
+}
+
+/** 同一天重复录入视为修正，不新建一条 —— 一天只应有一个体重值 */
+export async function upsertBodyMetric(
+  date: DateStr,
+  patch: Pick<BodyMetric, 'weightKg' | 'bodyFatPct'> & { note?: string },
+): Promise<BodyMetric> {
+  // 查找必须**包含**软删除的行：&date 唯一索引不认 deletedAt，
+  // 一条被删掉的记录仍然占着那一天。若这里过滤掉它，下面的 add() 会撞上
+  // 唯一约束抛 ConstraintError —— 而调用方是 void upsert(...)，
+  // 报错被吞掉、弹层照常关闭，用户以为存上了。命中已删除的行就复活它。
+  const existing = await db.bodyMetrics.where('date').equals(date).first();
+  const t = now();
+  if (existing) {
+    const merged: BodyMetric = { ...existing, ...patch, deletedAt: null, updatedAt: t };
+    await db.bodyMetrics.put(merged);
+    return merged;
+  }
+  const fresh: BodyMetric = {
+    id: newId(),
+    date,
+    weightKg: patch.weightKg ?? null,
+    bodyFatPct: patch.bodyFatPct ?? null,
+    heightCm: null,
+    note: patch.note,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.bodyMetrics.add(fresh);
+  return fresh;
+}
+
+export async function deleteBodyMetric(id: ID): Promise<void> {
+  await db.bodyMetrics.update(id, { deletedAt: now(), updatedAt: now() });
+}
+
+// ─────────────────────────────────────────────────────────
+// 身体指标：定义（指标库）
+// ─────────────────────────────────────────────────────────
+
+export async function listMeasureTypes(includeArchived = false): Promise<MeasureType[]> {
+  const all = (await db.measureTypes.toArray()).filter((t) => !t.deletedAt);
+  const list = includeArchived ? all : all.filter((t) => !t.isArchived);
+  return list.sort((a, b) => a.sortOrder - b.sortOrder);
+}
+
+export async function getMeasureType(id: ID): Promise<MeasureType | undefined> {
+  const t = await db.measureTypes.get(id);
+  return t && !t.deletedAt ? t : undefined;
+}
+
+export interface MeasureTypeInput {
+  label: string;
+  unit: string;
+  category: MeasureCategory;
+  decimals: number;
+  /**
+   * 各分项的名字。空数组或省略 = 单值指标。
+   * 只收名字、不收 key —— key 由这里分配，界面碰不到它
+   */
+  componentLabels?: string[];
+}
+
+export async function createMeasureType(input: MeasureTypeInput): Promise<MeasureType> {
+  const all = await listMeasureTypes(true);
+  const labels = (input.componentLabels ?? []).filter((l) => l.trim() !== '');
+  const t = now();
+  const fresh: MeasureType = {
+    id: newId(),
+    label: input.label.trim(),
+    unit: input.unit.trim(),
+    components: labels.length > 0 ? labels.map((label, i) => ({ key: componentKey(i), label: label.trim() })) : singleComponent(),
+    decimals: clampDecimals(input.decimals),
+    category: input.category,
+    isTracked: false,
+    isArchived: false,
+    sortOrder: all.length,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.measureTypes.add(fresh);
+  return fresh;
+}
+
+/**
+ * 位置式 key：c1、c2……
+ * 不从用户输入的文字派生 —— 用户把「左手」打成「左乎」，key 就成了「左乎」，
+ * 而 key 不可改，那批已记录的数值就永远挂在一个错别字底下。
+ */
+function componentKey(index: number): string {
+  return `c${index + 1}`;
+}
+
+function singleComponent(): MeasureComponent[] {
+  return [{ key: SINGLE_COMPONENT_KEY, label: '' }];
+}
+
+function clampDecimals(n: number): number {
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(0, Math.min(2, Math.round(n)));
+}
+
+/**
+ * 只能改这些字段。components 刻意不在其中：分项的 key 变了，已记录的数值
+ * 就成了孤儿；数量变了，多出来的项永远没有值。改名字走 renameComponentLabel。
+ */
+export async function updateMeasureType(
+  id: ID,
+  patch: Partial<Pick<MeasureType, 'label' | 'unit' | 'decimals' | 'category' | 'isTracked' | 'isArchived'>>,
+): Promise<void> {
+  const { label, unit, decimals, ...rest } = patch;
+  await db.measureTypes.update(id, {
+    ...rest,
+    ...(label !== undefined ? { label: label.trim() } : {}),
+    ...(unit !== undefined ? { unit: unit.trim() } : {}),
+    ...(decimals !== undefined ? { decimals: clampDecimals(decimals) } : {}),
+    updatedAt: now(),
+  });
+}
+
+export async function renameComponentLabel(typeId: ID, key: string, label: string): Promise<void> {
+  const type = await getMeasureType(typeId);
+  if (!type) return;
+  const components = type.components.map((c) => (c.key === key ? { ...c, label: label.trim() } : c));
+  await db.measureTypes.update(typeId, { components, updatedAt: now() });
+}
+
+export async function setMeasureTypeTracked(id: ID, isTracked: boolean): Promise<void> {
+  await db.measureTypes.update(id, { isTracked, updatedAt: now() });
+}
+
+/** 内置指标只能归档。已经有记录的也只能归档 —— 删了那些数值就成了孤儿 */
+export async function deleteMeasureType(id: ID): Promise<{ ok: boolean; reason?: string }> {
+  if (isSeedId(id)) {
+    return { ok: false, reason: '内置指标不能删除。如果不想用了，可以归档。' };
+  }
+  const used = await db.measures.where('typeId').equals(id).count();
+  if (used > 0) {
+    return { ok: false, reason: `这个指标已经有 ${used} 条记录，删掉它们就成了孤儿。建议改为归档。` };
+  }
+  await db.measureTypes.update(id, { deletedAt: now(), updatedAt: now() });
+  return { ok: true };
+}
+
+// ─────────────────────────────────────────────────────────
+// 身体指标：记录（某天某项的值）
+// ─────────────────────────────────────────────────────────
+
+export async function listMeasures(): Promise<Measure[]> {
+  const all = await db.measures.orderBy('date').toArray();
+  return all.filter((m) => !m.deletedAt);
+}
+
+export async function listMeasuresByDate(date: DateStr): Promise<Measure[]> {
+  const list = await db.measures.where('date').equals(date).toArray();
+  return list.filter((m) => !m.deletedAt);
+}
+
+export async function listMeasuresByType(typeId: ID): Promise<Measure[]> {
+  const list = await db.measures.where('typeId').equals(typeId).toArray();
+  return list.filter((m) => !m.deletedAt).sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/**
+ * 记下某天某项指标的值。
+ *
+ * 两条语义，写清楚是因为它们最容易在后续改动里悄悄腐烂：
+ *
+ * 1. **整份覆盖，不是补丁。** 调用方永远提交该指标的全部分项，没填的传 null，
+ *    由这里负责剔除。与 upsertBodyMetric 显式传 null 的写法一致。
+ *    「只传改了的那个分项」会让清空某个分项变得做不到。
+ * 2. **一个分项都没填，就把那天的这条软删除。** 用户把值全清空了，
+ *    留一条空记录会让「那天到底记没记」变得说不清。
+ *
+ * 查找包含软删除的行并复活 —— 理由同 upsertBodyMetric：唯一索引不认 deletedAt。
+ */
+export async function upsertMeasure(
+  date: DateStr,
+  typeId: ID,
+  values: Record<string, number | null>,
+): Promise<Measure | undefined> {
+  const kept: Record<string, number> = {};
+  for (const [key, v] of Object.entries(values)) {
+    if (typeof v === 'number' && Number.isFinite(v)) kept[key] = v;
+  }
+
+  const existing = await db.measures.where('[typeId+date]').equals([typeId, date]).first();
+  const t = now();
+
+  if (Object.keys(kept).length === 0) {
+    if (existing && !existing.deletedAt) {
+      await db.measures.update(existing.id, { deletedAt: t, updatedAt: t });
+    }
+    return undefined;
+  }
+
+  if (existing) {
+    const merged: Measure = { ...existing, values: kept, deletedAt: null, updatedAt: t };
+    await db.measures.put(merged);
+    return merged;
+  }
+
+  const fresh: Measure = {
+    id: newId(),
+    date,
+    typeId,
+    values: kept,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.measures.add(fresh);
+  return fresh;
+}
+
+export async function deleteMeasure(id: ID): Promise<void> {
+  await db.measures.update(id, { deletedAt: now(), updatedAt: now() });
+}
+
+// ─────────────────────────────────────────────────────────
+// 目标
+// ─────────────────────────────────────────────────────────
+
+export async function listGoals(includeInactive = false): Promise<Goal[]> {
+  const all = (await db.goals.toArray()).filter((g) => !g.deletedAt);
+  const active = all.filter((g) => g.status === 'active');
+  const rest = all.filter((g) => g.status !== 'active');
+  const sortByTargetDate = (a: Goal, b: Goal) => a.targetDate.localeCompare(b.targetDate);
+  return includeInactive
+    ? [...active.sort(sortByTargetDate), ...rest.sort(sortByTargetDate)]
+    : active.sort(sortByTargetDate);
+}
+
+export async function createGoal(input: Omit<Goal, 'id' | 'createdAt' | 'updatedAt' | 'deletedAt'>): Promise<Goal> {
+  const t = now();
+  const goal: Goal = { ...input, id: newId(), createdAt: t, updatedAt: t, deletedAt: null };
+  await db.goals.add(goal);
+  return goal;
+}
+
+export async function updateGoal(id: ID, patch: Partial<Goal>): Promise<void> {
+  const existing = await db.goals.get(id);
+  if (!existing) return;
+  const { id: _id, createdAt: _createdAt, ...safe } = patch;
+  await db.goals.put({ ...existing, ...safe, id, updatedAt: now() });
+}
+
+export async function deleteGoal(id: ID): Promise<void> {
+  const t = now();
+  await db.goals.update(id, { deletedAt: t, updatedAt: t });
+}
+
+// ─────────────────────────────────────────────────────────
+// 派生查询（供 PR 计算与图表使用）
+// ─────────────────────────────────────────────────────────
+
+/** 某动作的全部历史组，按完成时间升序。PR 计算和 e1RM 进展曲线都用它 */
+export async function getExerciseHistory(exerciseId: ID): Promise<SetEntry[]> {
+  const list = await db.sets.where('exerciseId').equals(exerciseId).toArray();
+  return list.filter((s) => !s.deletedAt).sort((a, b) => a.completedAt - b.completedAt);
+}
+
+/** 指定时间范围内的全部组，用于周容量统计 */
+export async function getSetsInRange(from: Millis, to: Millis): Promise<SetEntry[]> {
+  const list = await db.sets.where('completedAt').between(from, to, true, false).toArray();
+  return list.filter((s) => !s.deletedAt);
+}
+
+// ─────────────────────────────────────────────────────────
+// AI 助手：模型配置
+// ─────────────────────────────────────────────────────────
+
+/** 表单交上来的配置。id / 时间戳 / isActive 由这一层管，界面不碰 */
+export interface AIProviderInput {
+  label: string;
+  protocol: LLMProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  maxTokens: number;
+}
+
+export async function listAIProviders(): Promise<AIProvider[]> {
+  const all = (await db.aiProviders.toArray()).filter((p) => !p.deletedAt);
+  // 启用中的排最前，其余按创建时间。整表只有几行，读进内存再排
+  return all.sort((a, b) => {
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    return a.createdAt - b.createdAt;
+  });
+}
+
+export async function getAIProvider(id: ID): Promise<AIProvider | undefined> {
+  const p = await db.aiProviders.get(id);
+  return p && !p.deletedAt ? p : undefined;
+}
+
+/**
+ * 聊天要用的那份配置。没有启用中的配置时返回 undefined。
+ *
+ * 软删除的那条也过滤一次：虽然 setActiveProvider 会把已删除的行的标记一并
+ * 清掉，但那是另一处的承诺，这里不指望它。
+ */
+export async function getActiveProvider(): Promise<AIProvider | undefined> {
+  const all = await db.aiProviders.toArray();
+  return all.find((p) => p.isActive && !p.deletedAt);
+}
+
+export async function createAIProvider(input: AIProviderInput): Promise<AIProvider> {
+  const t = now();
+  const existing = await listAIProviders();
+  const provider: AIProvider = {
+    id: newId(),
+    label: input.label.trim() || LLM_PROTOCOL_LABEL[input.protocol],
+    protocol: input.protocol,
+    baseUrl: normalizeBaseUrl(input.baseUrl),
+    apiKey: input.apiKey.trim(),
+    model: input.model.trim(),
+    maxTokens: input.maxTokens,
+    // 第一份配置自动启用。不自动启用的话，用户配完还得再点一下「启用」，
+    // 而在此之前点发送只会得到一句「没有启用中的配置」—— 白挨一次错
+    isActive: existing.length === 0,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.aiProviders.add(provider);
+  return provider;
+}
+
+/**
+ * 改配置。isActive 不在可改字段里 —— 启用状态一律走 setActiveProvider，
+ * 「恰好一份启用中」才有唯一入口。
+ */
+export async function updateAIProvider(id: ID, patch: Partial<AIProviderInput>): Promise<void> {
+  const existing = await db.aiProviders.get(id);
+  if (!existing) return;
+  const merged: AIProvider = { ...existing, ...patch, id, updatedAt: now() };
+  // 这几个字段存的是规范化后的值，不能在界面上原样回写
+  if (patch.baseUrl !== undefined) merged.baseUrl = normalizeBaseUrl(patch.baseUrl);
+  if (patch.label !== undefined) merged.label = patch.label.trim() || existing.label;
+  if (patch.apiKey !== undefined) merged.apiKey = patch.apiKey.trim();
+  if (patch.model !== undefined) merged.model = patch.model.trim();
+  await db.aiProviders.put(merged);
+}
+
+export async function setActiveProvider(id: ID): Promise<void> {
+  const t = now();
+  await db.transaction('rw', db.aiProviders, async () => {
+    // 先全清再置一条。已软删除的也一起清 —— 它们不该继续持有一个
+    // 「启用中」的标记。放在事务里，「恰好一份启用中」才是真的
+    await db.aiProviders.toCollection().modify({ isActive: false, updatedAt: t });
+    await db.aiProviders.update(id, { isActive: true, updatedAt: t });
+  });
+}
+
+/**
+ * 删除一份配置。**只留一份时拒绝** —— 删掉最后一份，助手就彻底不能用了，
+ * 而用户想要的多半只是「这个不用了」。
+ */
+export async function deleteAIProvider(id: ID): Promise<{ ok: boolean; reason?: string }> {
+  const live = await listAIProviders();
+  if (live.length <= 1) {
+    return { ok: false, reason: '至少要保留一份可用的配置，否则助手就不能用了' };
+  }
+  const target = live.find((p) => p.id === id);
+  if (!target) return { ok: true };
+
+  const t = now();
+  await db.transaction('rw', db.aiProviders, async () => {
+    await db.aiProviders.update(id, { deletedAt: t, updatedAt: t, isActive: false });
+    // 删掉的正好是启用中的那份：把启用标记交给剩下的一份，
+    // 否则用户会停在「有配置但没启用」的状态，点发送直接报错
+    if (target.isActive) {
+      const survivor = live.find((p) => p.id !== id);
+      if (survivor) await db.aiProviders.update(survivor.id, { isActive: true, updatedAt: t });
+    }
+  });
+  return { ok: true };
+}
+
+// ─────────────────────────────────────────────────────────
+// AI 助手：会话与消息
+// ─────────────────────────────────────────────────────────
+
+export async function listAIThreads(): Promise<AIThread[]> {
+  const all = (await db.aiThreads.toArray()).filter((t) => !t.deletedAt);
+  return all.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+}
+
+export async function getAIThread(id: ID): Promise<AIThread | undefined> {
+  const t = await db.aiThreads.get(id);
+  return t && !t.deletedAt ? t : undefined;
+}
+
+export async function createAIThread(providerId: ID): Promise<AIThread> {
+  const t = now();
+  const thread: AIThread = {
+    id: newId(),
+    // 标题先占个位，第一条用户消息进来时改写
+    title: '新会话',
+    providerId,
+    lastMessageAt: t,
+    lastMessagePreview: '',
+    messageCount: 0,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.aiThreads.add(thread);
+  return thread;
+}
+
+export async function updateAIThread(
+  id: ID,
+  patch: { title?: string; providerId?: ID },
+): Promise<void> {
+  const existing = await db.aiThreads.get(id);
+  if (!existing) return;
+  await db.aiThreads.put({ ...existing, ...patch, id, updatedAt: now() });
+}
+
+/** 删除一个会话及其全部消息 */
+export async function deleteAIThread(id: ID): Promise<void> {
+  await db.transaction('rw', db.aiThreads, db.aiMessages, async () => {
+    const t = now();
+    await db.aiMessages.where('threadId').equals(id).modify({ deletedAt: t, updatedAt: t });
+    await db.aiThreads.update(id, { deletedAt: t, updatedAt: t });
+  });
+}
+
+/**
+ * 一个会话的全部消息，按 seq 升序。
+ *
+ * **刻意不按 createdAt 排**：用户消息和它的回复可能落在同一毫秒里，
+ * 靠时间戳排顺序会随机翻转。详见 types.ts 的 AIMessage.seq
+ */
+export async function listAIMessages(threadId: ID): Promise<AIMessage[]> {
+  const all = await db.aiMessages.where('threadId').equals(threadId).toArray();
+  return all.filter((m) => !m.deletedAt).sort((a, b) => a.seq - b.seq);
+}
+
+/** 预览用的单行摘要：压掉换行、截断 */
+function previewOf(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+/**
+ * 追加一条消息，并同步会话上的冗余字段。
+ *
+ * 三件事必须在同一个事务里：分配 seq、写消息、更新会话计数。
+ * 分开写的话，两个并发调用（快速连点、或流结束与重试撞上）会拿到同一个 seq，
+ * 或者让 messageCount 少算一条。
+ *
+ * 会话已被软删除时返回 undefined 且**不复活它** —— 删除是用户的决定，
+ * 一条晚到的流式回复不该把它拽回来。
+ */
+export async function appendAIMessage(
+  threadId: ID,
+  role: AIMessageRole,
+  content: string,
+  opts?: { finish?: AIMessageFinish; errorText?: string; model?: string },
+): Promise<AIMessage | undefined> {
+  return db.transaction('rw', db.aiMessages, db.aiThreads, async () => {
+    const thread = await db.aiThreads.get(threadId);
+    if (!thread || thread.deletedAt) return undefined;
+
+    const t = now();
+    // seq 取**所有兄弟（含已软删除的）**的最大值 + 1：重试会删掉一条旧回复，
+    // 只算存活的话新消息会退回一个刚被释放的序号
+    const siblings = await db.aiMessages.where('threadId').equals(threadId).toArray();
+    const seq = siblings.reduce((max, m) => (m.seq > max ? m.seq : max), -1) + 1;
+
+    const message: AIMessage = {
+      id: newId(),
+      threadId,
+      role,
+      content,
+      seq,
+      finish: opts?.finish ?? 'ok',
+      // 条件展开而不是赋 undefined：exactOptionalPropertyTypes 下两者不等价
+      ...(opts?.errorText ? { errorText: opts.errorText } : {}),
+      ...(opts?.model ? { model: opts.model } : {}),
+      createdAt: t,
+      updatedAt: t,
+      deletedAt: null,
+    };
+    await db.aiMessages.add(message);
+
+    const live = siblings.filter((m) => !m.deletedAt);
+    await db.aiThreads.update(threadId, {
+      lastMessageAt: t,
+      lastMessagePreview: previewOf(content, 40),
+      messageCount: live.length + 1,
+      // 标题取第一条用户消息。助手先开口的情况不存在，所以只认 role
+      title:
+        role === 'user' && !live.some((m) => m.role === 'user')
+          ? previewOf(content, 20) || thread.title
+          : thread.title,
+      updatedAt: t,
+    });
+
+    return message;
+  });
+}
+
+/**
+ * 删掉一条消息。重试时用来丢掉那条失败的回复 ——
+ * 它是我们自己造的记录，不该留在对话历史里让模型看到。
+ */
+export async function deleteAIMessage(id: ID): Promise<void> {
+  await db.transaction('rw', db.aiMessages, db.aiThreads, async () => {
+    const msg = await db.aiMessages.get(id);
+    if (!msg || msg.deletedAt) return;
+    const t = now();
+    const rest = (await db.aiMessages.where('threadId').equals(msg.threadId).toArray()).filter(
+      (m) => !m.deletedAt && m.id !== id,
+    );
+    await db.aiMessages.update(id, { deletedAt: t, updatedAt: t });
+    await db.aiThreads.update(msg.threadId, { messageCount: rest.length, updatedAt: t });
+  });
+}
+
+// ─────────────────────────────────────────────────────────
+// AI 助手：上下文快照
+// ─────────────────────────────────────────────────────────
+
+/**
+ * 采集发给模型的用户数据。
+ *
+ * 跨表逻辑按仓库惯例放在 repo（getLastSessionTemplate 是同一个先例），
+ * 这里只产**纯数据结构**，一行文案都不拼 —— 格式化全在 lib/aiContext.ts，
+ * 那边可以脱离 Dexie 单测到字符级。用户点「ⓘ」看到的和真发出去的必须是
+ * 同一份文本，所以只有一处格式化。
+ *
+ * 采集量按 AI_CONTEXT_LIMITS 截断，别让练了两年的库每轮重发一遍全文。
+ */
+export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
+  const [settings, exercises, sessions, workoutExercises, sets, metrics, measureTypes, measures, goals] =
+    await Promise.all([
+      getSettings(),
+      // 含归档：历史记录里引用着已归档的动作，名字还得查得到
+      listExercises(true),
+      listSessions(),
+      db.workoutExercises.toArray(),
+      db.sets.toArray(),
+      listBodyMetrics(),
+      listMeasureTypes(true),
+      listMeasures(),
+      // 只取进行中的目标。已达成/已放弃的不该影响模型的建议
+      listGoals(),
+    ]);
+
+  const liveSets = sets.filter((s) => !s.deletedAt);
+  const completed = sessions.filter((s) => s.status === 'completed');
+  const idToName = new Map(exercises.map((e) => [e.id, e.name]));
+  const idToMuscle = new Map(exercises.map((e) => [e.id, e.muscleGroup]));
+
+  // —— 身体 ——
+  // 每一项各自回溯到自己最近有值的那天：体脂不是每次称重都测，
+  // 取「最新那条记录」会把上周测的体脂盖成空（同 BodyScreen 的 latestOf）
+  const lastWith = (key: 'weightKg' | 'bodyFatPct' | 'heightCm'): { value: number; date: DateStr } | null => {
+    for (let i = metrics.length - 1; i >= 0; i -= 1) {
+      const row = metrics[i];
+      if (!row) continue;
+      const v = row[key];
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) return { value: v, date: row.date };
+    }
+    return null;
+  };
+
+  const weightRec = lastWith('weightKg');
+  const fatRec = lastWith('bodyFatPct');
+  // 身高优先取设置里的，与身体页一致 —— 两处显示的必须是同一个数
+  const heightCm = settings.heightCm ?? lastWith('heightCm')?.value ?? null;
+  const trend = weightTrend(metrics);
+
+  const weightLog = metrics
+    .filter((m) => typeof m.weightKg === 'number' && (m.weightKg ?? 0) > 0)
+    .slice(-AI_CONTEXT_LIMITS.weightLog)
+    .map((m) => ({
+      date: m.date,
+      weightKg: m.weightKg as number,
+      bodyFatPct: m.bodyFatPct ?? null,
+    }));
+
+  // —— 训练量 ——
+  const weekStarts = recentWeekStarts(AI_CONTEXT_LIMITS.weeks);
+  const buckets = weeklyBuckets(liveSets, weekStarts, (id) => idToMuscle.get(id));
+
+  // 次数得另算：weeklyBuckets 只管组和容量，不知道「几次训练」
+  const sessionsPerWeek = new Map<string, number>();
+  for (const s of completed) {
+    const k = weekKey(new Date(s.startedAt));
+    sessionsPerWeek.set(k, (sessionsPerWeek.get(k) ?? 0) + 1);
+  }
+
+  const weeks = buckets.map((b) => ({
+    weekStart: toDateStr(b.weekStart),
+    sessionCount: sessionsPerWeek.get(b.weekKey) ?? 0,
+    setCount: b.setCount,
+    volumeKg: b.volume,
+    // byMuscle 记的是**组数**，不是容量（自重动作容量恒为 0），
+    // 所以这里按组数排序、aiContext 也按组数算占比
+    byMuscle: (Object.entries(b.byMuscle) as [MuscleGroup, number][]).sort((a, b2) => b2[1] - a[1]),
+  }));
+
+  // —— 按动作归集训练组 ——
+  // 这几个 Map 一次建好：下面 PR、目标、单次训练三处都要用，
+  // 每处各自 filter 一遍就是 O(表行数 × 处数)
+  const workingByExercise = new Map<ID, SetEntry[]>();
+  for (const s of workingSets(liveSets)) {
+    const arr = workingByExercise.get(s.exerciseId);
+    if (arr) arr.push(s);
+    else workingByExercise.set(s.exerciseId, [s]);
+  }
+
+  const setsBySession = new Map<ID, SetEntry[]>();
+  for (const s of liveSets) {
+    const arr = setsBySession.get(s.sessionId);
+    if (arr) arr.push(s);
+    else setsBySession.set(s.sessionId, [s]);
+  }
+
+  const weBySession = new Map<ID, WorkoutExercise[]>();
+  for (const we of workoutExercises) {
+    if (we.deletedAt) continue;
+    const arr = weBySession.get(we.sessionId);
+    if (arr) arr.push(we);
+    else weBySession.set(we.sessionId, [we]);
+  }
+
+  // —— 个人纪录 ——
+  // 按累计组数取前 N 个动作：练得最多的动作才是用户真正关心的，
+  // 而按最大重量取会全是硬拉和深蹲
+  const records = [...workingByExercise.entries()]
+    .sort((a, b) => b[1].length - a[1].length)
+    .map(([exerciseId, list]) => ({ exerciseId, list, rec: computeRecord(list) }))
+    // 一个只有自重动作的库，PR 是 0kg —— 那不是纪录，不列
+    .filter(({ rec }) => rec.maxWeight > 0)
+    .slice(0, AI_CONTEXT_LIMITS.records)
+    .map(({ exerciseId, list, rec }) => ({
+      exerciseName: idToName.get(exerciseId) ?? '已归档的动作',
+      maxWeightKg: rec.maxWeight,
+      maxWeightReps: rec.maxWeightSet?.reps ?? 0,
+      maxWeightDate: rec.maxWeightSet ? toDateStr(new Date(rec.maxWeightSet.completedAt)) : '',
+      bestE1RM: rec.bestE1RM,
+      workingSets: list.length,
+    }));
+
+  // —— 最近几次训练 ——
+  const sessionLog = completed.slice(0, AI_CONTEXT_LIMITS.sessions).map((s) => {
+    const ordered = (weBySession.get(s.id) ?? []).slice().sort((a, b) => a.order - b.order);
+    const sessionSets = setsBySession.get(s.id) ?? [];
+    const byWe = new Map<ID, SetEntry[]>();
+    for (const x of sessionSets) {
+      const arr = byWe.get(x.workoutExerciseId);
+      if (arr) arr.push(x);
+      else byWe.set(x.workoutExerciseId, [x]);
+    }
+
+    const exercisesOut = ordered
+      .map((we) => {
+        const xs = (byWe.get(we.id) ?? []).filter((x) => !x.isWarmup);
+        // 取最重的一组作为这个动作的代表
+        let top: SetEntry | undefined;
+        for (const x of xs) if (!top || x.weightKg > top.weightKg) top = x;
+        return {
+          name: we.exerciseNameSnapshot || (idToName.get(we.exerciseId) ?? '未知动作'),
+          setCount: xs.length,
+          topWeightKg: top?.weightKg ?? 0,
+          topReps: top?.reps ?? 0,
+        };
+      })
+      // 加了但一组都没练的动作不列
+      .filter((e) => e.setCount > 0);
+
+    return {
+      date: toDateStr(new Date(s.endedAt ?? s.startedAt)),
+      title: s.title ?? '',
+      exercises: exercisesOut,
+    };
+  });
+
+  // —— 其他指标 ——
+  // 只看已加入每日记录的那些，并且每项只取最近一次 ——
+  // 一次化验单四五个数，逐次铺开很快就占满预算
+  const typeById = new Map(measureTypes.map((mt) => [mt.id, mt]));
+  const cutoff = toDateStr(addDays(new Date(), -AI_CONTEXT_LIMITS.measureDays));
+  const seenTypes = new Set<ID>();
+  const measureLog: AIContextSnapshot['measures'] = [];
+  const recentMeasures = measures.filter((m) => m.date >= cutoff).sort((a, b) => b.date.localeCompare(a.date));
+
+  for (const m of recentMeasures) {
+    if (measureLog.length >= AI_CONTEXT_LIMITS.measures) break;
+    if (seenTypes.has(m.typeId)) continue;
+    const type = typeById.get(m.typeId);
+    if (!type || !type.isTracked) continue;
+    seenTypes.add(m.typeId);
+    measureLog.push({
+      label: type.label,
+      unit: type.unit,
+      decimals: type.decimals,
+      date: m.date,
+      parts: type.components
+        .map((c) => ({
+          // 单值指标不显示分项名（它的 label 本来就是空串）
+          label: type.components.length > 1 ? c.label : '',
+          value: m.values[c.key],
+        }))
+        .filter((p): p is { label: string; value: number } => typeof p.value === 'number' && Number.isFinite(p.value)),
+    });
+  }
+
+  // —— 目标 ——
+  // 当前值就地算，不共用 GoalsScreen 里的 useMetricReadings —— 那是个 hook，
+  // 拿不到这里来用。两边的口径保持一致：口径一散，模型看到的和界面上
+  // 显示的就是两个数
+  const goalCurrent = (g: Goal): number | null => {
+    switch (g.metric) {
+      case 'weight':
+        return weightRec?.value ?? null;
+      case 'body_fat':
+        return fatRec?.value ?? null;
+      case 'weekly_volume': {
+        // 最近一周（可能是进行中的这一周），与目标页取的同一个桶
+        const last = buckets[buckets.length - 1];
+        return last ? Math.round(last.volume) : null;
+      }
+      case 'exercise_max_weight':
+      case 'exercise_1rm': {
+        const list = g.exerciseId ? workingByExercise.get(g.exerciseId) : undefined;
+        if (!list || list.length === 0) return null;
+        const rec = computeRecord(list);
+        if (g.metric === 'exercise_max_weight') return rec.maxWeight > 0 ? rec.maxWeight : null;
+        return rec.bestE1RM;
+      }
+    }
+  };
+
+  return {
+    today: todayStr(),
+    heightCm,
+    weight: weightRec,
+    bodyFat: fatRec,
+    bmi: weightRec && heightCm ? bmi(weightRec.value, heightCm) : null,
+    weightDelta28Kg: trend.delta28 ?? null,
+    weightPerWeekKg: trend.perWeek ?? null,
+    weightLog,
+    weeks,
+    records,
+    sessions: sessionLog,
+    measures: measureLog,
+    goals: goals.map((g) => ({
+      title: g.title,
+      metric: g.metric,
+      current: goalCurrent(g),
+      target: g.targetValue,
+      targetDate: g.targetDate,
+      direction: g.direction,
+    })),
+    totalSessions: completed.length,
+  };
+}
+
+// ─────────────────────────────────────────────────────────
+// 备份 / 恢复
+// ─────────────────────────────────────────────────────────
+
+export async function exportBackup(): Promise<BackupFile> {
+  const [
+    exercises,
+    sessions,
+    workoutExercises,
+    sets,
+    bodyMetrics,
+    goals,
+    measureTypes,
+    measures,
+    aiThreads,
+    aiMessages,
+  ] = await Promise.all([
+    db.exercises.toArray(),
+    db.sessions.toArray(),
+    db.workoutExercises.toArray(),
+    db.sets.toArray(),
+    db.bodyMetrics.toArray(),
+    db.goals.toArray(),
+    db.measureTypes.toArray(),
+    db.measures.toArray(),
+    db.aiThreads.toArray(),
+    db.aiMessages.toArray(),
+  ]);
+  return {
+    format: 'bbnote-backup',
+    schemaVersion: SCHEMA_VERSION,
+    exportedAt: now(),
+    // 这个字段没有任何测试守着，改版本号时记得一起改
+    appVersion: '0.1.1',
+    // 软删除的记录也一并导出：否则「删除」这个动作到了新设备上会丢失，
+    // 被删的数据会在合并时又冒出来
+    data: {
+      exercises,
+      sessions,
+      workoutExercises,
+      sets,
+      bodyMetrics,
+      goals,
+      measureTypes,
+      measures,
+      aiThreads,
+      aiMessages,
+    },
+    // ⚠️ 上面**没有 aiProviders**，这是刻意的：备份是一个会被用户存进
+    // iCloud Drive、随手分享出去的 JSON，而 API Key 一旦进去就跟着到处跑。
+    // 应用里没有任何加密层（IndexedDB 本来就是明文），能守住的只有
+    // 「不把它写出去」这一条。代价是换手机后要重填一次地址和 Key，
+    // 设置页的文案直说了这件事。AppSettings 本来就不进备份，同一个先例。
+  };
+}
+
+export interface ImportResult {
+  ok: boolean;
+  reason?: string;
+  counts?: Record<string, number>;
+}
+
+/**
+ * 导入备份。按 id 合并，冲突以 updatedAt 较新者为准。
+ * 这是「合并」不是「覆盖」—— 导入不该让设备上较新的数据被旧备份抹掉。
+ */
+export async function importBackup(backup: BackupFile): Promise<ImportResult> {
+  if (backup?.format !== 'bbnote-backup') {
+    return { ok: false, reason: '文件格式不对，不是 bbnote 的备份' };
+  }
+  if (backup.schemaVersion > SCHEMA_VERSION) {
+    return {
+      ok: false,
+      reason: `备份来自更新的版本（v${backup.schemaVersion}），当前应用只支持到 v${SCHEMA_VERSION}，请先更新应用`,
+    };
+  }
+
+  const counts: Record<string, number> = {};
+
+  await db.transaction(
+    'rw',
+    [
+      db.exercises,
+      db.sessions,
+      db.workoutExercises,
+      db.sets,
+      db.bodyMetrics,
+      db.goals,
+      db.measureTypes,
+      db.measures,
+      db.aiThreads,
+      db.aiMessages,
+    ],
+    async () => {
+      const tables: [string, { put: (v: never) => Promise<unknown> }, unknown[]][] = [
+        ['exercises', db.exercises as never, backup.data.exercises ?? []],
+        ['sessions', db.sessions as never, backup.data.sessions ?? []],
+        ['workoutExercises', db.workoutExercises as never, backup.data.workoutExercises ?? []],
+        ['sets', db.sets as never, backup.data.sets ?? []],
+        ['bodyMetrics', db.bodyMetrics as never, backup.data.bodyMetrics ?? []],
+        ['goals', db.goals as never, backup.data.goals ?? []],
+        // v1 的备份里没有这两项，?? [] 让旧备份照常导入
+        ['measureTypes', db.measureTypes as never, backup.data.measureTypes ?? []],
+        ['measures', db.measures as never, backup.data.measures ?? []],
+        // v3 的对话记录同理：v1/v2 的备份里没有，?? [] 兜住。
+        // aiProviders 不在这张表里，也不该被加进来 —— 见 exportBackup
+        ['aiThreads', db.aiThreads as never, backup.data.aiThreads ?? []],
+        ['aiMessages', db.aiMessages as never, backup.data.aiMessages ?? []],
+      ];
+      for (const [name, table, incoming] of tables) {
+        counts[name] = incoming.length;
+        for (const record of incoming as { id: ID; updatedAt: Millis }[]) {
+          const existing = await (table as unknown as { get: (id: ID) => Promise<{ updatedAt: Millis } | undefined> }).get(record.id);
+          if (!existing || (record.updatedAt ?? 0) > (existing.updatedAt ?? 0)) {
+            try {
+              await table.put(record as never);
+            } catch (err) {
+              // 唯一索引撞车：两台设备同一天各记了同一项指标，两条记录 id 不同
+              // 却占着同一个 [typeId+date]（bodyMetrics 的 &date 同理）。
+              // 不捕获的话整个导入事务会回滚 —— 所有表一起失败，而调用方是
+              // void importBackup(...).then(...)，界面上连个提示都不会有。
+              // 逐条跳过这一条，其余的照常导入。
+              if ((err as { name?: string }).name === 'ConstraintError') {
+                counts[name] = Math.max(0, (counts[name] ?? 1) - 1);
+                continue;
+              }
+              throw err;
+            }
+          }
+        }
+      }
+    },
+  );
+
+  await updateSettings({ lastBackupAt: now() });
+  return { ok: true, counts };
+}

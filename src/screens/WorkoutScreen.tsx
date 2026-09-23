@@ -1,0 +1,153 @@
+import { useLiveQuery } from 'dexie-react-hooks';
+import { db } from '../db/db';
+import { Header, Stat, StatRow } from '../components/ui';
+import { useActiveSession, useSettings, useThisWeekSets } from '../hooks/useData';
+import { useNow } from '../hooks/useNow';
+import { useNav } from '../nav';
+import { formatDuration, formatTime } from '../lib/date';
+import { totalVolume, workingSets } from '../lib/calc';
+
+const BACKUP_INTERVAL_MS = 7 * 86_400_000;
+
+export function WorkoutScreen() {
+  const nav = useNav();
+  const active = useActiveSession();
+  const weekSets = useThisWeekSets();
+  const settings = useSettings();
+  const now = useNow(15_000);
+
+  // 有数据才值得提醒备份。空库弹「请备份」只会让人困惑
+  const hasData = useLiveQuery(() => db.sets.count(), []) ?? 0;
+
+  const sets = weekSets ?? [];
+  const working = workingSets(sets);
+  const volume = totalVolume(sets);
+  const distinctDays = new Set(working.map((s) => new Date(s.completedAt).toDateString())).size;
+
+  const needBackup =
+    hasData > 0 &&
+    settings !== undefined &&
+    (settings.lastBackupAt == null || now - settings.lastBackupAt > BACKUP_INTERVAL_MS);
+
+  return (
+    <>
+      <Header
+        title="训练"
+        sub={active ? '有一次训练还没结束' : '选好动作再开始'}
+        actions={
+          <button
+            className="btn btn--ghost"
+            onClick={() => nav.push({ name: 'settings' })}
+            aria-label="设置"
+            style={{ minHeight: 36, padding: '0 10px', fontSize: 17 }}
+          >
+            ⚙
+          </button>
+        }
+      />
+
+      <div className="screen">
+        {needBackup && (
+          <div className="banner banner--warn">
+            <span style={{ fontSize: 17 }}>⚠️</span>
+            <div className="banner__body">
+              <div className="banner__title">
+                {settings?.lastBackupAt ? '该备份了' : '还没有备份过'}
+              </div>
+              数据只存在这台手机上。iOS 会在长期不打开后清除本地数据，请到设置里导出备份。
+            </div>
+            <button className="btn btn--ghost" onClick={() => nav.push({ name: 'settings' })}>
+              去备份
+            </button>
+          </div>
+        )}
+
+        {active ? (
+          <div className="card" style={{ borderColor: 'var(--accent)' }}>
+            <div className="card__head">
+              <div>
+                <div className="card__title">{active.title || '进行中的训练'}</div>
+                <div className="card__hint">
+                  {formatTime(active.startedAt)} 开始 · 已进行{' '}
+                  {formatDuration(now - active.startedAt)}
+                </div>
+              </div>
+              <span className="badge badge--accent">进行中</span>
+            </div>
+            <button
+              className="btn btn--primary btn--lg btn--block"
+              onClick={() => nav.push({ name: 'log', sessionId: active.id })}
+            >
+              继续训练
+            </button>
+          </div>
+        ) : (
+          // 这里只进准备页，不写任何数据。真正的 startSession 发生在
+          // 准备页点「开始训练」那一刻 —— 否则挑动作的时间会被算进训练时长
+          <button
+            className="btn btn--primary btn--lg btn--block"
+            onClick={() => nav.push({ name: 'setup' })}
+          >
+            ＋ 新建训练
+          </button>
+        )}
+
+        <div className="section-label">本周</div>
+        <div className="card">
+          <StatRow>
+            <Stat label="训练天数" value={distinctDays} unit="天" />
+            <Stat label="总组数" value={working.length} unit="组" />
+            <Stat
+              label="总容量"
+              value={volume > 0 ? Math.round(volume).toLocaleString('zh-CN') : '—'}
+              unit={volume > 0 ? 'kg' : undefined}
+            />
+          </StatRow>
+          {volume === 0 && working.length > 0 && (
+            <div
+              style={{
+                marginTop: 12,
+                paddingTop: 10,
+                borderTop: '1px solid var(--border)',
+                fontSize: 11,
+                color: 'var(--text-faint)',
+                lineHeight: 1.5,
+              }}
+            >
+              容量只统计负重动作。自重动作计入组数，不计入公斤数 —— 把引体向上的重量按 0 汇总，
+              数字会显得比实际少。
+            </div>
+          )}
+        </div>
+
+        <div className="section-label">快捷入口</div>
+        <div className="card card--flush">
+          <button
+            className="row row--tap"
+            style={{ width: '100%', textAlign: 'left' }}
+            onClick={() => nav.push({ name: 'exercises' })}
+          >
+            <span style={{ fontSize: 18 }}>📋</span>
+            <div className="row__main">
+              <div className="row__title">动作库</div>
+              <div className="row__sub">添加、编辑、归档你的训练动作</div>
+            </div>
+            <span className="row__chevron">›</span>
+          </button>
+          <button
+            className="row row--tap"
+            style={{ width: '100%', textAlign: 'left' }}
+            onClick={() => nav.switchTab('progress')}
+          >
+            <span style={{ fontSize: 18 }}>📈</span>
+            <div className="row__main">
+              <div className="row__title">进步</div>
+              <div className="row__sub">个人纪录与训练容量趋势</div>
+            </div>
+            <span className="row__chevron">›</span>
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}

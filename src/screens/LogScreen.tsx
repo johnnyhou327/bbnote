@@ -1,0 +1,543 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { db } from '../db/db';
+import {
+  addSet,
+  addWorkoutExercise,
+  deleteSet,
+  discardSession,
+  finishSession,
+  removeWorkoutExercise,
+  updateSession,
+  updateSet,
+} from '../db/repo';
+import type { Exercise, ID, SetEntry, WorkoutExercise } from '../db/types';
+import { Header, Sheet, ConfirmSheet, Empty } from '../components/ui';
+import { ExercisePicker } from '../components/ExercisePicker';
+import { SetEditor, draftFromSet, parseDraft, type SetDraft } from '../components/SetEditor';
+import { useAllSets, useExercises, useSession, useSettings } from '../hooks/useData';
+import { useNow } from '../hooks/useNow';
+import { useWakeLock } from '../hooks/useWakeLock';
+import { useNav } from '../nav';
+import { formatClock, formatDuration, formatTime } from '../lib/date';
+import { computeRecord, detectPR, estimate1RM, roundTo, setVolume } from '../lib/calc';
+
+/** 休息结束的提示音。iOS 上 navigator.vibrate 不可用，声音是唯一能穿透耳机/嘈杂环境的通道 */
+function beep() {
+  try {
+    const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = 880;
+    osc.type = 'sine';
+    gain.gain.setValueAtTime(0.12, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.36);
+    window.setTimeout(() => void ctx.close(), 600);
+  } catch {
+    // 浏览器策略可能不允许无用户手势播放，静默失败
+  }
+}
+
+function RestTimer({ endsAt, onDismiss }: { endsAt: number; onDismiss: () => void }) {
+  const now = useNow(500);
+  const remaining = Math.max(0, Math.ceil((endsAt - now) / 1000));
+  const total = useRef(endsAt - now).current;
+  const done = remaining <= 0;
+  const firedRef = useRef(false);
+
+  useEffect(() => {
+    if (done && !firedRef.current) {
+      firedRef.current = true;
+      beep();
+    }
+  }, [done]);
+
+  const pct = total > 0 ? Math.max(0, Math.min(1, remaining / (total / 1000))) : 0;
+
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        left: 0,
+        right: 0,
+        bottom: 'calc(var(--safe-bottom) + 8px)',
+        padding: '0 14px',
+        zIndex: 50,
+      }}
+    >
+      <div
+        className="card"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 12,
+          boxShadow: '0 10px 32px rgba(0,0,0,0.55)',
+          borderColor: done ? 'var(--green)' : 'var(--border-strong)',
+          padding: '10px 14px',
+        }}
+      >
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: 12, color: done ? 'var(--green)' : 'var(--text-dim)', fontWeight: 600 }}>
+            {done ? '休息结束，可以下一组了' : '组间休息'}
+          </div>
+          <div
+            className="num"
+            style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em', marginTop: 1 }}
+          >
+            {formatClock(remaining)}
+          </div>
+          <div
+            style={{
+              height: 3,
+              background: 'var(--surface-3)',
+              borderRadius: 2,
+              marginTop: 6,
+              overflow: 'hidden',
+            }}
+          >
+            <div
+              style={{
+                height: '100%',
+                width: `${pct * 100}%`,
+                background: done ? 'var(--green)' : 'var(--accent)',
+                transition: 'width 0.5s linear',
+              }}
+            />
+          </div>
+        </div>
+        <button className="btn" onClick={onDismiss} style={{ minHeight: 44 }}>
+          {done ? '知道了' : '跳过'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function LogScreen({ sessionId }: { sessionId: ID }) {
+  const nav = useNav();
+  const session = useSession(sessionId);
+  const allSets = useAllSets();
+  const exercises = useExercises(true);
+  const settings = useSettings();
+  const now = useNow(20_000);
+
+  useWakeLock(true);
+
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [editing, setEditing] = useState<{ set: SetEntry; we: WorkoutExercise } | null>(null);
+  const [confirmFinish, setConfirmFinish] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [restEndsAt, setRestEndsAt] = useState<number | null>(null);
+  const [prToast, setPrToast] = useState<string | null>(null);
+  const [newSetId, setNewSetId] = useState<string | null>(null);
+  const [titleEditing, setTitleEditing] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+
+  const workoutExercises = useLiveQuery(async () => {
+    const list = await db.workoutExercises.where('sessionId').equals(sessionId).toArray();
+    return list.filter((w) => !w.deletedAt).sort((a, b) => a.order - b.order);
+  }, [sessionId]);
+
+  const setsByWe = useMemo(() => {
+    const map = new Map<string, SetEntry[]>();
+    for (const s of allSets ?? []) {
+      if (s.sessionId !== sessionId) continue;
+      const arr = map.get(s.workoutExerciseId) ?? [];
+      arr.push(s);
+      map.set(s.workoutExerciseId, arr);
+    }
+    for (const arr of map.values()) arr.sort((a, b) => a.completedAt - b.completedAt);
+    return map;
+  }, [allSets, sessionId]);
+
+  const historyByExercise = useMemo(() => {
+    const map = new Map<string, SetEntry[]>();
+    for (const s of allSets ?? []) {
+      const arr = map.get(s.exerciseId) ?? [];
+      arr.push(s);
+      map.set(s.exerciseId, arr);
+    }
+    for (const arr of map.values()) arr.sort((a, b) => a.completedAt - b.completedAt);
+    return map;
+  }, [allSets]);
+
+  const exerciseById = useMemo(() => {
+    const m = new Map<string, Exercise>();
+    for (const e of exercises ?? []) m.set(e.id, e);
+    return m;
+  }, [exercises]);
+
+  const totalSets = [...setsByWe.values()].reduce((n, arr) => n + arr.length, 0);
+  const totalVolumeKg = [...setsByWe.values()]
+    .flat()
+    .filter((s) => !s.isWarmup)
+    .reduce((sum, s) => sum + setVolume(s), 0);
+
+  // PR 提示两秒后自动消失，不挡住后续操作
+  useEffect(() => {
+    if (!prToast) return;
+    const id = window.setTimeout(() => setPrToast(null), 2600);
+    return () => window.clearTimeout(id);
+  }, [prToast]);
+
+  const checkPR = (candidate: SetEntry, exerciseId: ID) => {
+    const history = (historyByExercise.get(exerciseId) ?? []).filter((s) => s.id !== candidate.id);
+    const verdict = detectPR(candidate, history);
+    if (verdict.isWeightPR) {
+      setPrToast(
+        `🏆 新纪录！${candidate.weightKg}kg × ${candidate.reps}` +
+          (verdict.prevMaxWeight > 0 ? `，超过之前的 ${verdict.prevMaxWeight}kg` : ''),
+      );
+    } else if (verdict.isE1RMPR) {
+      const e = estimate1RM(candidate.weightKg, candidate.reps);
+      setPrToast(`📈 力量新高！估算 1RM 达到 ${e ? roundTo(e) : '—'}kg`);
+    }
+    return verdict;
+  };
+
+  const handleAddSet = async (we: WorkoutExercise) => {
+    const existing = setsByWe.get(we.id) ?? [];
+    const last = existing[existing.length - 1];
+    const lastHistory = (historyByExercise.get(we.exerciseId) ?? []).at(-1);
+    // 优先复制本组前一组的参数；没有就取该动作上次训练的最后一组。
+    // 健身房里多数组是重复上一组，不该让人重新敲两个数字
+    const source = last ?? lastHistory;
+
+    const created = await addSet({
+      workoutExerciseId: we.id,
+      sessionId,
+      exerciseId: we.exerciseId,
+      weightKg: source?.weightKg ?? 0,
+      reps: source?.reps ?? 0,
+      durationSec: source?.durationSec ?? null,
+      rir: source?.rir ?? null,
+      isWarmup: false,
+    });
+
+    setNewSetId(created.id);
+    checkPR(created, we.exerciseId);
+
+    const secs = settings?.defaultRestSec ?? 90;
+    if (secs > 0) setRestEndsAt(Date.now() + secs * 1000);
+  };
+
+  const handleSaveEdit = async (set: SetEntry, we: WorkoutExercise, draft: SetDraft) => {
+    const parsed = parseDraft(draft);
+    await updateSet(set.id, parsed);
+    checkPR({ ...set, ...parsed }, we.exerciseId);
+  };
+
+  const handleAddExercise = async (exerciseId: ID) => {
+    await addWorkoutExercise(sessionId, exerciseId);
+  };
+
+  if (!session) {
+    return (
+      <>
+        <Header title="训练" onBack={() => nav.back()} />
+        <div className="screen">
+          <Empty icon="🔍" title="找不到这次训练" body="它可能已经被删除了" />
+        </div>
+      </>
+    );
+  }
+
+  const existingIds = (workoutExercises ?? []).map((w) => w.exerciseId);
+
+  return (
+    <>
+      <Header
+        title={session.title || '训练中'}
+        onTitleTap={() => {
+          setTitleDraft(session.title ?? '');
+          setTitleEditing(true);
+        }}
+        sub={`${formatTime(session.startedAt)} 开始 · ${formatDuration(now - session.startedAt)} · ${totalSets} 组`}
+        onBack={() => nav.back()}
+        actions={
+          <button
+            className="btn btn--primary"
+            style={{ minHeight: 36 }}
+            onClick={() => setConfirmFinish(true)}
+          >
+            完成
+          </button>
+        }
+      />
+
+      <div className="screen">
+        {(workoutExercises ?? []).length === 0 && (
+          <Empty
+            icon="🏋️"
+            title="还没有动作"
+            body="添加今天要练的第一个动作"
+            action={
+              <button className="btn btn--primary" onClick={() => setPickerOpen(true)}>
+                ＋ 添加动作
+              </button>
+            }
+          />
+        )}
+
+        {(workoutExercises ?? []).map((we) => {
+          const sets = setsByWe.get(we.id) ?? [];
+          const history = historyByExercise.get(we.exerciseId) ?? [];
+          const record = computeRecord(history);
+          // 上次训练（不含今天这次）的组，作为「上次 60×8」的提示来源
+          const prevSessionSets = history.filter((s) => s.sessionId !== sessionId && !s.isWarmup);
+          const lastTimeSummary = prevSessionSets.slice(-3);
+
+          return (
+            <div className="card" key={we.id} style={{ marginBottom: 12 }}>
+              <div className="card__head" style={{ marginBottom: 8 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div
+                    className="card__title"
+                    style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}
+                  >
+                    {we.exerciseNameSnapshot}
+                    {record.maxWeight > 0 && (
+                      <span className="badge badge--pr">PB {record.maxWeight}kg</span>
+                    )}
+                  </div>
+                  {lastTimeSummary.length > 0 && (
+                    <div className="card__hint" style={{ marginTop: 3 }}>
+                      上次{' '}
+                      {lastTimeSummary
+                        .map((s) => `${s.weightKg > 0 ? `${s.weightKg}kg×` : ''}${s.reps}`)
+                        .join('、')}
+                    </div>
+                  )}
+                </div>
+                <button
+                  className="btn btn--ghost"
+                  style={{ minHeight: 36, color: 'var(--text-faint)', padding: '0 8px' }}
+                  onClick={() => void removeWorkoutExercise(we.id)}
+                  aria-label="移除动作"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {sets.map((s, i) => {
+                const verdict = detectPR(s, history.filter((h) => h.id !== s.id));
+                const isNew = s.id === newSetId;
+                return (
+                  <button
+                    key={s.id}
+                    className="row row--tap"
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      paddingLeft: 0,
+                      paddingRight: 0,
+                      background: isNew ? 'var(--surface-2)' : undefined,
+                      borderRadius: isNew ? 8 : undefined,
+                    }}
+                    onClick={() => setEditing({ set: s, we })}
+                  >
+                    <span
+                      style={{
+                        width: 22,
+                        fontSize: 12,
+                        color: 'var(--text-faint)',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      {i + 1}
+                    </span>
+                    <div className="row__main">
+                      <div
+                        className="num"
+                        style={{ fontSize: 16, fontWeight: 650, display: 'flex', alignItems: 'center', gap: 6 }}
+                      >
+                        {s.isWarmup && <span className="badge">热身</span>}
+                        <span>
+                          {s.weightKg > 0 ? `${s.weightKg}kg × ${s.reps}` : `${s.reps} 次`}
+                        </span>
+                        {!s.weightKg && s.durationSec ? <span>{s.durationSec} 秒</span> : null}
+                        {s.weightKg > 0 && s.durationSec ? (
+                          <span style={{ color: 'var(--text-dim)' }}>{s.durationSec}秒</span>
+                        ) : null}
+                        {verdict.isWeightPR && <span className="badge badge--pr">🏆 重量PB</span>}
+                        {!verdict.isWeightPR && verdict.isE1RMPR && (
+                          <span className="badge badge--green">📈 力量PB</span>
+                        )}
+                      </div>
+                    </div>
+                    {s.rir !== null && s.rir !== undefined && (
+                      <span className="badge">RIR {s.rir}</span>
+                    )}
+                    <span className="row__chevron">›</span>
+                  </button>
+                );
+              })}
+
+              <button
+                className="btn btn--dashed btn--block"
+                style={{ marginTop: sets.length > 0 ? 10 : 0 }}
+                onClick={() => void handleAddSet(we)}
+              >
+                ＋ 添加一组
+                {sets.length > 0 && (
+                  <span style={{ color: 'var(--text-faint)', fontWeight: 400 }}>
+                    （复制上一组）
+                  </span>
+                )}
+              </button>
+            </div>
+          );
+        })}
+
+        {(workoutExercises ?? []).length > 0 && (
+          <button
+            className="btn btn--block"
+            style={{ marginTop: 4 }}
+            onClick={() => setPickerOpen(true)}
+          >
+            ＋ 添加动作
+          </button>
+        )}
+
+        <button
+          className="btn btn--danger btn--block"
+          style={{ marginTop: 20 }}
+          onClick={() => setConfirmDiscard(true)}
+        >
+          放弃这次训练
+        </button>
+
+        <div
+          style={{
+            marginTop: 16,
+            fontSize: 11,
+            color: 'var(--text-faint)',
+            lineHeight: 1.6,
+            textAlign: 'center',
+          }}
+        >
+          记录会实时保存。即使 iPhone 锁屏或 Safari 被关闭，数据也不会丢，
+          <br />
+          重新打开应用会提示你继续。
+          {totalVolumeKg > 0 && (
+            <>
+              <br />
+              本次总容量 {Math.round(totalVolumeKg).toLocaleString('zh-CN')} kg
+            </>
+          )}
+        </div>
+      </div>
+
+      {restEndsAt !== null && (
+        <RestTimer endsAt={restEndsAt} onDismiss={() => setRestEndsAt(null)} />
+      )}
+
+      {prToast && (
+        <div
+          style={{
+            position: 'fixed',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            top: 'calc(var(--safe-top) + 66px)',
+            background: 'var(--gold)',
+            color: '#1a1200',
+            padding: '11px 18px',
+            borderRadius: 999,
+            fontSize: 14,
+            fontWeight: 700,
+            zIndex: 200,
+            boxShadow: '0 8px 28px rgba(0,0,0,0.5)',
+            whiteSpace: 'nowrap',
+            maxWidth: '92vw',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {prToast}
+        </div>
+      )}
+
+      {pickerOpen && (
+        <ExercisePicker
+          excludeIds={existingIds}
+          onPick={(id) => void handleAddExercise(id)}
+          onClose={() => setPickerOpen(false)}
+        />
+      )}
+
+      {editing && (
+        <SetEditor
+          metricType={exerciseById.get(editing.we.exerciseId)?.metricType ?? 'weight_reps'}
+          equipment={exerciseById.get(editing.we.exerciseId)?.equipment ?? 'barbell'}
+          draft={draftFromSet(editing.set)}
+          title={editing.we.exerciseNameSnapshot}
+          onSave={(d) => void handleSaveEdit(editing.set, editing.we, d)}
+          onDelete={() => void deleteSet(editing.set.id)}
+          onClose={() => setEditing(null)}
+        />
+      )}
+
+      {confirmFinish && (
+        <ConfirmSheet
+          title="完成这次训练"
+          message={
+            totalSets === 0
+              ? '这次训练一组都还没记录，确定要结束吗？'
+              : `本次共记录 ${totalSets} 组。结束后仍可在「历史」里查看和修改。`
+          }
+          confirmLabel="完成"
+          onConfirm={() => {
+            void finishSession(sessionId);
+            nav.goHome();
+          }}
+          onClose={() => setConfirmFinish(false)}
+        />
+      )}
+
+      {confirmDiscard && (
+        <ConfirmSheet
+          title="放弃这次训练"
+          message="这次训练将被标记为已放弃，不会出现在历史记录里。此操作无法撤销。"
+          confirmLabel="放弃"
+          danger
+          onConfirm={() => {
+            void discardSession(sessionId);
+            nav.goHome();
+          }}
+          onClose={() => setConfirmDiscard(false)}
+        />
+      )}
+
+      {titleEditing && (
+        <Sheet
+          title="训练名称"
+          onClose={() => setTitleEditing(false)}
+          footer={
+            <button
+              className="btn btn--primary btn--block"
+              onClick={() => {
+                void updateSession(sessionId, { title: titleDraft.trim() || undefined });
+                setTitleEditing(false);
+              }}
+            >
+              保存
+            </button>
+          }
+        >
+          <input
+            className="input"
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            placeholder="例如：腿日 A"
+            autoFocus
+          />
+        </Sheet>
+      )}
+    </>
+  );
+}

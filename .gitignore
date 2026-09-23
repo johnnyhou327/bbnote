@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dev-dist/
+
+# 测试产物的构建输出（源码是 scripts/ 下的 ts/tsx）
+.smoke/
+.render/
+
+.DS_Store
+*.local

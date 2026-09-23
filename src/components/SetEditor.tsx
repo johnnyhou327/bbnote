@@ -1,0 +1,248 @@
+import { useEffect, useState } from 'react';
+import type { Equipment, MetricType, SetEntry } from '../db/types';
+import { WEIGHT_STEP } from '../db/types';
+import { Sheet } from './ui';
+
+function Stepper({
+  label,
+  value,
+  onChange,
+  step,
+  min = 0,
+  max = 9999,
+  suffix,
+  decimals = 1,
+  inputMode = 'decimal',
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  step: number;
+  min?: number;
+  max?: number;
+  suffix?: string;
+  decimals?: number;
+  inputMode?: 'decimal' | 'numeric';
+}) {
+  const nudge = (dir: 1 | -1) => {
+    const current = Number(value);
+    const base = Number.isFinite(current) ? current : 0;
+    const next = Math.min(max, Math.max(min, base + dir * step));
+    onChange(String(Number(next.toFixed(decimals))));
+  };
+
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>
+        {label}
+        {suffix ? ` (${suffix})` : ''}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'stretch', gap: 8 }}>
+        {/* 汗手或戴手套时，按钮比键盘可靠得多。所以 +/- 做成和输入框一样大的触控目标 */}
+        <button
+          className="btn"
+          onClick={() => nudge(-1)}
+          aria-label={`${label} 减少`}
+          style={{ width: 56, minHeight: 52, fontSize: 21, flexShrink: 0 }}
+        >
+          −
+        </button>
+        <input
+          className="input num"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          inputMode={inputMode}
+          // iOS 上必须阻止自动纠错和自动大写，否则数字键盘也会被干扰
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          style={{ textAlign: 'center', fontSize: 24, fontWeight: 700, minHeight: 52 }}
+        />
+        <button
+          className="btn"
+          onClick={() => nudge(1)}
+          aria-label={`${label} 增加`}
+          style={{ width: 56, minHeight: 52, fontSize: 21, flexShrink: 0 }}
+        >
+          ＋
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export interface SetDraft {
+  weightKg: string;
+  reps: string;
+  durationSec: string;
+  rir: number | null;
+  isWarmup: boolean;
+}
+
+export function SetEditor({
+  metricType,
+  equipment,
+  draft,
+  onSave,
+  onDelete,
+  onClose,
+  title,
+}: {
+  metricType: MetricType;
+  equipment: Equipment;
+  /** 初始草稿。编辑过程中的状态由组件内部维护，保存时才通过 onSave 交出去 */
+  draft: SetDraft;
+  onSave: (d: SetDraft) => void;
+  onDelete?: () => void;
+  onClose: () => void;
+  title: string;
+}) {
+  const [local, setLocal] = useState<SetDraft>(draft);
+  useEffect(() => setLocal(draft), [draft]);
+
+  const showWeight = metricType === 'weight_reps' || metricType === 'weight_time';
+  const showReps = metricType === 'weight_reps' || metricType === 'reps_only';
+  const showTime = metricType === 'time' || metricType === 'weight_time';
+
+  const valid =
+    (showWeight ? local.weightKg.trim() !== '' : true) &&
+    (showReps ? local.reps.trim() !== '' : true) &&
+    (showTime ? local.durationSec.trim() !== '' : true);
+
+  return (
+    <Sheet
+      title={title}
+      onClose={onClose}
+      footer={
+        <div className="btn-row">
+          {onDelete && (
+            <button
+              className="btn"
+              style={{ color: 'var(--red)', borderColor: 'var(--border)' }}
+              onClick={() => {
+                onDelete();
+                onClose();
+              }}
+            >
+              删除
+            </button>
+          )}
+          <button
+            className="btn btn--primary btn--block"
+            disabled={!valid}
+            onClick={() => {
+              onSave(local);
+              onClose();
+            }}
+          >
+            保存
+          </button>
+        </div>
+      }
+    >
+      {showWeight && (
+        <Stepper
+          label="重量"
+          suffix="kg"
+          value={local.weightKg}
+          onChange={(v) => setLocal({ ...local, weightKg: v })}
+          // 步长跟着器材走：杠铃最小 2.5kg（每边 1.25kg 片），哑铃 1kg，器械 5kg 一档
+          step={WEIGHT_STEP[equipment] ?? 2.5}
+        />
+      )}
+      {showReps && (
+        <Stepper
+          label="次数"
+          suffix="次"
+          value={local.reps}
+          onChange={(v) => setLocal({ ...local, reps: v })}
+          step={1}
+          decimals={0}
+          inputMode="numeric"
+        />
+      )}
+      {showTime && (
+        <Stepper
+          label="时长"
+          suffix="秒"
+          value={local.durationSec}
+          onChange={(v) => setLocal({ ...local, durationSec: v })}
+          step={5}
+          decimals={0}
+          inputMode="numeric"
+        />
+      )}
+
+      <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>
+        RIR 剩余次数（可选）
+      </div>
+      <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+        {[0, 1, 2, 3, 4, 5].map((r) => (
+          <button
+            key={r}
+            className="btn"
+            onClick={() => setLocal({ ...local, rir: local.rir === r ? null : r })}
+            style={{
+              flex: 1,
+              minHeight: 44,
+              background: local.rir === r ? 'var(--accent)' : 'var(--surface-2)',
+              borderColor: local.rir === r ? 'var(--accent)' : 'var(--border)',
+              fontWeight: 650,
+            }}
+          >
+            {r}
+          </button>
+        ))}
+      </div>
+      <div style={{ fontSize: 11, color: 'var(--text-faint)', marginBottom: 16, lineHeight: 1.5 }}>
+        这组做完还剩几次力。0 表示力竭。留 1–3 次是增肌的常见练法，长期力竭会拖累恢复。
+      </div>
+
+      <button
+        className="row"
+        style={{
+          width: '100%',
+          border: '1px solid var(--border)',
+          borderRadius: 'var(--radius-sm)',
+          background: 'var(--surface-2)',
+        }}
+        onClick={() => setLocal({ ...local, isWarmup: !local.isWarmup })}
+      >
+        <div className="row__main">
+          <div className="row__title">热身组</div>
+          <div className="row__sub">不计入容量统计，也不会算作个人纪录</div>
+        </div>
+        <span className={`badge ${local.isWarmup ? 'badge--accent' : ''}`}>
+          {local.isWarmup ? '是' : '否'}
+        </span>
+      </button>
+    </Sheet>
+  );
+}
+
+/** 从已有组生成编辑草稿 */
+export function draftFromSet(s: SetEntry): SetDraft {
+  return {
+    weightKg: s.weightKg ? String(s.weightKg) : '',
+    reps: s.reps ? String(s.reps) : '',
+    durationSec: s.durationSec ? String(s.durationSec) : '',
+    rir: s.rir ?? null,
+    isWarmup: s.isWarmup,
+  };
+}
+
+export function parseDraft(d: SetDraft): {
+  weightKg: number;
+  reps: number;
+  durationSec: number | null;
+  rir: number | null;
+  isWarmup: boolean;
+} {
+  return {
+    weightKg: Number(d.weightKg) || 0,
+    reps: Number(d.reps) || 0,
+    durationSec: d.durationSec.trim() === '' ? null : Number(d.durationSec) || 0,
+    rir: d.rir,
+    isWarmup: d.isWarmup,
+  };
+}

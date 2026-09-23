@@ -1,0 +1,87 @@
+import type { DateStr, Millis } from '../db/types';
+
+/** 本地日期 → 'YYYY-MM-DD'。刻意不用 toISOString()，那是 UTC，晚上录入会串到前一天 */
+export function toDateStr(d: Date): DateStr {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function todayStr(): DateStr {
+  return toDateStr(new Date());
+}
+
+/** 'YYYY-MM-DD' → 本地零点的 Date */
+export function fromDateStr(s: DateStr): Date {
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y ?? 1970, (m ?? 1) - 1, d ?? 1);
+}
+
+/** 周一为一周之首。ISO 周是健身统计的惯例，也符合中文语境里「这周练了几次」的直觉 */
+export function startOfWeek(d: Date): Date {
+  const r = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const dow = r.getDay(); // 0=周日
+  const diff = dow === 0 ? -6 : 1 - dow;
+  r.setDate(r.getDate() + diff);
+  return r;
+}
+
+export function addDays(d: Date, n: number): Date {
+  const r = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  r.setDate(r.getDate() + n);
+  return r;
+}
+
+/** '2026-W39' 形式的周标识，作为按周分组的 key */
+export function weekKey(d: Date): string {
+  const monday = startOfWeek(d);
+  return toDateStr(monday);
+}
+
+/** 生成最近 n 周的起点列表，由旧到新。图表 x 轴用 */
+export function recentWeekStarts(n: number, from = new Date()): Date[] {
+  const thisMonday = startOfWeek(from);
+  const out: Date[] = [];
+  for (let i = n - 1; i >= 0; i--) {
+    out.push(addDays(thisMonday, -7 * i));
+  }
+  return out;
+}
+
+export function daysBetween(a: DateStr | Date, b: DateStr | Date): number {
+  const da = typeof a === 'string' ? fromDateStr(a) : a;
+  const db = typeof b === 'string' ? fromDateStr(b) : b;
+  return Math.round((db.getTime() - da.getTime()) / 86_400_000);
+}
+
+/** 「今天 / 昨天 / 3天前 / 9月15日」—— 训练列表里比裸日期好读 */
+export function humanDay(ms: Millis | DateStr): string {
+  const d = typeof ms === 'number' ? new Date(ms) : fromDateStr(ms);
+  const diff = daysBetween(toDateStr(d), todayStr());
+  if (diff === 0) return '今天';
+  if (diff === 1) return '昨天';
+  if (diff === 2) return '前天';
+  if (diff > 0 && diff < 7) return `${diff}天前`;
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+export function formatDuration(ms: Millis): string {
+  const totalMin = Math.max(0, Math.round(ms / 60_000));
+  if (totalMin < 60) return `${totalMin} 分钟`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m === 0 ? `${h} 小时` : `${h} 小时 ${m} 分`;
+}
+
+export function formatTime(ms: Millis): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function formatClock(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
