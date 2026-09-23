@@ -5,6 +5,8 @@
  * 一个 undefined 的属性访问就能让整个应用在真机上变成一片黑 —— 而那是最难
  * 远程排查的故障。这里让它在 Node 里先崩一次。
  */
+import './tz';
+
 import 'fake-indexeddb/auto';
 import { JSDOM } from 'jsdom';
 
@@ -91,7 +93,7 @@ const {
   setActiveProvider,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
-const { todayStr } = await import('../src/lib/date');
+const { todayStr, humanDay } = await import('../src/lib/date');
 // 平台标志的写入口。不在这里自己拼 '__bbnote_isNative' 字符串 ——
 // 名字一旦改了，测试会安静地继续测网页分支，而不是报错
 const { setNative } = await import('../src/lib/platform');
@@ -559,7 +561,16 @@ async function main() {
     check('最新数据里显示了刚记的体重', has('体重71.5kg'), `实际：${text().slice(0, 260)}`);
     // 今天这条没填体脂，但 09/20 填过 —— 体脂率要回溯到自己最近有值的那天，
     // 不能被今天这条只填了体重的记录盖成「—」
-    check('体脂率回溯到最近一次实测', has('体脂率17%3天前'), `实际：${text().slice(0, 260)}`);
+    //
+    // 相对天数**不能写死**。这里原先写的是「3天前」：9/23 那天确实对，跨过午夜就变成
+    // 「4天前」而挂掉 —— 种子数据（:413-415）用的是固定日期，标签却随运行当天变。
+    // 期望值改成由 humanDay 现算（它的契约由 smoke 套件单独钉着），于是这条断言
+    // 专心守「回溯到了 09/20 那一天」这件事，而那才是它真正要验的。
+    check(
+      '体脂率回溯到最近一次实测',
+      has(`体脂率17%${humanDay('2026-09-20')}`),
+      `实际：${text().slice(0, 260)}`,
+    );
     check('BMI 用最新体重算', has('BMI23.3'), `实际：${text().slice(0, 260)}`);
 
     // 其他指标要紧跟最新数据。原来是整页最底下一块，得滚过趋势图和记录列表才看得见
@@ -796,10 +807,20 @@ async function main() {
         `实际：${text().slice(0, 200)}`,
       );
       check('导出后状态从「从未备份」变成日期', !has('从未备份'));
-      check(
-        '文件名是 bbnote-backup-日期.json',
-        /^bbnote-backup-\d{4}-\d{2}-\d{2}\.json$/.test(exportedName),
-        `实际「${exportedName}」`,
+      // 这里**独立**算一遍本地日期，不调 src/lib/date 里的 backupFilename ——
+      // 调它等于自证（实现和期望同源，写错了也一起错）。原来的断言只验形状
+      // `/^bbnote-backup-\d{4}-\d{2}-\d{2}\.json$/`，UTC 和本地日期都能过，
+      // 所以对「用了 toISOString()」这个 bug 完全没有牙。
+      //
+      // 说清这条的射程：导出用的是真实的当前时间，所以只有在本地 00:00–08:00
+      // （+0800 下本地日期 ≠ UTC 日期）之间跑，它才抓得住那个 bug。全时段的
+      // 保证在 smoke 套件的「日期工具」一段里 —— 那边把时刻写死成 00:13。
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      eq(
+        '文件名用本地日期（不是 UTC）',
+        exportedName,
+        `bbnote-backup-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.json`,
       );
 
       if (!exportedBlob) throw new Error('导出按钮点下去了，但没有任何文件被交给浏览器');

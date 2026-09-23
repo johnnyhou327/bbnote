@@ -8,6 +8,8 @@
  * 必须最先导入 fake-indexeddb：Dexie 在构造时就读取全局 indexedDB，
  * 导入顺序反了会拿到 undefined。
  */
+import './tz';
+
 import 'fake-indexeddb/auto';
 
 import { db } from '../src/db/db';
@@ -93,7 +95,7 @@ import {
   totalVolume,
   weeklyBuckets,
 } from '../src/lib/calc';
-import { startOfWeek, toDateStr, weekKey } from '../src/lib/date';
+import { addDays, backupFilename, humanDay, startOfWeek, toDateStr, weekKey } from '../src/lib/date';
 import type { Goal, SetEntry } from '../src/db/types';
 
 let passed = 0;
@@ -477,6 +479,36 @@ async function main() {
   eq('周一为一周之首', toDateStr(wk), '2026-09-21');
   eq('周日归属上一周', toDateStr(startOfWeek(new Date(2026, 8, 27))), '2026-09-21');
   eq('周标识用周一日期', weekKey(new Date(2026, 8, 24)), '2026-09-21');
+
+  // 备份文件名。原先写的是 `new Date().toISOString().slice(0, 10)` —— 那是 UTC，
+  // 在 +0800 下每天 00:00–08:00 导出的备份会命名为「前一天」，与文件内容里那些
+  // 本地日期自相矛盾；更实际的后果是跨这个边界的两份备份**同名互相覆盖**，
+  // 而这个文件的全部意义就是当数据安全网。
+  const beforeDawn = new Date(2026, 8, 24, 0, 13); // 本地 9/24 00:13
+  eq(
+    '备份文件名用本地日期，不是 UTC',
+    backupFilename(beforeDawn),
+    'bbnote-backup-2026-09-24.json',
+  );
+  check(
+    '这个时刻的 UTC 日期确实是前一天（否则上面那条是空过）',
+    beforeDawn.toISOString().slice(0, 10) === '2026-09-23',
+    `实际 UTC 日期 ${beforeDawn.toISOString().slice(0, 10)} —— 时区钉没生效（见 scripts/tz.ts）`,
+  );
+
+  // humanDay 是界面里「今天 / 昨天 / 3天前 / 9月15日」那套标签的唯一实现。
+  // 这里刻意用 addDays 现算，而不是写死某个具体日期再写死期望 —— 后者是一颗定时
+  // 炸弹：render.tsx 里「体脂率回溯」那条正是这么挂过一次（种子写死 2026-09-20，
+  // 期望写死「3天前」，跨过午夜就成了「4天前」）。
+  eq('相对日期：昨天', humanDay(toDateStr(addDays(new Date(), -1))), '昨天');
+  eq('相对日期：前天', humanDay(toDateStr(addDays(new Date(), -2))), '前天');
+  eq('相对日期：一周内用 n天前', humanDay(toDateStr(addDays(new Date(), -3))), '3天前');
+  const longAgo = addDays(new Date(), -9);
+  eq(
+    '相对日期：超过一周回到月日',
+    humanDay(toDateStr(longAgo)),
+    `${longAgo.getMonth() + 1}月${longAgo.getDate()}日`,
+  );
 
   // 这一段放在最后是有意的：上面的流程在 session 里一直留着数据，
   // 早些插进来只会命中「复用已有训练」那一条分支，新建分支根本覆盖不到

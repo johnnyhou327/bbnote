@@ -4,7 +4,7 @@ import type { BackupFile } from '../db/types';
 import { ConfirmSheet, Header } from '../components/ui';
 import { useSettings } from '../hooks/useData';
 import { useNav } from '../nav';
-import { humanDay } from '../lib/date';
+import { backupFilename, humanDay } from '../lib/date';
 import { isNative } from '../lib/platform';
 
 /** 是否以主屏幕 App 的形式运行。这直接决定了数据会不会被 Safari 清掉 */
@@ -115,8 +115,8 @@ export function SettingsScreen() {
     try {
       const backup = await exportBackup();
       const json = JSON.stringify(backup, null, 2);
-      const stamp = new Date().toISOString().slice(0, 10);
-      const filename = `bbnote-backup-${stamp}.json`;
+      // 本地日期，不是 UTC —— 理由写在 backupFilename 的注释里
+      const filename = backupFilename(new Date());
 
       if (isNative()) {
         await exportBackupNative(filename, json);

@@ -12,6 +12,18 @@ export function todayStr(): DateStr {
   return toDateStr(new Date());
 }
 
+/**
+ * 备份文件名 `bbnote-backup-YYYY-MM-DD.json`。
+ *
+ * 必须走 `toDateStr`（本地日期），不能图省事写 `toISOString().slice(0, 10)` ——
+ * 那是 UTC。本机在 +0800 下，每天 00:00–08:00 导出的备份会被命名成「前一天」，
+ * 跟文件内容里那些本地日期自相矛盾；更实际的后果是跨这个边界的两份备份
+ * **同名互相覆盖**，而这个文件的全部意义就是当数据安全网。
+ */
+export function backupFilename(at: Date): string {
+  return `bbnote-backup-${toDateStr(at)}.json`;
+}
+
 /** 'YYYY-MM-DD' → 本地零点的 Date */
 export function fromDateStr(s: DateStr): Date {
   const [y, m, d] = s.split('-').map(Number);
