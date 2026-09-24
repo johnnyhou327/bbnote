@@ -878,9 +878,190 @@ select {
   color: var(--text-dim);
 }
 
+/* 合计行。它比别的行粗一道上边线、文字压暗 —— 是「收口」不是「又一条数据」，
+   和上面的肌群行抢注意力的话，用户会以为它也是一个部位 */
+.bodyfig__table-total td {
+  border-top: 1px solid var(--border-strong);
+  padding-top: 10px;
+  color: var(--text-dim);
+}
+
 .bodyfig__note {
   margin-top: 12px;
   font-size: 12.5px;
   color: var(--text-faint);
   line-height: 1.6;
+}
+
+/* ── 页内分段控件（Segmented） ───────────────────────────
+   全 App 唯一保留的「胶囊」形状：它本来就是 iOS 的原生控件，
+   而分段控件要传达的正是「这两个是一组、只能选一个」。
+   滑块用 --surface-3 + 一道内描边，而不是荧光蓝实心 ——
+   一屏里同时出现蓝色分段块和蓝色主按钮，就没有主次了 */
+.seg {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  margin-bottom: 14px;
+}
+
+.seg__item {
+  flex: 1;
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-dim);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.seg__item--active {
+  background: var(--surface-3);
+  color: var(--text);
+  font-weight: 600;
+  /* 内描边而不是投影：投影在暗色背景上几乎看不见，只会糊成一块 */
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+/* ── 月历（CalendarMonth） ─────────────────────────────── */
+.cal {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 10px 10px;
+}
+
+.cal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.cal__nav {
+  width: 40px;
+  height: 40px;
+  font-size: 20px;
+  color: var(--text-dim);
+  border-radius: var(--radius-sm);
+}
+
+.cal__nav:active {
+  background: var(--surface-2);
+}
+
+.cal__month {
+  font-size: 16px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+}
+
+.cal__week,
+.cal__grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+}
+
+.cal__weekday {
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-faint);
+  padding-bottom: 6px;
+}
+
+.cal__grid {
+  gap: 2px;
+}
+
+.cal__day {
+  position: relative;
+  /* 44px 是 iOS 的最小触控尺寸，但七列排在 390pt 宽的屏幕上每格只有
+     约 44pt，取满会挤在一起。46pt 高、宽度交给 1fr，实际约 44×46，
+     仍然达标 —— 这是这个屏幕上能给出的最大值 */
+  height: 46px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  font-size: 14.5px;
+  color: var(--text-dim);
+}
+
+.cal__day--out {
+  color: var(--text-faint);
+  opacity: 0.5;
+}
+
+/* 练过的日子：实心蓝。这是整张日历的主要信息，一眼扫过去就是密度 */
+.cal__day--trained {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+/* 今天但没练：描个边。光靠蓝色实心块分不出「今天」和「练过」 */
+.cal__day--today {
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+/* 选中：内圈一道白线。用 inset 而不是 outline —— outline 会溢出格子，
+   把相邻两格挤开；而且这样在「练过」的蓝底上照样看得见 */
+.cal__day--on {
+  box-shadow: inset 0 0 0 2px var(--text);
+}
+
+/* 一天练了两次以上：日期下面点一个点。两次训练和一次在日历上不该长得一样 */
+.cal__dot {
+  position: absolute;
+  bottom: 5px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.85;
+}
+
+.cal__legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-left: 4px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.cal__key {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+/* color 不靠颜色单独承载：这两行文字就是它的图例 */
+.cal__key--trained {
+  background: var(--accent);
+}
+
+.cal__key--today {
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.cal__key + span {
+  margin-right: 10px;
+}
+
+/* 二级分段控件：同屏两个分段控件时，下面那个用小一号。
+   一样大的两个并排，用户分不出哪个是「换一页」哪个是「换个范围」 */
+.seg--sm {
+  margin-bottom: 10px;
+}
+
+.seg--sm .seg__item {
+  min-height: 32px;
+  font-size: 13.5px;
 }

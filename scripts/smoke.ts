@@ -59,6 +59,7 @@ import {
   listMeasuresByType,
   listSessions,
   listWorkoutExercises,
+  MAX_VOLUME_WEEKS,
   newId,
   removeWorkoutExercise,
   renameComponentLabel,
@@ -396,6 +397,27 @@ async function main() {
     load.totalVolume,
     1000 /* 胸：100×5×2 */ + 500 /* 肩 */ + 500 /* 手臂 */ + 600 /* 腿 */,
   );
+  // 这个窗口里 totalVolume 是 2600、tonnage 是 2000 —— 界面上「总容量」那一格
+  // 必须用后者：实际举起来的重量不可能因为兼练了肩就凭空变多。用错的话，
+  // 同一屏的「总容量」和柱子（走 totalVolume(sets)）会给出两个数
+  eq(
+    'tonnage 是原始训练量，不含兼练加权',
+    load.tonnage,
+    1000 /* 卧推 100×5 ×2 */ + 600 /* 深蹲 120×5 */ + 400 /* 已删动作 50×8 */,
+  );
+  check(
+    'tonnage 小于 totalVolume（守卫：两者一旦相等，说明加权那半边被去掉了）',
+    load.tonnage < load.totalVolume,
+    `tonnage ${load.tonnage} / totalVolume ${load.totalVolume}`,
+  );
+  // 动作已删的组归不到任何肌群上，但仍然是人真举起来的重量。
+  // 在 totalVolume 里它一根毛都不算 —— 所以这两条断言必须分开写
+  eq('动作已删的组也算进 tonnage（漏掉的话会少 400）', load.tonnage, 2000);
+  eq(
+    '但那一组进不了 totalVolume',
+    load.totalVolume,
+    1000 + 500 + 500 + 600,
+  );
   eq('动作已删除的组被单独报出来', load.unattributedSets, 1);
   eq(
     '原始组数 = 归类组数 + 未归类组数（守卫：防止静默丢组）',
@@ -422,6 +444,7 @@ async function main() {
       setCount: sets,
       totalSets: sets * MUSCLE_GROUPS.length,
       totalVolume: 0,
+      tonnage: 0,
       unattributedSets: 0,
     };
     return muscleIntensity(w)[0]!.level;
@@ -1650,6 +1673,71 @@ async function main() {
   await db.sets.update(ghostSetId, { deletedAt: ghostT, updatedAt: ghostT });
   const withoutGhost = await getTrainingStats(1);
   eq('软删除的组从统计里消失', withoutGhost.load.setCount, statsToday.load.setCount);
+
+  // 每周容量柱状图。用户看到的是一排柱子、底下写着「12 周」，所以这里要证的
+  // 不是「算出了几个数」，而是**柱子和周真的对得上**：对不上的话柱高是错的，
+  // 而柱高错了不会让任何纯函数变红
+  console.log('\n▸ 每周容量：柱子和周对齐');
+
+  const weeksToday = await getTrainingStats(1);
+  eq('1 天窗只画本周一根柱子', weeksToday.weeks.length, 1);
+  eq(
+    '窗口再窄，最后一根柱子也是本周',
+    toDateStr(weeksToday.weeks[0]!.weekStart),
+    toDateStr(startOfWeek(new Date())),
+  );
+  check(
+    '每根柱子都落在周一',
+    weeksToday.weeks.every((b) => b.weekStart.getDay() === 1),
+  );
+
+  const weeks4w = await getTrainingStats(28);
+  check(
+    '相邻柱子正好差 7 天（守卫：证明是按周分桶，不是按天）',
+    weeks4w.weeks.every(
+      (b, i, a) => i === 0 || daysBetween(a[i - 1]!.weekStart, b.weekStart) === 7,
+    ),
+    weeks4w.weeks.map((b) => toDateStr(b.weekStart)).join(','),
+  );
+  check('4 周窗不超过 5 根柱子（两端不满一周各占一根）', weeks4w.weeks.length <= 5, `实际 ${weeks4w.weeks.length} 根`);
+  check('短窗口不标截断', !weeks4w.weeksTruncated);
+
+  // 上面那条一年前的记录让「全部历史」跨了 53 周。柱子不能跟着画 53 根 ——
+  // 390pt 宽下每根会细成一条线
+  const allFresh = await getTrainingStats('all');
+  eq('窗口再长也最多画 26 根柱子', allFresh.weeks.length, MAX_VOLUME_WEEKS);
+  check('并且说明「只画了最近 26 周」', allFresh.weeksTruncated);
+  eq(
+    '截断时留下的是最近的那些周',
+    toDateStr(allFresh.weeks.at(-1)!.weekStart),
+    toDateStr(startOfWeek(new Date())),
+  );
+  // 柱子和「总容量」那一格比的是同一个东西 —— 但只有 load.tonnage 是同口径的。
+  // totalVolume 把兼练肌群那半份也算了进去，拿它比会得出「柱子远小于总量」，
+  // 而界面上那行说明却写着「略多于」，两边对不上
+  const barsSum = (w: { volume: number }[]) => w.reduce((n, b) => n + b.volume, 0);
+  check(
+    '不截断时柱子之和 ≈ tonnage（头尾两周不满 7 天，只会略多）',
+    barsSum(weeks4w.weeks) >= weeks4w.load.tonnage - 1e-9,
+    `柱子合计 ${barsSum(weeks4w.weeks)} < tonnage ${weeks4w.load.tonnage}`,
+  );
+  eq(
+    '柱子之和就是同一窗口内的原始训练量',
+    barsSum(weeks4w.weeks),
+    weeks4w.load.tonnage,
+  );
+  check(
+    '守卫：拿 totalVolume 去比就对不上（兼练加权不是柱子的口径）',
+    barsSum(weeks4w.weeks) < weeks4w.load.totalVolume,
+    `柱子 ${barsSum(weeks4w.weeks)} / totalVolume ${weeks4w.load.totalVolume}`,
+  );
+  // 截断时方向相反：更早的 27 周根本没画出来，柱子当然少于总量。
+  // 界面上那行说明因此是分两句写的
+  check(
+    '截断时柱子之和**少于** tonnage（早的那些周没画）',
+    barsSum(allFresh.weeks) <= allFresh.load.tonnage + 1e-9,
+    `柱子合计 ${barsSum(allFresh.weeks)} > tonnage ${allFresh.load.tonnage}`,
+  );
 
   console.log('\n▸ 跟踪列表解析');
 

@@ -16,11 +16,13 @@ import {
   type MuscleIntensity,
   type MuscleLoadWindow,
   type TimeTotals,
+  type WeeklyBucket,
 } from '../lib/calc';
 import {
   addDays,
   recentDayRange,
   recentWeekStarts,
+  startOfWeek,
   toDateStr,
   todayStr,
   weekKey,
@@ -788,6 +790,35 @@ export interface TrainingStats {
   /** 恒 9 项，顺序同 MUSCLE_GROUPS，供人体图和表格共用 */
   intensity: MuscleIntensity[];
   time: TimeTotals;
+  /** 窗口内逐周的容量，由旧到新，柱状图用 */
+  weeks: WeeklyBucket[];
+  /** `weeks` 被截断过（窗口太长，只画了最近 MAX_VOLUME_WEEKS 周） */
+  weeksTruncated: boolean;
+}
+
+/**
+ * 柱状图最多画多少根柱子。
+ *
+ * 26 周约等于半年。390pt 宽下每根约 11pt，再密下去柱子会细成一条线，
+ * 相邻两周的差别就看不出来了 —— 一张看不出差别的图比没有图更误导。
+ */
+export const MAX_VOLUME_WEEKS = 26;
+
+/**
+ * 覆盖 `[from, to)` 的那些周起点（周一）。
+ *
+ * 头尾两周通常不满 7 天，所以柱状图加起来会略大于窗口内的总量。
+ * 这是**按周聚合的固有代价**，不是错 —— 界面上有一行文字说明它。
+ * 不用 `recentWeekStarts` 是因为那个函数锚在「今天」，而这里的窗口
+ * 可能是用户选的历史区间（`全部` 尤其）。
+ */
+function weekStartsIn(from: Date, to: Date): Date[] {
+  const last = startOfWeek(addDays(to, -1));
+  const out: Date[] = [];
+  for (let w = startOfWeek(from); w.getTime() <= last.getTime(); w = addDays(w, 7)) {
+    out.push(w);
+  }
+  return out;
 }
 
 /**
@@ -828,6 +859,9 @@ export async function getTrainingStats(range: StatsRange): Promise<TrainingStats
 
   const load = muscleLoadWindow(liveSets, from, to, muscleWeightsOf(exercises));
 
+  const allWeeks = weeklyBuckets(liveSets, weekStartsIn(from, to));
+  const weeksTruncated = allWeeks.length > MAX_VOLUME_WEEKS;
+
   return {
     from,
     to,
@@ -835,6 +869,8 @@ export async function getTrainingStats(range: StatsRange): Promise<TrainingStats
     load,
     intensity: muscleIntensity(load),
     time: sessionTimeTotals(sessions, from, to),
+    weeks: weeksTruncated ? allWeeks.slice(-MAX_VOLUME_WEEKS) : allWeeks,
+    weeksTruncated,
   };
 }
 

@@ -228,6 +228,48 @@ function setRowCount(): number {
   ).length;
 }
 
+/**
+ * 柱状图画了几根柱子。
+ *
+ * 数的是每根柱子那个透明的命中矩形，不是 `<path>`：值为 0 的周不画柱体、
+ * 只画一条 1.5pt 的基线段，数 `<path>` 会把空周漏掉 —— 而「这周没练」
+ * 恰恰是这张图最该显示出来的东西。
+ */
+function barCount(): number {
+  return rootEl.querySelectorAll('.screen svg rect[fill="transparent"]').length;
+}
+
+/**
+ * 读某个 `Stat` 格子里那个大数字。
+ *
+ * `Stat` 上没有任何类名（它是纯内联样式写的），只能按 label 反找它的容器：
+ * 容器的第一个孩子是 label、`.num` 那个是数值。别改成按全页文本找 ——
+ * 「总容量」这三个字在别的地方也出现，那样会读到另一个屏上的数字
+ */
+function statValue(label: string): string {
+  const box = [...rootEl.querySelectorAll('.screen div')].find(
+    (n) =>
+      n.children.length >= 2 &&
+      (n.children[0]?.textContent ?? '').trim() === label &&
+      n.querySelector('.num') !== null,
+  );
+  return (box?.querySelector('.num')?.textContent ?? '').trim();
+}
+
+/**
+ * 多选动作选择器底部那颗「完成（N）」。N 就是当前选中数。
+ *
+ * 不数勾号：「最近用过」那一栏会把下面肌群分组里的同几个动作再列一遍，
+ * 一个勾会被数成两个
+ */
+function pickerCountLabel(): string {
+  const dialog = rootEl.querySelector('[role="dialog"]');
+  const btn = [...(dialog?.querySelectorAll('button') ?? [])].find((b) =>
+    /^完成（\d+）$/.test((b.textContent ?? '').trim()),
+  );
+  return (btn?.textContent ?? '').trim();
+}
+
 /** 按可见文字点按钮 */
 async function click(label: string) {
   const norm = (s: string) => s.replace(/\s+/g, '');
@@ -339,6 +381,37 @@ async function clickAria(ariaLabel: string) {
   if (!el) throw new Error(`找不到 aria-label：${ariaLabel}`);
   await act(async () => {
     (el as HTMLElement).click();
+  });
+  await settle();
+}
+
+/**
+ * 点页内分段控件（历史页的「日历 / 统计」「4 周 / 12 周 / 全部」）。
+ *
+ * 必须限定 `.seg__item` 且精确等值：`click()` 扫全页且只做子串匹配，
+ * 「统计」这两个字在别处也可能出现，而「4 周」正是「12 周」的子串 ——
+ * 用 click('4 周') 会点到「12 周」那个按钮上，测试照样绿，测的却是别的东西
+ */
+async function clickSeg(exactLabel: string) {
+  const target = [...rootEl.querySelectorAll('.seg__item')].find(
+    (n) => (n.textContent ?? '').trim() === exactLabel,
+  );
+  if (!target) throw new Error(`找不到分段项：${exactLabel}`);
+  await act(async () => {
+    (target as HTMLElement).click();
+  });
+  await settle();
+}
+
+/**
+ * 点日历里的某一天。格子的 aria-label 里带着日期和训练次数，
+ * 没法在断言里预先写死，只能按「格子长什么样」去挑
+ */
+async function clickCalDay(pick: (el: Element) => boolean, what: string) {
+  const cell = [...rootEl.querySelectorAll('.cal__day')].find(pick);
+  if (!cell) throw new Error(`日历里找不到：${what}`);
+  await act(async () => {
+    (cell as HTMLElement).click();
   });
   await settle();
 }
@@ -480,7 +553,7 @@ async function main() {
   console.log('\n▸ 各标签页');
   for (const [tab, expect] of [
     ['历史', '腿日 A'],
-    ['进步', '个人纪录'],
+    ['进步', '三大项总和'],
     ['身体', '体重'],
     ['目标', '增重到 73kg'],
   ] as const) {
@@ -489,6 +562,170 @@ async function main() {
       check(`${tab}页渲染正常`, has(expect), `未找到「${expect}」，实际：${text().slice(0, 140)}`);
     });
   }
+
+  console.log('\n▸ 历史：日历');
+  await step('历史日历', async () => {
+    await clickTab('历史');
+    check('历史页默认落在日历视图', rootEl.querySelector('.cal') !== null, `实际：${text().slice(0, 140)}`);
+
+    // 恒定 42 格。月行数变了布局高度就变，翻月份时下面的训练列表会跟着上下跳
+    eq('月历固定 6 行 42 格', rootEl.querySelectorAll('.cal__day').length, 42);
+
+    // 周一开头。和统计里「本周」的口径必须一致，否则同一屏上两套「一周」
+    const heads = [...rootEl.querySelectorAll('.cal__weekday')].map((n) =>
+      (n.textContent ?? '').trim(),
+    );
+    eq('星期表头周一在最左', heads.join(''), '一二三四五六日');
+
+    const monthLabel = (rootEl.querySelector('.cal__month')?.textContent ?? '').trim();
+    check('月份标题写着年月', /^\d{4}年\d{1,2}月$/.test(monthLabel), `实际：${monthLabel}`);
+    check('图例说明了两种颜色', has('练过的日子') && has('今天'));
+
+    // 夹具里只有一次训练（腿日 A，今天）
+    eq('训练日只有今天那一格', rootEl.querySelectorAll('.cal__day--trained').length, 1);
+    eq('选中的格子只有一个', rootEl.querySelectorAll('.cal__day--on').length, 1);
+    check(
+      '选中的正是训练那天',
+      rootEl.querySelector('.cal__day--trained.cal__day--on') !== null,
+    );
+    check('今天单独标出来', rootEl.querySelector('.cal__day--today') !== null);
+    check('选中那天列着当天练了什么', has('腿日 A'), `实际：${text().slice(0, 200)}`);
+    check('还没结束的训练标了「进行中」', has('进行中'));
+
+    // 点一个没练过的日子。什么解释都不给的话，用户只会以为记录丢了
+    await clickCalDay(
+      (el) =>
+        !el.classList.contains('cal__day--trained') &&
+        !el.classList.contains('cal__day--out') &&
+        !el.classList.contains('cal__day--on'),
+      '这个月里没训练过的一天',
+    );
+    check('点没训练的日子给出解释', has('这天没有训练'), `实际：${text().slice(0, 200)}`);
+    eq('那天不再列出任何训练', rootEl.querySelectorAll('.card--flush .row').length, 0);
+
+    await clickCalDay((el) => el.classList.contains('cal__day--trained'), '今天');
+    check('点回训练日又能看到记录', has('腿日 A'));
+
+    // 翻月份。选中的那天跟着离开网格是意料之中的 —— 选中状态由调用方持有，
+    // 但格子不在这个月里就不该画出来
+    await clickAria('上个月');
+    const prevLabel = (rootEl.querySelector('.cal__month')?.textContent ?? '').trim();
+    check('能翻到上个月', prevLabel !== monthLabel, `还在 ${prevLabel}`);
+    await clickExactButton(prevLabel);
+    eq('点月份标题回到今天所在的月份', (rootEl.querySelector('.cal__month')?.textContent ?? '').trim(), monthLabel);
+    eq('回来之后训练日又在网格里', rootEl.querySelectorAll('.cal__day--trained').length, 1);
+
+    // 日历上的训练能点进详情 —— 图不只是装饰
+    await click('腿日 A');
+    // headerTitle() 会把空白折掉，所以比的时候也得折
+    check('从日历进得了训练详情', headerTitle() === '腿日A', `实际落在「${headerTitle()}」`);
+    await click('‹');
+    check('返回落回历史页', headerTitle() === '历史', `实际落在「${headerTitle()}」`);
+  });
+
+  console.log('\n▸ 历史：统计');
+  await step('历史统计', async () => {
+    await clickTab('历史');
+    await clickSeg('统计');
+    check('切到统计视图', has('训练概况'), `实际：${text().slice(0, 200)}`);
+
+    const rangeLabels = [...rootEl.querySelectorAll('.seg--sm .seg__item')].map((n) =>
+      (n.textContent ?? '').trim(),
+    );
+    eq('时间窗三档都在', rangeLabels.join('/'), '4 周/12 周/全部');
+    eq(
+      '默认选中 12 周',
+      rootEl.querySelector('.seg--sm .seg__item--active')?.textContent?.trim(),
+      '12 周',
+    );
+
+    check('概况里有训练次数', has('训练次数'));
+    check('概况里有运动时间', has('运动时间') && has('平均每次'));
+    // 唯一一次训练还开着，时长算不出来。这时候要写「—」并说明原因，
+    // 写成「0 分」会让人以为自己真的练了 0 分钟
+    check(
+      '算不出时长时显示缺口而不是 0',
+      has('没有记录时长的训练'),
+      `实际：${text().slice(0, 260)}`,
+    );
+    check('组数标了不含热身', has('不含热身'));
+    check('容量标了自重不计', has('自重动作不计'));
+
+    check('训练部位有两张人体图（前/后）', rootEl.querySelectorAll('.screen svg.bodyfig__svg').length === 2);
+    check(
+      '图上按肌肉着色',
+      rootEl.querySelector('.bodyfig__data polygon[data-muscle="quadriceps"]') !== null,
+    );
+
+    // 深蹲 660kg（主）+ 臀/核心各半；卧推 640kg（主）+ 肩/手臂各半。
+    // 四个兼练部位都该有自己的一行 —— 只练卧推的人要是看不到肩和手臂，
+    // 选择器刚告诉他的「兼练肩、手臂」就跟统计自相矛盾了。
+    // 顺序不比：四行都是 330，并列名次的先后是排序稳定性的产物，不是规格
+    const allVolRows = [...rootEl.querySelectorAll('table.bodyfig__table tbody tr')];
+    const volRows = allVolRows.filter((r) => !r.classList.contains('bodyfig__table-total'));
+    const volNames = volRows.map((r) => (r.querySelector('td')?.textContent ?? '').trim());
+    const wantVol = ['腿', '胸', '臀', '核心', '肩', '手臂'];
+    eq(
+      '容量表列出主肌群和兼练肌群',
+      [...volNames].sort().join('/'),
+      [...wantVol].sort().join('/'),
+    );
+    const pcts = volRows.map((r) => parseInt(r.querySelectorAll('td')[2]?.textContent ?? '', 10));
+    check(
+      '占位是百分数',
+      pcts.every((p) => Number.isFinite(p) && p > 0 && p <= 100),
+      `实际：${pcts.join('/')}`,
+    );
+
+    // 合计行是这个表的分母。它比上面的「总容量」大（一次动作会同时记进主肌群
+    // 和兼练肌群），所以必须自己露一次脸 —— 藏起来的话，用户把「容量」这一列
+    // 加起来和「总容量」对一遍，只会以为总数算错了
+    const kgOf = (tr: Element) =>
+      parseFloat((tr.querySelectorAll('td')[1]?.textContent ?? '').replace(/[^\d.]/g, ''));
+    const totalRow = rootEl.querySelector('tr.bodyfig__table-total');
+    check('容量表有合计行', totalRow !== null, `实际：${text().slice(0, 200)}`);
+    if (totalRow) {
+      check(
+        '合计行的占比是 100%',
+        (totalRow.querySelectorAll('td')[2]?.textContent ?? '').trim() === '100%',
+        `实际：${(totalRow.querySelectorAll('td')[2]?.textContent ?? '').trim()}`,
+      );
+      // 每行都做过四舍五入，6 行最多差 ±3
+      const rowSum = volRows.reduce((n, r) => n + kgOf(r), 0);
+      check(
+        '合计行等于各行之和（守卫：占比的分母就是它）',
+        Math.abs(rowSum - kgOf(totalRow)) <= 3.5,
+        `各行合计 ${rowSum} vs 合计行 ${kgOf(totalRow)}`,
+      );
+    }
+    check(
+      '说明了兼练按半份算，所以合计大于总容量',
+      has('合计大于上面的「总容量」'),
+      `实际：${text().slice(0, 260)}`,
+    );
+    // 「总容量」和合计行都是容量、都带 kg，但分母不同：前者是举起来的重量，
+    // 后者是各部位分摊到的负荷。把总容量那一格写回 totalVolume 的话，
+    // 这一屏就会出现两个相等的「容量」而说明文字还写着「大于」——
+    // 夹具里每个动作都带兼练肌群，所以正常情况必然严格小于
+    if (totalRow) {
+      const vol = parseFloat(statValue('总容量').replace(/[^\d.]/g, ''));
+      check(
+        '总容量用的是原始训练量（比合计行小）',
+        Number.isFinite(vol) && vol < kgOf(totalRow),
+        `总容量 ${statValue('总容量')} vs 合计行 ${kgOf(totalRow)}`,
+      );
+    }
+
+    const bars12 = barCount();
+    check('每周容量画了柱子', bars12 > 0, `柱子数：${bars12}`);
+    await clickSeg('4 周');
+    const bars4 = barCount();
+    check('4 周的柱子比 12 周少', bars4 < bars12, `4 周 ${bars4} 根 / 12 周 ${bars12} 根`);
+    await clickSeg('全部');
+    check('全部也能画出柱子', barCount() > 0);
+    await clickSeg('12 周');
+    eq('切回 12 周后柱子数复原', barCount(), bars12);
+  });
 
   console.log('\n▸ 目标页');
   await step('目标页', async () => {
@@ -650,8 +887,67 @@ async function main() {
   console.log('\n▸ 进步页');
   await step('进步页', async () => {
     await clickTab('进步');
-    check('容量图渲染了柱体', rootEl.querySelector('svg rect') !== null);
-    check('显示肌群组数分布', has('本周各部位组数'));
+    check('进步页给出力量水平', has('三大项总和') && has('相对力量'), `实际：${text().slice(0, 200)}`);
+    // 硬拉一组都没有，1RM 算不出来。这时候总和要写「—」并点名是哪一项缺，
+    // 不能拿最大重量去凑 —— 一个由两种口径拼出来的数字比没有数字更糟
+    check(
+      '算不出的项要说明原因',
+      has('硬拉还没有 12 次以内的记录'),
+      `实际：${text().slice(0, 260)}`,
+    );
+    // 分母是「最近一次记的体重」，不是写死的某个值 —— 前面记过体重的
+    // 那一步会改数，所以从库里现取一次来对，而不是钉一个数字
+    const withWeight = (await listBodyMetrics()).filter((m) => (m.weightKg ?? 0) > 0);
+    const bw = withWeight[withWeight.length - 1]?.weightKg;
+    check(
+      '相对力量用最近一次体重做分母',
+      bw !== undefined && has(`体重 ${bw}kg`),
+      `库里最近一次体重 ${String(bw)}kg，屏幕：${text().slice(0, 200)}`,
+    );
+
+    check('默认跟踪三大项', has('杠铃卧推') && has('杠铃深蹲') && has('硬拉'));
+    check('有记录的动作显示估算 1RM', has('估算 1RM'), `实际：${text().slice(0, 260)}`);
+    check('没记录的动作也留在列表里', has('还没有记录'));
+
+    check('目标完成情况也在这页给出', has('目标完成情况') && has('增重到 73kg'));
+    // 容量和组数是「投入」，归历史/统计；留在这一页会把「练得多了但没变强」
+    // 这个最该被看见的信号盖掉。这几条断言就是防它哪天又被搬回来
+    check(
+      '这一页不重复统计页的内容',
+      !has('每周容量') && !has('总容量') && !has('本周'),
+      `实际：${text().slice(0, 260)}`,
+    );
+    check('说明跟踪列表不进备份', has('不进备份'));
+
+    // 跟踪列表可管理。默认三项 + 再加三个就到上限
+    await clickExactButton('管理');
+    check('打开动作选择器', dialogOpen());
+    eq('选择器显示默认已选三项', pickerCountLabel(), '完成（3）');
+    // 每次勾完都要等到底部那个数字真的跳上去再勾下一个。签名里的
+    // `tracked.ids` 是上一次查询的结果，上一次写库还没回来就点下一个，
+    // 新的一笔会盖掉上一笔 —— 界面停在 4 个，测试却一路绿到「完成（6）」
+    for (const [name, n] of [
+      ['引体向上', 4],
+      ['杠铃划船', 5],
+      ['站姿杠铃推举', 6],
+    ] as const) {
+      await clickDialogRow(name);
+      const landed = await waitFor(() => pickerCountLabel() === `完成（${n}）`);
+      check(
+        `加上「${name}」后选中数到 ${n}`,
+        landed,
+        `停在 ${pickerCountLabel()}，期望 完成（${n}）`,
+      );
+    }
+
+    // 到顶之后必须说一声。静默忽略的话用户看到的是「点了没反应」，
+    // 只会以为界面卡了
+    await clickDialogRow('哑铃侧平举');
+    check('到上限后再勾会说明原因', has('最多跟踪 6 个动作'), `实际：${text().slice(0, 260)}`);
+    eq('被拒的那一次没有加进去', pickerCountLabel(), '完成（6）');
+
+    await clickDialogButton('完成（6）');
+    check('关闭后新跟踪的动作出现在列表里', has('引体向上'), `实际：${text().slice(0, 260)}`);
   });
 
   console.log('\n▸ 动作库');

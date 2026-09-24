@@ -1,255 +1,236 @@
 import { useMemo, useState } from 'react';
-import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from '../db/db';
-import type { Exercise, ID, MuscleGroup } from '../db/types';
-import { MUSCLE_GROUP_LABEL } from '../db/types';
+import { DEFAULT_TRACKED_EXERCISE_IDS, MAX_TRACKED_EXERCISES, setTrackedExerciseIds } from '../db/repo';
+import { GOAL_METRIC_UNIT } from '../db/types';
+import { ExercisePicker } from '../components/ExercisePicker';
 import { Empty, Header, Stat, StatRow } from '../components/ui';
-import { BarChart } from '../components/charts/BarChart';
-import { CHART } from '../components/charts/chartUtils';
-import { useAllSets } from '../hooks/useData';
+import { useBodyMetrics, useGoals, useTrackedRecords } from '../hooks/useData';
+import { useMetricReadings } from '../hooks/useMetricReadings';
 import { useNav } from '../nav';
-import { recentWeekStarts, toDateStr } from '../lib/date';
-import { computeRecord, roundTo, weeklyBuckets } from '../lib/calc';
+import { goalProgress, roundTo } from '../lib/calc';
 
-const WEEKS = 12;
+/**
+ * 进步 = 「我能举起多少」。
+ *
+ * 和「历史」的分工是刻意的：**容量是投入，重量是能力**。一个人可以容量翻倍
+ * 而三大项停滞，也可以减量一半而力量上升（减量期、新手期）。两件事放在
+ * 同一页，正好把「练得多了但没变强」这个最该被看见的信号盖掉。
+ *
+ * 所以这里没有组数、没有容量、没有周对比 —— 那些全在「历史 / 统计」。
+ *
+ * 每个动作的 PR 看的是**全部历史**，不是某个时间窗：最大卧推重量是「举起来过
+ * 多少」，不会因为最近四周没练就变小。
+ */
 
 export function ProgressScreen() {
   const nav = useNav();
-  const allSets = useAllSets();
-  const [showVolumeTable, setShowVolumeTable] = useState(false);
+  const tracked = useTrackedRecords();
+  const metrics = useBodyMetrics();
+  const goals = useGoals();
+  const readMetric = useMetricReadings();
+  const [managing, setManaging] = useState(false);
 
-  const exercises = useLiveQuery(async () => {
-    const all = (await db.exercises.toArray()).filter((e) => !e.deletedAt);
-    return new Map<string, Exercise>(all.map((e) => [e.id, e]));
-  }, []);
-  const exerciseMap = exercises ?? new Map<ID, Exercise>();
+  /** 最新一次体重。相对力量的分母，没有它就只能显示绝对重量 */
+  const bodyweight = useMemo(() => {
+    const withWeight = (metrics ?? []).filter((m) => (m.weightKg ?? 0) > 0);
+    return withWeight.length > 0 ? (withWeight[withWeight.length - 1]?.weightKg ?? null) : null;
+  }, [metrics]);
 
-  const muscleOf = (id: string): MuscleGroup | undefined => exerciseMap.get(id)?.muscleGroup;
+  const records = tracked?.records ?? [];
 
-  const weeks = useMemo(() => recentWeekStarts(WEEKS), []);
+  /**
+   * 三大项总和 = 三项**估算 1RM** 之和。
+   *
+   * 用 1RM 而不是最大重量：三个人各自 80kg 做 3 次、5 次、8 次，最大重量都是
+   * 80，能力却差得远。1RM 把次数折算进去，三项相加才有意义。
+   *
+   * 任何一项算不出来（只练过 12 次以上的组，或者用户把它从跟踪列表里去掉了）
+   * 总和就是 `—`，不拿最大重量去凑 —— 一个由两种口径拼出来的数字，
+   * 比没有数字更糟
+   */
+  const bigThree = records.filter((r) => DEFAULT_TRACKED_EXERCISE_IDS.includes(r.exerciseId));
+  const noE1RM = bigThree.filter((r) => r.bestE1RM === null);
+  const total1RM =
+    bigThree.length === DEFAULT_TRACKED_EXERCISE_IDS.length && noE1RM.length === 0
+      ? bigThree.reduce((n, r) => n + (r.bestE1RM ?? 0), 0)
+      : null;
 
-  const buckets = useMemo(
-    () => weeklyBuckets(allSets ?? [], weeks, muscleOf),
-    // muscleOf 依赖 exerciseMap，用它的尺寸做依赖已足够：动作库变化时重建即可
-    [allSets, weeks, exerciseMap],
+  const totalHint =
+    total1RM !== null
+      ? '卧推 + 深蹲 + 硬拉的估算 1RM'
+      : bigThree.length < DEFAULT_TRACKED_EXERCISE_IDS.length
+        ? '三大项里有动作不在跟踪列表里'
+        : `${noE1RM.map((r) => r.name).join('、')}还没有 12 次以内的记录，算不出 1RM`;
+
+  const goalRows = useMemo(
+    () =>
+      (goals ?? []).map((goal) => {
+        const reading = readMetric(goal);
+        return { goal, progress: goalProgress(goal, reading.current, reading.history) };
+      }),
+    [goals, readMetric],
   );
-
-  const thisWeek = buckets[buckets.length - 1];
-  const lastWeek = buckets[buckets.length - 2];
-
-  const bars = buckets.map((b) => ({
-    key: b.weekKey,
-    value: Math.round(b.volume),
-    label: `${b.weekStart.getMonth() + 1}/${b.weekStart.getDate()}`,
-    detail: `${b.setCount} 组`,
-  }));
-
-  /** 每个动作的历史纪录。数据量是个人级别，实时算完全够用 */
-  const records = useMemo(() => {
-    if (!allSets || exerciseMap.size === 0) return [];
-    const byExercise = new Map<string, typeof allSets>();
-    for (const s of allSets) {
-      const arr = byExercise.get(s.exerciseId) ?? [];
-      arr.push(s);
-      byExercise.set(s.exerciseId, arr);
-    }
-    return [...byExercise.entries()]
-      .map(([exerciseId, sets]) => {
-        const rec = computeRecord(sets);
-        const lastTrained = Math.max(...sets.map((s) => s.completedAt));
-        return { exerciseId, exercise: exerciseMap.get(exerciseId), rec, lastTrained, setCount: sets.length };
-      })
-      .filter((r) => r.exercise && r.rec.maxWeight > 0)
-      .sort((a, b) => b.lastTrained - a.lastTrained);
-  }, [allSets, exerciseMap]);
-
-  const muscleTotals = useMemo(() => {
-    const map = new Map<MuscleGroup, number>();
-    for (const [m, n] of Object.entries(thisWeek?.byMuscle ?? {})) {
-      map.set(m as MuscleGroup, n as number);
-    }
-    return [...map.entries()].sort((a, b) => b[1] - a[1]);
-  }, [thisWeek]);
-
-  const volumeDelta =
-    thisWeek && lastWeek && lastWeek.volume > 0
-      ? ((thisWeek.volume - lastWeek.volume) / lastWeek.volume) * 100
-      : undefined;
 
   return (
     <>
-      <Header title="进步" sub={`最近 ${WEEKS} 周`} />
+      <Header
+        title="进步"
+        sub={tracked ? `跟踪 ${records.length} 个动作` : undefined}
+        actions={
+          <button className="btn btn--ghost" style={{ minHeight: 34 }} onClick={() => setManaging(true)}>
+            管理
+          </button>
+        }
+      />
       <div className="screen">
+        <div className="section-label">力量水平</div>
         <div className="card card--plain">
           <StatRow>
-            <Stat label="本周组数" value={thisWeek?.setCount ?? 0} unit="组" />
             <Stat
-              label="本周容量"
-              value={
-                thisWeek && thisWeek.volume > 0
-                  ? Math.round(thisWeek.volume).toLocaleString('zh-CN')
-                  : '—'
-              }
-              unit={thisWeek && thisWeek.volume > 0 ? 'kg' : undefined}
+              label="三大项总和"
+              value={total1RM === null ? '—' : Math.round(total1RM).toLocaleString('zh-CN')}
+              unit={total1RM === null ? undefined : 'kg'}
+              hint={totalHint}
             />
             <Stat
-              label="对比上周"
+              label="相对力量"
               value={
-                volumeDelta !== undefined
-                  ? `${volumeDelta >= 0 ? '+' : ''}${Math.round(volumeDelta)}`
-                  : '—'
+                total1RM !== null && bodyweight ? (total1RM / bodyweight).toFixed(2) : '—'
               }
-              unit={volumeDelta !== undefined ? '%' : undefined}
-              tone={volumeDelta === undefined ? 'dim' : volumeDelta >= 0 ? 'green' : 'gold'}
+              unit={total1RM !== null && bodyweight ? '×体重' : undefined}
+              hint={
+                bodyweight
+                  ? `体重 ${bodyweight}kg`
+                  : '到「身体」页记一次体重才能算'
+              }
             />
           </StatRow>
         </div>
 
-        <div className="section-label">训练容量</div>
-        <div className="card">
-          <div className="card__head">
-            <div className="card__title">每周总容量</div>
-            <button
-              className="btn btn--ghost"
-              style={{ minHeight: 30, fontSize: 13.5, padding: '0 8px' }}
-              onClick={() => setShowVolumeTable((v) => !v)}
-            >
-              {showVolumeTable ? '看图表' : '看表格'}
-            </button>
-          </div>
-
-          {showVolumeTable ? (
-            <div style={{ maxHeight: 280, overflowY: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14.5 }}>
-                <thead>
-                  <tr style={{ color: 'var(--text-faint)', fontSize: 12.5, textAlign: 'left' }}>
-                    <th style={{ padding: '6px 0', fontWeight: 500 }}>周起始</th>
-                    <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'right' }}>组数</th>
-                    <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'right' }}>容量</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[...buckets].reverse().map((b) => (
-                    <tr key={b.weekKey} style={{ borderTop: '1px solid var(--border)' }}>
-                      <td style={{ padding: '8px 0' }}>{toDateStr(b.weekStart).slice(5)}</td>
-                      <td className="num" style={{ padding: '8px 0', textAlign: 'right' }}>
-                        {b.setCount}
-                      </td>
-                      <td className="num" style={{ padding: '8px 0', textAlign: 'right' }}>
-                        {Math.round(b.volume).toLocaleString('zh-CN')}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <BarChart
-              bars={bars}
-              height={172}
-              yUnit="kg"
-              formatTooltip={(b) =>
-                `${Math.round(b.value).toLocaleString('zh-CN')} kg · ${b.detail ?? ''}`
-              }
-            />
-          )}
-          <div
-            style={{
-              marginTop: 10,
-              fontSize: 12.5,
-              color: 'var(--text-faint)',
-              lineHeight: 1.6,
-            }}
-          >
-            容量只统计负重动作。增肌看容量是否稳步上升，减脂看能否维持住 ——
-            掉得太快说明吃得太少，肌肉会跟着一起掉。
-          </div>
-        </div>
-
-        {muscleTotals.length > 0 && (
-          <>
-            <div className="section-label">本周各部位组数</div>
-            <div className="card">
-              {muscleTotals.map(([m, n]) => {
-                const max = muscleTotals[0]?.[1] ?? 1;
-                return (
-                  <div key={m} style={{ marginBottom: 10 }}>
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 14.5,
-                        marginBottom: 4,
-                      }}
-                    >
-                      <span>{MUSCLE_GROUP_LABEL[m]}</span>
-                      <span className="num" style={{ color: 'var(--text-dim)' }}>
-                        {n} 组
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        height: 6,
-                        background: 'var(--surface-3)',
-                        borderRadius: 3,
-                        overflow: 'hidden',
-                      }}
-                    >
-                      <div
-                        style={{
-                          height: '100%',
-                          width: `${(n / max) * 100}%`,
-                          background: CHART.series1,
-                          borderRadius: 3,
-                        }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-              <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginTop: 12, lineHeight: 1.6 }}>
-                组数是跨动作可比的指标。每个部位每周 10–20 组对多数人是有效的增肌区间，
-                低于 10 组进步会慢，长期高于 20 组恢复会跟不上。
-              </div>
-            </div>
-          </>
-        )}
-
-        <div className="section-label">个人纪录</div>
+        <div className="section-label">跟踪的动作</div>
         {records.length === 0 ? (
           <Empty
             icon="trophy"
             title="还没有个人纪录"
-            body="记录几次负重组，这里会自动算出每个动作的最大重量和估算 1RM"
+            body="记录几次负重组，这里会自动算出最大重量和估算 1RM"
+            action={
+              <button className="btn btn--primary" onClick={() => setManaging(true)}>
+                选择要跟踪的动作
+              </button>
+            }
           />
         ) : (
           <div className="card card--flush">
-            {records.map((r) => (
-              <button
-                key={r.exerciseId}
-                className="row row--tap"
-                style={{ width: '100%', textAlign: 'left' }}
-                onClick={() => nav.push({ name: 'exercise-detail', exerciseId: r.exerciseId })}
-              >
-                <div className="row__main">
-                  <div className="row__title">{r.exercise?.name}</div>
-                  <div className="row__sub">
-                    {MUSCLE_GROUP_LABEL[r.exercise!.muscleGroup]} · {r.setCount} 组记录
-                    {r.rec.bestE1RM !== null && ` · 估算 1RM ${roundTo(r.rec.bestE1RM)}kg`}
+            {records.map((r) => {
+              const rel = bodyweight && r.maxWeight > 0 ? r.maxWeight / bodyweight : null;
+              return (
+                <button
+                  key={r.exerciseId}
+                  className="row row--tap"
+                  style={{ width: '100%', textAlign: 'left' }}
+                  onClick={() => nav.push({ name: 'exercise-detail', exerciseId: r.exerciseId })}
+                >
+                  <div className="row__main">
+                    <div className="row__title">
+                      {r.name}
+                      {/* 归档的动作还留着:用户特意把它放上跟踪列表，不该因为归档就消失 */}
+                      {r.isArchived && <span className="badge" style={{ marginLeft: 6 }}>已归档</span>}
+                    </div>
+                    <div className="row__sub">
+                      {r.setCount === 0
+                        ? '还没有记录'
+                        : `${r.setCount} 组记录`}
+                      {r.bestE1RM !== null && ` · 估算 1RM ${roundTo(r.bestE1RM)}kg`}
+                      {rel !== null && ` · ${rel.toFixed(2)}× 体重`}
+                    </div>
                   </div>
-                </div>
-                <div style={{ textAlign: 'right' }}>
-                  <div className="num" style={{ fontWeight: 700, fontSize: 16 }}>
-                    {r.rec.maxWeight}
-                    <span style={{ fontSize: 12.5, color: 'var(--text-faint)', marginLeft: 2 }}>kg</span>
+                  <div style={{ textAlign: 'right' }}>
+                    <div className="num" style={{ fontWeight: 700, fontSize: 16 }}>
+                      {r.maxWeight > 0 ? r.maxWeight : '—'}
+                      {r.maxWeight > 0 && (
+                        <span style={{ fontSize: 12.5, color: 'var(--text-faint)', marginLeft: 2 }}>
+                          kg
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--gold)' }}>最大重量</div>
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--gold)' }}>最大重量</div>
-                </div>
-              </button>
-            ))}
+                  <span className="row__chevron">›</span>
+                </button>
+              );
+            })}
           </div>
         )}
+
+        <div className="section-label">目标完成情况</div>
+        {goalRows.length === 0 ? (
+          <div className="card">
+            <div className="card__hint">
+              还没有定过目标。到「目标」标签页定一个，这里会显示它完成得怎么样。
+            </div>
+          </div>
+        ) : (
+          <div className="card card--flush">
+            {goalRows.map(({ goal, progress }) => {
+              const unit = GOAL_METRIC_UNIT[goal.metric];
+              const pct = progress ? Math.round(progress.ratio * 100) : null;
+              return (
+                <button
+                  key={goal.id}
+                  className="row row--tap"
+                  style={{ width: '100%', textAlign: 'left' }}
+                  onClick={() => nav.switchTab('goals')}
+                >
+                  <div className="row__main">
+                    <div className="row__title">{goal.title}</div>
+                    <div className="row__sub">
+                      {progress === null
+                        ? '还没有数据'
+                        : `现在 ${roundTo(progress.current)}${unit} · 目标 ${goal.targetValue}${unit}`}
+                    </div>
+                  </div>
+                  {progress?.achieved ? (
+                    <span className="badge badge--green">已达成</span>
+                  ) : (
+                    <span className="num" style={{ fontSize: 14.5, color: 'var(--text-dim)' }}>
+                      {pct === null ? '—' : `${pct}%`}
+                    </span>
+                  )}
+                  {/* 只显示「进行中」的目标也留着：用户还没手动改状态的那几个，
+                      数据上其实早就到了 —— 那正是这一栏要回答的问题 */}
+                  {goal.status !== 'active' && (
+                    <span className="badge" style={{ marginLeft: 6 }}>
+                      {goal.status === 'achieved' ? '已标记' : '已放弃'}
+                    </span>
+                  )}
+                  <span className="row__chevron">›</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="card__hint" style={{ marginTop: 14, lineHeight: 1.7 }}>
+          跟踪列表最多 {MAX_TRACKED_EXERCISES} 个动作，和 API 密钥一样不进备份 ——
+          换设备后会回到默认的三大项。
+        </div>
       </div>
+
+      {managing && tracked && (
+        <ExercisePicker
+          excludeIds={[]}
+          selectedIds={records.map((r) => r.exerciseId)}
+          maxSelected={MAX_TRACKED_EXERCISES}
+          onToggle={(id) => {
+            const has = records.some((r) => r.exerciseId === id);
+            // 保持顺序稳定：取消再勾回来会跑到末尾，列表跟着跳，看着像丢了什么
+            const next = has
+              ? tracked.ids.filter((x) => x !== id)
+              : [...tracked.ids, id];
+            void setTrackedExerciseIds(next);
+          }}
+          onClose={() => setManaging(false)}
+        />
+      )}
     </>
   );
 }

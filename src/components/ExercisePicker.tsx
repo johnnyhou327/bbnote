@@ -34,19 +34,38 @@ type ExercisePickerProps = {
       onPick: (exerciseId: ID) => void;
       selectedIds?: undefined;
       onToggle?: undefined;
+      maxSelected?: undefined;
     }
   | {
       /** 多选：点行只切换选中、不关闭，选中集合由父组件持有 */
       selectedIds: ID[];
       onToggle: (exerciseId: ID) => void;
       onPick?: undefined;
+      /**
+       * 多选上限。到顶之后再勾就不再接受，并把原因写在搜索框下面 ——
+       * 静默忽略的话，用户看到的是「点了没反应」，而完成按钮上的数字也不动，
+       * 只会以为界面卡了
+       */
+      maxSelected?: number;
     }
 );
 
 export function ExercisePicker(props: ExercisePickerProps) {
-  const { excludeIds, selectedIds, onPick, onToggle, onClose } = props;
+  const { excludeIds, selectedIds, onPick, onToggle, onClose, maxSelected } = props;
   const multi = selectedIds !== undefined;
   const [query, setQuery] = useState('');
+  /** 上一次点击因为到上限被拒了。任何一次有效的切换都会把它清掉 */
+  const [capped, setCapped] = useState(false);
+
+  const toggle = (id: ID) => {
+    if (!onToggle || !selectedIds) return;
+    if (!selectedIds.includes(id) && maxSelected !== undefined && selectedIds.length >= maxSelected) {
+      setCapped(true);
+      return;
+    }
+    setCapped(false);
+    onToggle(id);
+  };
   const exercises = useLiveQuery(async () => {
     const all = (await db.exercises.toArray()).filter((e) => !e.deletedAt && !e.isArchived);
     return all;
@@ -92,7 +111,7 @@ export function ExercisePicker(props: ExercisePickerProps) {
         onClick={() => {
           // 多选模式下点行只切换选中，不关闭 —— 用户还要接着挑下一个
           if (multi) {
-            onToggle?.(e.id);
+            toggle(e.id);
             return;
           }
           onPick?.(e.id);
@@ -138,6 +157,12 @@ export function ExercisePicker(props: ExercisePickerProps) {
         autoComplete="off"
         style={{ marginBottom: 12 }}
       />
+
+      {capped && (
+        <div className="card__hint" style={{ color: 'var(--gold)', marginBottom: 10 }}>
+          最多跟踪 {maxSelected} 个动作。先取消一个，再选新的。
+        </div>
+      )}
 
       {recent.length > 0 && (
         <>

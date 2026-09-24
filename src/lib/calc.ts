@@ -180,7 +180,22 @@ export interface MuscleLoadWindow {
   setCount: number;
   /** 各肌群 sets 之和，是**加权**组数：主 1 + 兼 0.5，别当成原始组数用 */
   totalSets: number;
+  /**
+   * 各肌群 volume 之和，是**加权**容量：一次卧推会把 500kg 记进胸、250kg 记进肩。
+   *
+   * 一组算进两个肌群是刻意的，所以这个数**大于**举起来的重量 —— 它是「各部位
+   * 分摊到多少负荷」，只在部位之间做占比时分母才有意义。要「这次练了多重」
+   * 请用下面的 `tonnage`。
+   */
   totalVolume: number;
+  /**
+   * 窗口内的原始训练量：Σ 重量 × 次数，不含兼练加权。
+   *
+   * 和 `totalVolume(sets)`、柱状图的每根柱子是**同一个口径**，也就是训练记录页
+   * 「本次总容量」和训练页「本周容量」一直在用的那个。同一屏上出现两个都叫
+   * 「总容量」的数字，用户只会以为哪里算错了。
+   */
+  tonnage: number;
   /** 动作已被删除、无法归到任何肌群的组数 */
   unattributedSets: number;
 }
@@ -217,6 +232,7 @@ export function muscleLoadWindow(
     setCount: 0,
     totalSets: 0,
     totalVolume: 0,
+    tonnage: 0,
     unattributedSets: 0,
   };
   window.weeks = window.days / 7;
@@ -228,12 +244,16 @@ export function muscleLoadWindow(
     if (!(s.completedAt >= fromMs && s.completedAt < toMs)) continue;
     window.setCount += 1;
 
+    const vol = setVolume(s);
+    // 先记原始量再判能不能归类：动作被删掉的组仍然是人真举起来的重量，
+    // 算「练了多重」时必须算进去（只是不知道该记到哪个部位上）
+    window.tonnage += vol;
+
     const weights = muscleWeights(s.exerciseId);
     if (!weights || weights.length === 0) {
       window.unattributedSets += 1;
       continue;
     }
-    const vol = setVolume(s);
     for (const { muscle, weight } of weights) {
       const row = byMuscle.get(muscle);
       // 理论上去重之后不会重复，但 Map 查找失败也不能静默跳过 ——

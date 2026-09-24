@@ -2,83 +2,14 @@ import { useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
 import { createGoal, deleteGoal, updateGoal } from '../db/repo';
-import type { Exercise, Goal, GoalMetric, ID, SetEntry } from '../db/types';
+import type { Exercise, Goal, GoalMetric, ID } from '../db/types';
 import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT, METRIC_TYPE_LABEL, MUSCLE_GROUP_LABEL } from '../db/types';
 import { ConfirmSheet, Empty, Header, Sheet } from '../components/ui';
 import { Sparkline } from '../components/charts/Sparkline';
-import { useAllSets, useBodyMetrics, useGoals } from '../hooks/useData';
+import { useGoals } from '../hooks/useData';
 import { daysBetween, fromDateStr, todayStr } from '../lib/date';
-import { estimate1RM, goalProgress, roundTo, weeklyBuckets, type GoalProgress } from '../lib/calc';
-import { recentWeekStarts } from '../lib/date';
-
-interface MetricReading {
-  current: number | null;
-  history: { date: string; value: number }[];
-}
-
-/**
- * 把目标换算成「当前值 + 历史序列」。
- * 所有指标都收敛到这一个函数，目标卡片和进度计算就不会各算各的。
- */
-function useMetricReadings(): (goal: Goal) => MetricReading {
-  const metrics = useBodyMetrics();
-  const allSets = useAllSets();
-
-  return useMemo(() => {
-    const weightHistory = (metrics ?? [])
-      .filter((m) => typeof m.weightKg === 'number' && (m.weightKg ?? 0) > 0)
-      .map((m) => ({ date: m.date, value: m.weightKg as number }));
-
-    const fatHistory = (metrics ?? [])
-      .filter((m) => typeof m.bodyFatPct === 'number' && (m.bodyFatPct ?? 0) > 0)
-      .map((m) => ({ date: m.date, value: m.bodyFatPct as number }));
-
-    const setsByExercise = new Map<string, SetEntry[]>();
-    for (const s of allSets ?? []) {
-      const arr = setsByExercise.get(s.exerciseId) ?? [];
-      arr.push(s);
-      setsByExercise.set(s.exerciseId, arr);
-    }
-
-    return (goal: Goal): MetricReading => {
-      switch (goal.metric) {
-        case 'weight':
-          return { current: weightHistory.at(-1)?.value ?? null, history: weightHistory };
-        case 'body_fat':
-          return { current: fatHistory.at(-1)?.value ?? null, history: fatHistory };
-        case 'exercise_max_weight':
-        case 'exercise_1rm': {
-          const sets = goal.exerciseId ? (setsByExercise.get(goal.exerciseId) ?? []) : [];
-          const sorted = [...sets].sort((a, b) => a.completedAt - b.completedAt);
-          const history: { date: string; value: number }[] = [];
-          let best = 0;
-          for (const s of sorted) {
-            if (s.isWarmup || s.weightKg <= 0) continue;
-            const v =
-              goal.metric === 'exercise_max_weight'
-                ? s.weightKg
-                : (estimate1RM(s.weightKg, s.reps) ?? 0);
-            if (v > best) {
-              best = v;
-              // 只记录刷新的点，序列天然单调，一眼能看出进步节奏
-              history.push({ date: new Date(s.completedAt).toISOString().slice(0, 10), value: v });
-            }
-          }
-          return { current: best > 0 ? best : null, history };
-        }
-        case 'weekly_volume': {
-          const weeks = recentWeekStarts(12);
-          const buckets = weeklyBuckets(allSets ?? [], weeks);
-          const history = buckets.map((b) => ({
-            date: new Date(b.weekStart).toISOString().slice(0, 10),
-            value: Math.round(b.volume),
-          }));
-          return { current: history.at(-1)?.value ?? null, history };
-        }
-      }
-    };
-  }, [metrics, allSets]);
-}
+import { goalProgress, roundTo, type GoalProgress } from '../lib/calc';
+import { useMetricReadings, type MetricReading } from '../hooks/useMetricReadings';
 
 export function GoalsScreen() {
   const goals = useGoals();

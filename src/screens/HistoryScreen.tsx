@@ -1,16 +1,37 @@
 import { useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
-import { deleteSession, deleteSet, removeWorkoutExercise, updateSet } from '../db/repo';
-import type { Exercise, ID, SetEntry } from '../db/types';
+import {
+  deleteSession,
+  deleteSet,
+  MAX_VOLUME_WEEKS,
+  removeWorkoutExercise,
+  updateSet,
+  type StatsRange,
+} from '../db/repo';
+import { MUSCLE_GROUP_LABEL, type DateStr, type Exercise, type ID, type SetEntry } from '../db/types';
+import { BodyFigure } from '../components/BodyFigure';
+import { CalendarMonth, type DayMark } from '../components/CalendarMonth';
+import { Segmented } from '../components/Segmented';
+import { BarChart } from '../components/charts/BarChart';
 import { ConfirmSheet, Empty, Header, Stat, StatRow } from '../components/ui';
 import { SetEditor, draftFromSet, parseDraft } from '../components/SetEditor';
-import { useExercises, useSession, useSessions } from '../hooks/useData';
+import { useExercises, useSession, useSessions, useTrainingStats } from '../hooks/useData';
 import { useNav } from '../nav';
-import { formatDuration, humanDay, toDateStr } from '../lib/date';
-import { setVolume, totalVolume, workingSets } from '../lib/calc';
+import { formatDuration, humanDay, toDateStr, todayStr } from '../lib/date';
+import { setVolume, workingSets } from '../lib/calc';
 
-/** 一次训练的摘要（组数、容量、时长），列表和详情页都要用 */
+/**
+ * 历史 = 「我练了多少」。两个视图回答两个不同的问题：
+ *
+ * - **日历**：哪天练了、那天练了什么。时间维度。
+ * - **统计**：这段时间各部位练了多少、量够不够。汇总维度。
+ *
+ * 「我能举起多少」不在这里，在「进步」页。容量是投入、重量是能力，
+ * 混在一页会把「容量涨了但力量没涨」这个最重要的信号盖掉。
+ */
+
+/** 一次训练的摘要（组数、容量、时长），日历和列表都要用 */
 function useSessionSummaries() {
   const sessions = useSessions();
   const allSets = useLiveQuery(async () => (await db.sets.toArray()).filter((s) => !s.deletedAt), []);
@@ -26,33 +47,44 @@ function useSessionSummaries() {
     return sessions.map((sess) => {
       const sets = byId.get(sess.id) ?? [];
       const working = workingSets(sets);
-      const durationMs = (sess.endedAt ?? sess.startedAt) - sess.startedAt;
       return {
         session: sess,
         sets,
         setCount: working.length,
-        volume: totalVolume(sets),
-        durationMs,
+        volume: working.reduce((n, s) => n + setVolume(s), 0),
+        // 没结束的训练算不出时长。endedAt 为空时这里是 0，界面上不能写「0 分钟」
+        durationMs: (sess.endedAt ?? sess.startedAt) - sess.startedAt,
       };
     });
   }, [sessions, allSets]);
 }
 
-export function HistoryScreen() {
-  const nav = useNav();
-  const summaries = useSessionSummaries();
+type Summary = NonNullable<ReturnType<typeof useSessionSummaries>>[number];
 
-  const groups = useMemo(() => {
-    if (!summaries) return [];
-    const map = new Map<string, typeof summaries>();
-    for (const s of summaries) {
-      const key = toDateStr(new Date(s.session.startedAt)).slice(0, 7); // YYYY-MM
-      const arr = map.get(key) ?? [];
-      arr.push(s);
-      map.set(key, arr);
-    }
-    return [...map.entries()];
-  }, [summaries]);
+/** 时间窗。三档和 StatsRange 的对应关系只在这一处，别在别处再写一遍数字 */
+const RANGES: { value: string; label: string; range: StatsRange }[] = [
+  { value: '4w', label: '4 周', range: 28 },
+  { value: '12w', label: '12 周', range: 84 },
+  { value: 'all', label: '全部', range: 'all' },
+];
+
+const DEFAULT_RANGE = '12w';
+
+/**
+ * 概况格里的时长。超过两小时换算成小时，否则用分钟。
+ *
+ * 不复用 `formatDuration`：那个返回「1 小时 20 分」，放在 23px 的数字格里
+ * 会折行或者缩成一团 —— 它适合行内文字，不适合大数字。
+ */
+function durationParts(ms: number): { value: number; unit: string } {
+  const min = Math.round(ms / 60_000);
+  if (min >= 120) return { value: Math.round((min / 60) * 10) / 10, unit: '小时' };
+  return { value: min, unit: '分' };
+}
+
+export function HistoryScreen() {
+  const summaries = useSessionSummaries();
+  const [tab, setTab] = useState<'calendar' | 'stats'>('calendar');
 
   return (
     <>
@@ -66,36 +98,237 @@ export function HistoryScreen() {
           />
         )}
 
-        {groups.map(([month, list]) => (
-          <div key={month}>
-            <div className="section-label">
-              {Number(month.slice(0, 4))} 年 {Number(month.slice(5, 7))} 月
-            </div>
-            <div className="card card--flush">
-              {list.map((s) => (
-                <button
-                  key={s.session.id}
-                  className="row row--tap"
-                  style={{ width: '100%', textAlign: 'left' }}
-                  onClick={() => nav.push({ name: 'session', sessionId: s.session.id })}
-                >
-                  <div className="row__main">
-                    <div className="row__title">{s.session.title || '训练'}</div>
-                    <div className="row__sub">
-                      {humanDay(s.session.startedAt)} · {s.setCount} 组
-                      {s.volume > 0 && ` · ${Math.round(s.volume).toLocaleString('zh-CN')} kg`}
-                      {s.durationMs > 0 && ` · ${formatDuration(s.durationMs)}`}
-                    </div>
-                  </div>
-                  {/* 没结束的训练也在历史里。不给个标记的话，它看起来就是一条
-                      「没有时长」的普通记录 */}
-                  {s.session.status === 'in_progress' && <span className="badge">进行中</span>}
-                  <span className="row__chevron">›</span>
-                </button>
-              ))}
-            </div>
+        {summaries && summaries.length > 0 && (
+          <>
+            <Segmented
+              label="历史视图"
+              options={[
+                { value: 'calendar', label: '日历' },
+                { value: 'stats', label: '统计' },
+              ]}
+              value={tab}
+              onChange={setTab}
+            />
+            {/* 两个视图各自持有状态（选中哪天 / 选了哪个时间窗），所以是
+                条件渲染而不是两个都挂上再藏一个 —— 藏起来那个的定时器和
+                查询不会停，是这一页最容易被忽略的开销 */}
+            {tab === 'calendar' ? <CalendarPane summaries={summaries} /> : <StatsPane />}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+function CalendarPane({ summaries }: { summaries: Summary[] }) {
+  const nav = useNav();
+
+  const marks = useMemo(() => {
+    const m = new Map<DateStr, DayMark>();
+    for (const s of summaries) {
+      const key = toDateStr(new Date(s.session.startedAt));
+      m.set(key, { count: (m.get(key)?.count ?? 0) + 1 });
+    }
+    return m;
+  }, [summaries]);
+
+  // 默认落在最近一次训练那天，不是今天：打开历史多半是想看上次练了什么，
+  // 而今天很可能是个休息日。`picked` 一旦有值就不再跟着数据漂 ——
+  // 否则用户在别处记一组，正在看的那天会被顶掉
+  const [picked, setPicked] = useState<DateStr | null>(null);
+  const latest = summaries[0];
+  const selected =
+    picked ?? (latest ? toDateStr(new Date(latest.session.startedAt)) : todayStr());
+
+  const dayList = summaries.filter((s) => toDateStr(new Date(s.session.startedAt)) === selected);
+  const daySets = dayList.reduce((n, s) => n + s.setCount, 0);
+
+  return (
+    <>
+      <CalendarMonth marks={marks} selected={selected} onSelect={setPicked} />
+
+      <div className="section-label">
+        {humanDay(selected)}
+        {dayList.length > 0 && ` · ${dayList.length} 次训练 · ${daySets} 组`}
+      </div>
+
+      {dayList.length === 0 ? (
+        <div className="card">
+          <div className="card__hint">这天没有训练。日历上有颜色的日子点一下就能看那天的记录。</div>
+        </div>
+      ) : (
+        <div className="card card--flush">
+          {dayList.map((s) => (
+            <button
+              key={s.session.id}
+              className="row row--tap"
+              style={{ width: '100%', textAlign: 'left' }}
+              onClick={() => nav.push({ name: 'session', sessionId: s.session.id })}
+            >
+              <div className="row__main">
+                <div className="row__title">{s.session.title || '训练'}</div>
+                <div className="row__sub">
+                  {s.setCount} 组
+                  {s.volume > 0 && ` · ${Math.round(s.volume).toLocaleString('zh-CN')} kg`}
+                  {s.durationMs > 0 && ` · ${formatDuration(s.durationMs)}`}
+                </div>
+              </div>
+              {/* 没结束的训练也在历史里。不给个标记的话，它看起来就是一条
+                  「没有时长」的普通记录 */}
+              {s.session.status === 'in_progress' && <span className="badge">进行中</span>}
+              <span className="row__chevron">›</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+function StatsPane() {
+  const [rangeKey, setRangeKey] = useState(DEFAULT_RANGE);
+  const picked = RANGES.find((r) => r.value === rangeKey) ?? RANGES[1]!;
+  const stats = useTrainingStats(picked.range);
+
+  // 还在加载时什么都不画。闪一帧「这段时间没有训练」比空白更糟 ——
+  // 用户会以为数据丢了
+  if (!stats) return null;
+
+  const { load, time, weeks, weeksTruncated } = stats;
+  const total = durationParts(time.totalMs);
+
+  // 只列真的练到的部位，按容量从大到小。容量是 0 的自重动作在这里没有意义 ——
+  // 那是上面那张人体图的表格要回答的问题
+  const volumeRows = load.byMuscle
+    .filter((r) => r.volume > 0)
+    .sort((a, b) => b.volume - a.volume);
+
+  return (
+    <>
+      <Segmented
+        label="统计时间范围"
+        options={RANGES.map((r) => ({ value: r.value, label: r.label }))}
+        value={rangeKey}
+        onChange={setRangeKey}
+        small
+      />
+
+      <div className="section-label">训练概况</div>
+      <div className="card card--plain">
+        <StatRow>
+          <Stat label="训练次数" value={time.sessionCount} unit="次" />
+          <Stat
+            label="运动时间"
+            value={time.timedCount === 0 ? '—' : total.value}
+            unit={time.timedCount === 0 ? undefined : total.unit}
+            hint={time.timedCount === 0 ? '没有记录时长的训练' : undefined}
+          />
+          <Stat
+            label="平均每次"
+            value={time.avgMs === null ? '—' : durationParts(time.avgMs).value}
+            unit={time.avgMs === null ? undefined : durationParts(time.avgMs).unit}
+            hint={time.timedCount > 0 ? `按 ${time.timedCount} 次算` : undefined}
+          />
+        </StatRow>
+        <div style={{ marginTop: 16 }}>
+          <StatRow>
+            <Stat label="有效组数" value={load.setCount} unit="组" hint="不含热身" />
+            {/* 用 tonnage 而不是 totalVolume：前者是「重量 × 次数」，和记录页的
+                「本次总容量」、下面柱状图的每根柱子同一个口径。totalVolume 把
+                兼练肌群那半份也算进去，会明显大于举起来的重量 —— 两个都叫
+                「总容量」的数字摆在同一屏，用户只会以为哪里算错了 */}
+            <Stat
+              label="总容量"
+              value={load.tonnage > 0 ? Math.round(load.tonnage).toLocaleString('zh-CN') : '—'}
+              unit={load.tonnage > 0 ? 'kg' : undefined}
+              hint="自重动作不计"
+            />
+          </StatRow>
+        </div>
+      </div>
+
+      <div className="section-label">训练部位</div>
+      <div className="card">
+        <BodyFigure intensity={stats.intensity} setCount={load.setCount} />
+      </div>
+
+      <div className="section-label">部位容量</div>
+      <div className="card">
+        {volumeRows.length === 0 ? (
+          <div className="card__hint">
+            这段时间没有负重记录。自重和计时动作的容量恒为 0，部位训练量请看上面的表格。
           </div>
-        ))}
+        ) : (
+          <table className="bodyfig__table">
+            <thead>
+              <tr>
+                <th>部位</th>
+                <th className="num">容量</th>
+                <th className="num">占比</th>
+              </tr>
+            </thead>
+            <tbody>
+              {volumeRows.map((r) => (
+                <tr key={r.muscle}>
+                  <td>{MUSCLE_GROUP_LABEL[r.muscle]}</td>
+                  <td className="num">
+                    {Math.round(r.volume).toLocaleString('zh-CN')}
+                    <span className="bodyfig__table-note"> kg</span>
+                  </td>
+                  <td className="num">{Math.round((r.volume / load.totalVolume) * 100)}%</td>
+                </tr>
+              ))}
+              {/* 合计行不能省。占比的分母是「各部位分摊到的负荷」，它比上面的
+                  「总容量」大 —— 一次卧推的重量同时记进胸和肩。不把这个分母
+                  摆出来，用户把这一列加一遍再和总容量对，只会以为总数算错了 */}
+              <tr className="bodyfig__table-total">
+                <td>合计</td>
+                <td className="num">
+                  {Math.round(load.totalVolume).toLocaleString('zh-CN')}
+                  <span className="bodyfig__table-note"> kg</span>
+                </td>
+                <td className="num">100%</td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+        {volumeRows.length > 0 && (
+          <div className="bodyfig__note">
+            练到的部位按主肌群记满、兼练的记一半，所以一次动作的容量会同时进两行，
+            合计大于上面的「总容量」。
+          </div>
+        )}
+        {/* 动作被删掉的那些组。静默丢掉就是「遗漏导致的谎话」——
+            总量和上面每一行之和对不上时，用户只会以为哪里算错了 */}
+        {load.unattributedSets > 0 && (
+          <div className="bodyfig__note">
+            另有 {load.unattributedSets} 组来自已删除的动作，不计入上面任何一行。
+          </div>
+        )}
+      </div>
+
+      <div className="section-label">每周容量</div>
+      <div className="card">
+        <BarChart
+          bars={weeks.map((b) => ({
+            key: b.weekKey,
+            value: Math.round(b.volume),
+            label: `${b.weekStart.getMonth() + 1}/${b.weekStart.getDate()}`,
+            detail: `${b.setCount} 组`,
+          }))}
+          height={172}
+          yUnit="kg"
+          formatTooltip={(b) => `${Math.round(b.value).toLocaleString('zh-CN')} kg · ${b.detail ?? ''}`}
+        />
+        <div className="card__hint" style={{ marginTop: 10, lineHeight: 1.6 }}>
+          {/* 「柱子加起来和总容量对不上」这句话必须分情况说：截断时柱子**少于**
+              总量（早的那些周根本没画），不截断时是**略多于**（头尾两周不满 7 天，
+              会把窗口外那几天的组也算进来）。方向相反，不能共用一句 */}
+          {weeksTruncated
+            ? `按周（周一起算）聚合。时间窗太长，这里只画了最近 ${MAX_VOLUME_WEEKS} 周，更早的容量没画出来，所以柱子加起来少于上面的总容量。`
+            : '按周（周一起算）聚合。头尾两周可能不满 7 天，会把窗口外那几天的量也算进来，所以柱子加起来略多于上面的总容量。'}
+          增肌看它是否稳步上升，减脂看能不能维持住 —— 掉得太快说明吃得太少，肌肉会跟着一起掉。
+        </div>
       </div>
     </>
   );
