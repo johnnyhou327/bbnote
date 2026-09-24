@@ -135,12 +135,14 @@ export function ProgressScreen() {
                       {/* 归档的动作还留着:用户特意把它放上跟踪列表，不该因为归档就消失 */}
                       {r.isArchived && <span className="badge" style={{ marginLeft: 6 }}>已归档</span>}
                     </div>
+                    {/* 这一行刚好塞得下。「记录」二字和 ×体重 中间那个空格都是
+                        能省的 —— 右边那列还占着最大重量的宽度，多一个字就会
+                        把相对力量截成「1.88× ...」，而那是这一行最值钱的数字。
+                        加上字距前先在浏览器里量过 */}
                     <div className="row__sub">
-                      {r.setCount === 0
-                        ? '还没有记录'
-                        : `${r.setCount} 组记录`}
+                      {r.setCount === 0 ? '还没有记录' : `${r.setCount} 组`}
                       {r.bestE1RM !== null && ` · 估算 1RM ${roundTo(r.bestE1RM)}kg`}
-                      {rel !== null && ` · ${rel.toFixed(2)}× 体重`}
+                      {rel !== null && ` · ${rel.toFixed(2)}×体重`}
                     </div>
                   </div>
                   <div style={{ textAlign: 'right' }}>

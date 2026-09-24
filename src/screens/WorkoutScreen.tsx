@@ -146,7 +146,9 @@ export function WorkoutScreen() {
             <AppIcon name="trend" size={22} />
             <div className="row__main">
               <div className="row__title">进步</div>
-              <div className="row__sub">个人纪录与训练容量趋势</div>
+              {/* 别写「训练容量趋势」—— 容量已经搬到「历史 / 统计」，这一页只剩
+                  力量指标。入口的描述和落地页对不上的话，用户点进去只会觉得走错了 */}
+              <div className="row__sub">三大项重量、相对力量、目标进度</div>
             </div>
             <span className="row__chevron">›</span>
           </button>
