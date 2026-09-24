@@ -1,8 +1,30 @@
 import { db } from './db';
-import { buildSeedExercises, buildSeedMeasureTypes, isSeedId } from './seed';
+import { buildSeedExercises, buildSeedMeasureTypes, isSeedId, seedId } from './seed';
 import { AI_CONTEXT_LIMITS, type AIContextSnapshot } from '../lib/aiContext';
-import { bmi, computeRecord, weeklyBuckets, weightTrend, workingSets } from '../lib/calc';
-import { addDays, recentWeekStarts, toDateStr, todayStr, weekKey } from '../lib/date';
+import {
+  bmi,
+  computeRecord,
+  muscleIntensity,
+  muscleLoadWindow,
+  muscleWeightsOf,
+  sessionTimeTotals,
+  summarizeRecords,
+  weeklyBuckets,
+  weightTrend,
+  workingSets,
+  type ExerciseRecordSummary,
+  type MuscleIntensity,
+  type MuscleLoadWindow,
+  type TimeTotals,
+} from '../lib/calc';
+import {
+  addDays,
+  recentDayRange,
+  recentWeekStarts,
+  toDateStr,
+  todayStr,
+  weekKey,
+} from '../lib/date';
 import { normalizeBaseUrl } from '../lib/llm';
 import {
   LLM_PROTOCOL_LABEL,
@@ -748,6 +770,166 @@ export async function getExerciseHistory(exerciseId: ID): Promise<SetEntry[]> {
 export async function getSetsInRange(from: Millis, to: Millis): Promise<SetEntry[]> {
   const list = await db.sets.where('completedAt').between(from, to, true, false).toArray();
   return list.filter((s) => !s.deletedAt);
+}
+
+// ─────────────────────────────────────────────────────────
+// 训练统计（历史页的「统计」标签）
+// ─────────────────────────────────────────────────────────
+
+/** 统计页的时间窗，数字是天数，'all' 表示全部历史 */
+export type StatsRange = number | 'all';
+
+export interface TrainingStats {
+  /** 窗口，半开区间 [from, to)。`to` 是「明天」的本地零点，不是此刻 */
+  from: Date;
+  to: Date;
+  days: number;
+  load: MuscleLoadWindow;
+  /** 恒 9 项，顺序同 MUSCLE_GROUPS，供人体图和表格共用 */
+  intensity: MuscleIntensity[];
+  time: TimeTotals;
+}
+
+/**
+ * 全部历史的时间窗：从最早那一组所在的那天，到明天零点。
+ *
+ * 窗口至少是一整天。若按「最早那组的时刻」起算，一个今天刚开始用的人会拿到
+ * 一个几小时的窗口，`weeks` 趋近 0，每周组数被放大成天文数字 —— 练了 3 组
+ * 显示「210 组/周」，比不给数字更糟。
+ */
+function allHistoryRange(sets: SetEntry[]): { from: Date; to: Date } {
+  const to = addDays(new Date(), 1);
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const s of sets) if (s.completedAt < earliest) earliest = s.completedAt;
+  if (!Number.isFinite(earliest)) return { from: addDays(to, -1), to };
+  const first = addDays(new Date(earliest), 0);
+  return { from: first.getTime() < to.getTime() ? first : addDays(to, -1), to };
+}
+
+/**
+ * 统计页要的全部数字，**一次快照**。
+ *
+ * 和 `getAIContextSnapshot` 是同一个套路：一次 `Promise.all` 把要用的表读齐，
+ * 在**唯一一个地方**过滤软删除，然后全部交给 `calc.ts` 里的纯函数。
+ * 这样页面上每个数字都出自同一份数据，不会出现「概况说练了 12 次、
+ * 图表加起来只有 11 次」这种自相矛盾 —— 那才是统计页最致命的错误。
+ *
+ * 动作列表含归档：历史记录引用着已归档的动作，热力图还得知道它练的是哪块肌肉。
+ */
+export async function getTrainingStats(range: StatsRange): Promise<TrainingStats> {
+  const [exercises, sessions, allSets] = await Promise.all([
+    listExercises(true),
+    listSessions(),
+    db.sets.toArray(),
+  ]);
+
+  const liveSets = allSets.filter((s) => !s.deletedAt);
+  const { from, to } = range === 'all' ? allHistoryRange(liveSets) : recentDayRange(range);
+
+  const load = muscleLoadWindow(liveSets, from, to, muscleWeightsOf(exercises));
+
+  return {
+    from,
+    to,
+    days: load.days,
+    load,
+    intensity: muscleIntensity(load),
+    time: sessionTimeTotals(sessions, from, to),
+  };
+}
+
+/**
+ * 「进步」页默认跟踪的三个动作：杠铃卧推、杠铃深蹲、硬拉。
+ *
+ * 用固定种子 id 而不是中文名。动作库允许改名 —— 靠名字匹配的话，用户把
+ * 「硬拉」改成「传统硬拉」之后就跟踪不上了，而且失败是**静默**的：
+ * 卡片显示「暂无记录」，看起来像没练过，而不像配置丢了。
+ */
+export const DEFAULT_TRACKED_EXERCISE_IDS: ID[] = [
+  seedId('bench'),
+  seedId('squat'),
+  seedId('deadlift'),
+];
+
+/** 跟踪列表上限。再多卡片就刷不到头了，而这一页是「一眼看三大项」用的 */
+export const MAX_TRACKED_EXERCISES = 6;
+
+/**
+ * 把设置里存的跟踪列表解析成一个能用的 id 列表。
+ *
+ * 四步，顺序不能换：
+ *  1. `undefined`（从没设过）→ 回落默认三大项；`[]`（明确清空过）→ **保持空**。
+ *     把这两种状态合并的话，用户删掉「杠铃深蹲」下次打开它又回来了。
+ *  2. 剔除查不到的 id —— 动作被删了，留着只会在界面上变成一张空卡片。
+ *  3. 去重保序。顺序就是卡片顺序，用户排过的顺序不该被重排掉。
+ *  4. 截断到上限。存的时候已经限过了，但手改过的备份、老版本数据都可能超。
+ *
+ * **已归档的保留**：用户特意把它放上跟踪列表，归档只表示「不在这里新建了」，
+ * 不代表从此不看它的纪录 —— 和动作库其余部分的口径一致。
+ */
+export function resolveTrackedExerciseIds(
+  settings: Pick<AppSettings, 'trackedExerciseIds'>,
+  exerciseById: Map<ID, Exercise>,
+): ID[] {
+  const raw = settings.trackedExerciseIds ?? DEFAULT_TRACKED_EXERCISE_IDS;
+  const out: ID[] = [];
+  const seen = new Set<ID>();
+  for (const id of raw) {
+    if (seen.has(id) || !exerciseById.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= MAX_TRACKED_EXERCISES) break;
+  }
+  return out;
+}
+
+export async function setTrackedExerciseIds(ids: ID[]): Promise<void> {
+  // 写入这一层就截断，而不是等读的时候截：否则库里存着 8 项、界面只显示 6 项，
+  // 用户下次进编辑页会看到 8 个芯片，和刚才看到的对不上
+  await updateSettings({ trackedExerciseIds: ids.slice(0, MAX_TRACKED_EXERCISES) });
+}
+
+export interface TrackedRecord extends ExerciseRecordSummary {
+  name: string;
+  isArchived: boolean;
+}
+
+export interface TrackingSnapshot {
+  /** 解析后的跟踪列表，顺序即卡片顺序 */
+  ids: ID[];
+  records: TrackedRecord[];
+}
+
+/**
+ * 「进步」页要的全部数字，一次快照。
+ *
+ * PR 刻意**不套时间窗**：上个月推了 100kg、这个月没推，最大重量依然是 100kg。
+ * 套上 4 周窗口会让这个数字凭空掉下去，而它衡量的从来不是最近的状态。
+ * （热力图看窗口是另一回事 —— 那问的是「我最近在练什么」。）
+ */
+export async function getTrackedRecords(): Promise<TrackingSnapshot> {
+  const [settings, exercises, allSets] = await Promise.all([
+    getSettings(),
+    listExercises(true),
+    db.sets.toArray(),
+  ]);
+
+  const byId = new Map(exercises.map((e) => [e.id, e]));
+  const ids = resolveTrackedExerciseIds(settings, byId);
+  const summaries = summarizeRecords(
+    allSets.filter((s) => !s.deletedAt),
+    ids,
+  );
+
+  return {
+    ids,
+    records: summaries.map((s) => {
+      // resolveTrackedExerciseIds 已经把查不到的剔掉了，这里的兜底只是为了让
+      // 类型收敛 —— 但真走到这一支也不该崩，历史记录比动作定义活得久
+      const e = byId.get(s.exerciseId);
+      return { ...s, name: e?.name ?? '已删除的动作', isArchived: e?.isArchived ?? false };
+    }),
+  };
 }
 
 // ─────────────────────────────────────────────────────────

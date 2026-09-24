@@ -14,6 +14,8 @@ import 'fake-indexeddb/auto';
 
 import { db } from '../src/db/db';
 import {
+  DEFAULT_TRACKED_EXERCISE_IDS,
+  MAX_TRACKED_EXERCISES,
   addSet,
   addWorkoutExercise,
   appendAIMessage,
@@ -40,6 +42,9 @@ import {
   getExerciseHistory,
   getLastSessionTemplate,
   getMeasureType,
+  getSettings,
+  getTrackedRecords,
+  getTrainingStats,
   importBackup,
   listAIMessages,
   listAIProviders,
@@ -52,18 +57,24 @@ import {
   listMeasuresByType,
   listSessions,
   listWorkoutExercises,
+  newId,
   removeWorkoutExercise,
   renameComponentLabel,
+  resolveTrackedExerciseIds,
   setActiveProvider,
+  setExerciseArchived,
   setMeasureTypeTracked,
+  setTrackedExerciseIds,
   startSession,
   startSessionWithExercises,
+  updateExercise,
   updateMeasureType,
   updateSession,
   updateSet,
   upsertBodyMetric,
   upsertMeasure,
 } from '../src/db/repo';
+import { seedId } from '../src/db/seed';
 import {
   MAX_CONTEXT_CHARS,
   buildFirstUserMessage,
@@ -86,17 +97,44 @@ import {
 } from '../src/lib/llm';
 import { createSSEDecoder, type SSEFrame } from '../src/lib/sse';
 import {
+  SECONDARY_MUSCLE_WEIGHT,
+  WEEKLY_SET_BAND,
   bmi,
   computeRecord,
   detectPR,
   estimate1RM,
   goalProgress,
   movingAverage,
+  muscleIntensity,
+  muscleLoadWindow,
+  muscleWeightsOf,
+  roundTo,
+  sessionTimeTotals,
+  summarizeRecords,
   totalVolume,
   weeklyBuckets,
+  type MuscleLoadWindow,
 } from '../src/lib/calc';
-import { addDays, backupFilename, humanDay, startOfWeek, toDateStr, weekKey } from '../src/lib/date';
-import type { Goal, SetEntry } from '../src/db/types';
+import {
+  addDays,
+  backupFilename,
+  daysBetween,
+  humanDay,
+  recentDayRange,
+  startOfWeek,
+  toDateStr,
+  weekKey,
+} from '../src/lib/date';
+import {
+  MUSCLE_GROUPS,
+  MUSCLE_GROUP_LABEL,
+  type Exercise,
+  type Goal,
+  type MuscleGroup,
+  type SessionStatus,
+  type SetEntry,
+  type WorkoutSession,
+} from '../src/db/types';
 
 let passed = 0;
 let failed = 0;
@@ -229,6 +267,284 @@ async function main() {
     weeks,
   );
   eq('范围外的组不会被计入', outside[0]?.setCount, 0);
+
+  // ─────────────────────────────────────────────────────────
+  // 部位负载 / 训练时间 / 跟踪动作
+  //
+  // 这一段用手搭的夹具，不走 repo：要测的是窗口边界、兼练计权、色阶分档这些
+  // **精确到小数点**的行为，走库就得先把时间戳塞进过去某一天，边界反而模糊。
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 兼练肌群计权');
+
+  const mkExercise = (
+    id: string,
+    muscleGroup: MuscleGroup,
+    secondaryMuscles: MuscleGroup[] = [],
+  ): Exercise => ({
+    id,
+    name: id,
+    muscleGroup,
+    secondaryMuscles,
+    equipment: 'barbell',
+    metricType: 'weight_reps',
+    isArchived: false,
+    createdAt: 0,
+    updatedAt: 0,
+  });
+
+  const weightsOf = muscleWeightsOf([
+    mkExercise('e-bench', 'chest', ['shoulders', 'arms']),
+    // 兼练里又写了一遍主肌群，还重复写了同一个兼练 —— 用户手滑的典型形态
+    mkExercise('e-dirty', 'back', ['back', 'arms', 'arms']),
+    mkExercise('e-squat', 'legs'),
+  ]);
+
+  const benchW = weightsOf('e-bench')!;
+  eq('主肌群权重为 1', benchW[0]?.muscle, 'chest');
+  eq('主肌群权重为 1（数值）', benchW[0]?.weight, 1);
+  eq('兼练肌群权重为 0.5', benchW[1]?.weight, SECONDARY_MUSCLE_WEIGHT);
+  eq('兼练肌群全部列出', benchW.map((w) => w.muscle).join(','), 'chest,shoulders,arms');
+
+  const dirtyW = weightsOf('e-dirty')!;
+  eq('兼练里重复写主肌群会去重', dirtyW.map((w) => w.muscle).join(','), 'back,arms');
+  eq('去重后主肌群仍然只记一次', dirtyW.filter((w) => w.muscle === 'back').length, 1);
+  eq('重复的兼练肌群也只算一次', dirtyW.filter((w) => w.muscle === 'arms').length, 1);
+
+  eq('没有兼练时只有主肌群一项', weightsOf('e-squat')!.length, 1);
+  eq('动作已被删除时查不到', weightsOf('nope'), undefined);
+
+  console.log('\n▸ 部位负载窗口');
+
+  // 锚在本地 9/24 下午。窗口 = [9/21 00:00, 9/25 00:00)，恰好 4 天
+  const anchor = new Date(2026, 8, 24, 15, 0);
+  const win = recentDayRange(4, anchor);
+  const at = (day: number, hour = 12) => new Date(2026, 8, day, hour).getTime();
+
+  let setSeq = 0;
+  const mkSet = (
+    exerciseId: string,
+    weightKg: number,
+    reps: number,
+    completedAt: number,
+    isWarmup = false,
+  ): SetEntry => {
+    setSeq += 1;
+    return {
+      id: `fx-${setSeq}`,
+      workoutExerciseId: 'fx-we',
+      sessionId: 'fx-sess',
+      exerciseId,
+      setIndex: setSeq,
+      weightKg,
+      reps,
+      isWarmup,
+      completedAt,
+      createdAt: completedAt,
+      updatedAt: completedAt,
+    };
+  };
+
+  // 两条边界各用不同动作，这样「左边漏了」和「右边漏了」报出来的断言不一样
+  const loadSets: SetEntry[] = [
+    mkSet('e-bench', 100, 5, at(21)), // 9/21 12:00 —— 窗口第一天
+    mkSet('e-bench', 100, 5, at(23)), // 9/23 12:00 —— 窗口最后一天
+    mkSet('e-bench', 60, 10, at(22), true), // 热身，不该计入
+    mkSet('e-squat', 120, 5, at(22)),
+    mkSet('e-gone', 50, 8, at(22)), // 动作已删除，归不了类
+    mkSet('e-squat', 120, 5, at(20, 23)), // 9/20 23:00 —— 左边界之外
+    mkSet('e-bench', 100, 5, at(25, 0)), // 9/25 00:00 —— 右端点自身，半开区间里在外
+  ];
+  const load = muscleLoadWindow(loadSets, win.from, win.to, weightsOf);
+  const rowOf = (m: MuscleGroup) => load.byMuscle.find((r) => r.muscle === m)!;
+
+  eq('负载表恒有 9 行，顺序同 MUSCLE_GROUPS', load.byMuscle.map((r) => r.muscle).join(','), MUSCLE_GROUPS.join(','));
+  eq('窗口天数', load.days, 4);
+  near('周数按 4/7 算', load.weeks, 4 / 7, 1e-9);
+  // 7 组里有 4 组有效：两条边界外的各一组、热身一组都被排除
+  eq('原始组数', load.setCount, 4);
+  eq('热身组被排除（含则胸会是 3 组）', rowOf('chest').primarySets, 2);
+  eq('左边界之外（9/20 23:00）的组不计入', rowOf('legs').primarySets, 1);
+  eq('右端点自身（9/25 00:00）的组不计入', rowOf('chest').primarySets, 2);
+
+  eq('主肌群组数是整数', rowOf('chest').primarySets, 2);
+  eq('主肌群容量', rowOf('chest').primaryVolume, 100 * 5 * 2);
+  near('兼练肌群拿半组', rowOf('shoulders').sets, 1);
+  near('兼练肌群拿一半容量', rowOf('shoulders').volume, 500);
+  eq('兼练肌群不计入 primarySets', rowOf('shoulders').primarySets, 0);
+  near('两个兼练肌群各自减半', rowOf('arms').sets, 1);
+  near('腿：主肌群满组', rowOf('legs').sets, 1);
+  eq('没练到的肌群是 0 而不是缺行', rowOf('glutes').sets, 0);
+
+  // 胸 2（主）+ 肩 1 + 手臂 1（兼）+ 腿 1 = 5。按原始组数算是 3，两个数不一样
+  // 正是「加权」这件事本身 —— 若有人把 totalSets 当成原始组数用，这条会拧着他
+  near('totalSets 是加权和，不是原始组数', load.totalSets, 5, 1e-9);
+  eq(
+    'totalVolume 含兼练的那一半',
+    load.totalVolume,
+    1000 /* 胸：100×5×2 */ + 500 /* 肩 */ + 500 /* 手臂 */ + 600 /* 腿 */,
+  );
+  eq('动作已删除的组被单独报出来', load.unattributedSets, 1);
+  eq(
+    '原始组数 = 归类组数 + 未归类组数（守卫：防止静默丢组）',
+    load.setCount,
+    load.byMuscle.reduce((n, r) => n + r.primarySets, 0) + load.unattributedSets,
+  );
+
+  console.log('\n▸ 部位强度色阶');
+
+  /** 只有 chest 有数据的假窗口。weeks=1 时 sets 就是每周组数，边界能写准 */
+  const intensityAt = (sets: number, weeks = 1) => {
+    const w: MuscleLoadWindow = {
+      from: new Date(0),
+      to: new Date(0),
+      days: weeks * 7,
+      weeks,
+      byMuscle: MUSCLE_GROUPS.map((m) => ({
+        muscle: m,
+        primarySets: sets,
+        sets,
+        primaryVolume: 0,
+        volume: 0,
+      })),
+      setCount: sets,
+      totalSets: sets * MUSCLE_GROUPS.length,
+      totalVolume: 0,
+      unattributedSets: 0,
+    };
+    return muscleIntensity(w)[0]!.level;
+  };
+
+  eq('达标区间下限', WEEKLY_SET_BAND.low, 10);
+  eq('达标区间上限', WEEKLY_SET_BAND.high, 20);
+  eq('色阶恒返回 9 个肌群', muscleIntensity(muscleLoadWindow([], win.from, win.to)).length, MUSCLE_GROUPS.length);
+
+  // 把 0 → 40 组/周扫一遍，一次性钉住全部四个边界。
+  // 「达标」两端闭区间（10 和 20 都算达标）是这里唯一容易写反的地方。
+  eq(
+    '色阶分档：0 未练到，<5 不足，5–10 接近，10–20 达标，>20 偏高',
+    [0, 4.9, 5, 9.9, 10, 20, 20.1, 40]
+      .map((n) => intensityAt(n))
+      .join(','),
+    'none,low,near,near,in,in,over,over',
+  );
+
+  // 归一化真的在用：同样 6 组，摊在 4 天窗口里是 10.5 组/周（达标），
+  // 摊在 12 周窗口里是 0.5 组/周（不足）。去掉 `/weeks` 这两条会给出同一个档
+  eq('4 天窗内 6 组 = 10.5 组/周', intensityAt(6, 4 / 7), 'in');
+  eq('12 周窗内 6 组 = 0.5 组/周', intensityAt(6, 12), 'low');
+
+  const ladder = muscleIntensity(
+    muscleLoadWindow(
+      Array.from({ length: 21 }, (_, i) => mkSet('e-squat', 100, 5, at(21, 8) + i * 1000)),
+      win.from,
+      win.to,
+      weightsOf,
+    ),
+  );
+  const legRow = ladder.find((r) => r.muscle === 'legs')!;
+  near('窗口速率由 sets / weeks 得出', legRow.setsPerWeek, 21 / (4 / 7), 1e-9);
+  eq('21 组摊在 4 天里 = 36.75 组/周，偏高', legRow.level, 'over');
+
+  console.log('\n▸ 训练时间口径');
+
+  let sessSeq = 0;
+  const mkSession = (
+    status: SessionStatus,
+    startedAt: number,
+    endedAt?: number | null,
+  ): WorkoutSession => {
+    sessSeq += 1;
+    return { id: `fs-${sessSeq}`, startedAt, endedAt, status, createdAt: startedAt, updatedAt: startedAt };
+  };
+  const HOUR = 3_600_000;
+  const one = (status: SessionStatus, startedAt: number, endedAt?: number | null) =>
+    sessionTimeTotals([mkSession(status, startedAt, endedAt)], win.from, win.to);
+
+  // 每条排除规则单独喂一个会话，期望值各不相同 —— 报错时能直接指名是哪条规则，
+  // 而不是四条断言都写「4」然后一起红
+  eq('进行中的训练不计入（正在练 ≠ 练完了）', one('in_progress', at(22), null).sessionCount, 0);
+  eq('已放弃的训练不计入', one('discarded', at(22), at(22) + 5 * HOUR).sessionCount, 0);
+  eq(
+    '开始时间在窗口外的整条排除（结束时间落在窗口内也没用）',
+    one('completed', at(20, 18), at(20, 18) + 9 * HOUR).sessionCount,
+    0,
+  );
+
+  const noEnd = one('completed', at(22), null);
+  eq('没有结束时间：仍算一次训练', noEnd.sessionCount, 1);
+  eq('没有结束时间：不进时长样本', noEnd.timedCount, 0);
+  eq('没有结束时间：平均时长给 null 而不是 0', noEnd.avgMs, null);
+
+  const bad = one('completed', at(22), at(22) - HOUR);
+  eq('结束早于开始的脏数据：仍算一次训练', bad.sessionCount, 1);
+  eq('结束早于开始的脏数据：不把总时长拖成负数', bad.totalMs, 0);
+  eq('结束早于开始的脏数据：不进平均时长分母', bad.timedCount, 0);
+
+  const times = sessionTimeTotals(
+    [
+      mkSession('completed', at(21, 18), at(21, 18) + 1 * HOUR), // 有效，1h
+      mkSession('completed', at(22, 18), at(22, 18) + 2 * HOUR), // 有效，2h
+      mkSession('completed', at(23, 18)), // 缺结束时间
+      mkSession('completed', at(23, 20), at(23, 20) - HOUR), // 脏数据
+      mkSession('in_progress', at(22, 10)), // 正在练
+      mkSession('discarded', at(22, 9), at(22, 9) + 5 * HOUR), // 已放弃
+      mkSession('completed', at(20, 18), at(20, 18) + 9 * HOUR), // 开始于窗口外
+    ],
+    win.from,
+    win.to,
+  );
+  eq('混合状态下的训练次数', times.sessionCount, 4);
+  eq('混合状态下的时长样本数', times.timedCount, 2);
+  eq('混合状态下的总时长', times.totalMs, 3 * HOUR);
+  near('平均时长的分母是「有时长的次数」不是总次数', times.avgMs, 1.5 * HOUR, 1);
+
+  const empty = sessionTimeTotals([], win.from, win.to);
+  eq('窗口内什么都没练时次数为 0', empty.sessionCount, 0);
+  eq('窗口内没有有效样本时不编一个 0 出来', empty.avgMs, null);
+
+  // 跨午夜：按 startedAt 归属，所以 9/24 23:00 开始的那次属于 9/24 那天的窗口，
+  // 而它结束在 9/25 —— 若按 endedAt 归属就会滑到 9/25 的窗口里去
+  const midnight = sessionTimeTotals(
+    [mkSession('completed', at(24, 23), at(25, 1))],
+    recentDayRange(1, anchor).from,
+    recentDayRange(1, anchor).to,
+  );
+  eq('跨午夜的训练归属开始那天', midnight.sessionCount, 1);
+  eq('跨午夜的训练时长照常算', midnight.totalMs, 2 * HOUR);
+
+  console.log('\n▸ 跟踪动作的纪录汇总');
+
+  const summary = summarizeRecords(
+    [
+      ...loadSets,
+      // 更早的历史：远远在窗口之外，但 PR 必须看得到
+      mkSet('e-bench', 130, 2, at(1)),
+      // 纯自重：练过，但没有任何可比的重量
+      mkSet('e-pull', 0, 12, at(2)),
+      mkSet('e-pull', 0, 15, at(2)),
+    ],
+    ['e-bench', 'e-pull', 'e-never'],
+  );
+
+  eq('按传入顺序输出', summary.map((s) => s.exerciseId).join(','), 'e-bench,e-pull,e-never');
+  eq('没练过的动作也返回一行', summary.length, 3);
+  // 窗口内 bench 最大只有 100，130 来自窗口外的历史 —— 套上窗口这条会掉到 100
+  eq('PR 看全部历史，不套时间窗', summary[0]?.maxWeight, 130);
+  eq('最佳 1RM 取历史最好的一组', roundTo(summary[0]!.bestE1RM!), 138.7);
+  // 卧推共 5 组：9/21、9/23、9/25 00:00 三组在窗口里，130kg 那组在窗口外
+  // （PR 不看窗口，所以它照样算进最大重量），9/22 那组是热身
+  eq('热身组不进 setCount', summary[0]?.setCount, 4);
+
+  check(
+    '自重动作：练过（setCount>0）但没有可比重量（maxWeight 0）',
+    summary[1]?.setCount === 2 && summary[1]?.maxWeight === 0,
+    `setCount=${summary[1]?.setCount} maxWeight=${summary[1]?.maxWeight}`,
+  );
+  eq('自重动作没有 1RM 可言', summary[1]?.bestE1RM, null);
+
+  eq('从没练过时最大重量是 0', summary[2]?.maxWeight, 0);
+  eq('从没练过时 1RM 是 null 而不是 0', summary[2]?.bestE1RM, null);
+  eq('从没练过时组数是 0（界面靠它决定说「暂无记录」）', summary[2]?.setCount, 0);
 
   console.log('\n▸ 身体数据');
   await upsertBodyMetric('2026-09-01', { weightKg: 70, bodyFatPct: 18 });
@@ -508,6 +824,73 @@ async function main() {
     '相对日期：超过一周回到月日',
     humanDay(toDateStr(longAgo)),
     `${longAgo.getMonth() + 1}月${longAgo.getDate()}日`,
+  );
+
+  // 「统计」页的时间窗。三条不变量：
+  //   1. to 是**明天**的零点，窗口半开 [from, to)。定成「此刻」的话，今天刚记的
+  //      那组是否落进窗口就取决于调用发生在几分几秒 —— 同一份数据早晚打开不一样。
+  //   2. 窗口长度恰好是 n 天。
+  //   3. 两端都是本地零点，所以 `>= from && < to` 这个过滤条件在边界上不含糊。
+  const range4 = recentDayRange(4, new Date(2026, 8, 24, 15, 40)); // 9/24 下午
+  eq('时间窗的 to 是明天的零点（不是此刻）', toDateStr(range4.to), '2026-09-25');
+  eq('时间窗的 from 是 n-1 天前（4 天窗含今天）', toDateStr(range4.from), '2026-09-21');
+  eq('时间窗长度恰好是 n 天', daysBetween(range4.from, range4.to), 4);
+  eq(
+    '时间窗两端都是本地零点',
+    `${range4.from.getHours()}${range4.from.getMinutes()}${range4.to.getHours()}${range4.to.getMinutes()}`,
+    '0000',
+  );
+
+  // 零点刚过是最容易出错的一刻：本地 9/24 00:13 的 UTC 日期还是 9/23。
+  // 若哪天有人把这里改成 toISOString().slice(0, 10)，本地当天的训练会被
+  // 整个甩出窗口，而白天跑测试永远看不出来。
+  const dawn = new Date(2026, 8, 24, 0, 13);
+  eq('时间窗跨零点不串到前一天', toDateStr(recentDayRange(1, dawn).from), '2026-09-24');
+  check(
+    '这个时刻的 UTC 日期确实是前一天（否则上面那条是空过）',
+    dawn.toISOString().slice(0, 10) === '2026-09-23',
+    `实际 UTC 日期 ${dawn.toISOString().slice(0, 10)} —— 时区钉没生效（见 scripts/tz.ts）`,
+  );
+
+  // 跨月、跨年。setDate 负数是合法的，但值得钉住而不是想当然
+  eq('时间窗能跨月', toDateStr(recentDayRange(4, new Date(2026, 9, 2)).from), '2026-09-29');
+  eq('时间窗能跨年', toDateStr(recentDayRange(4, new Date(2026, 0, 2)).from), '2025-12-30');
+
+  // 窗口内最后一个时刻（今天的 23:59）必须还在窗口里 —— 这正是半开区间要保证的
+  const lastMoment = new Date(2026, 8, 24, 23, 59, 59);
+  check(
+    '今天 23:59 落在窗口内',
+    lastMoment.getTime() >= range4.from.getTime() && lastMoment.getTime() < range4.to.getTime(),
+    `lastMoment=${lastMoment.getTime()} range=[${range4.from.getTime()}, ${range4.to.getTime()})`,
+  );
+  // 半开的另一头：`to` 自身被排除。所有调用方写的都是同一个表达式
+  // `t >= from && t < to`，这里钉住它的边界行为，免得有人改成 `<= to`
+  // 之后相邻两个窗口在同一条记录上各算一次
+  check(
+    'to 这个时刻本身被排除在窗口外',
+    !(range4.to.getTime() >= range4.from.getTime() && range4.to.getTime() < range4.to.getTime()),
+    '窗口过滤写成了 <= to',
+  );
+
+  // 肌群顺序现在是显式数组（types.ts），而标签表仍然是一个对象。
+  // 两者必须覆盖同一组键，否则加了新肌群却只改一边时：
+  // 标签表多一个键 → 那个肌群永远不会出现在任何按 MUSCLE_GROUPS 排列的列表里；
+  // 少一个键 → 渲染时 MUSCLE_GROUP_LABEL[g] 是 undefined，屏幕上出现一片空白格。
+  // 两种都不会编译报错。
+  console.log('\n▸ 肌群常量');
+  eq(
+    'MUSCLE_GROUPS 与标签表覆盖同一组肌群',
+    [...MUSCLE_GROUPS].sort().join(','),
+    Object.keys(MUSCLE_GROUP_LABEL).sort().join(','),
+  );
+  eq('MUSCLE_GROUPS 里没有重复', new Set(MUSCLE_GROUPS).size, MUSCLE_GROUPS.length);
+  // 顺序钉死。统计表格和人体图色阶都按这个顺序排，重排它会同时改动
+  // 好几处的视觉结果 —— 那应该是一次有意识的改动，顺带改这条断言，
+  // 而不是悄悄跟着标签表的排版一起变
+  eq(
+    '肌群顺序钉死：胸背肩腿臀手臂核心，有氧和其他垫底',
+    MUSCLE_GROUPS.join(','),
+    'chest,back,shoulders,legs,glutes,arms,core,cardio,other',
   );
 
   // 这一段放在最后是有意的：上面的流程在 session 里一直留着数据，
@@ -1005,6 +1388,204 @@ async function main() {
   check('带 AI 数据的备份可以原样导入回来', aiRoundTrip.ok, aiRoundTrip.reason);
   eq('往返后会话没多也没少', (await listAIThreads()).length, threadsBeforeTrip);
   eq('往返后消息也没多也没少', (await listAIMessages(th.id)).length, backup2.data.aiMessages.filter((m) => m.threadId === th.id && !m.deletedAt).length);
+
+  // ─────────────────────────────────────────────────────────
+  // 训练统计与跟踪动作（repo 层）
+  //
+  // 纯函数的行为在上面各自测过了，这一段测的是**接线**：窗口怎么算、
+  // 软删除在哪一层过滤、PR 走的是哪一份数据。这些错了不会让纯函数变红，
+  // 只会让页面上的数字悄悄变成另一个口径的。
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 训练统计：窗口');
+
+  const statsToday = await getTrainingStats(1);
+  eq('统计结果恒含 9 个肌群', statsToday.intensity.length, MUSCLE_GROUPS.length);
+  eq('1 天窗的天数', statsToday.days, 1);
+  eq('窗口左端是今天零点', toDateStr(statsToday.from), toDateStr(new Date()));
+  eq('窗口右端是明天零点（不是此刻）', toDateStr(statsToday.to), toDateStr(addDays(new Date(), 1)));
+  eq(
+    '归类组数 + 未归类组数 = 原始组数',
+    statsToday.load.byMuscle.reduce((n, r) => n + r.primarySets, 0) + statsToday.load.unattributedSets,
+    statsToday.load.setCount,
+  );
+  check(
+    '窗口内有已完成的训练（正在练的那次不算）',
+    statsToday.time.sessionCount > 0,
+    `实际 ${statsToday.time.sessionCount} 次`,
+  );
+
+  const stats4w = await getTrainingStats(28);
+  eq('4 周窗的天数', stats4w.days, 28);
+  check(
+    '窗口放大不会让组数变少（守卫：证明真的按窗口筛了）',
+    stats4w.load.setCount >= statsToday.load.setCount,
+    `4 周 ${stats4w.load.setCount} 组 < 今天 ${statsToday.load.setCount} 组`,
+  );
+
+  const statsAll = await getTrainingStats('all');
+  check('全部历史的窗口至少一整天', statsAll.days >= 1, `实际 ${statsAll.days} 天`);
+  check(
+    '全部历史的组数不少于 4 周窗',
+    statsAll.load.setCount >= stats4w.load.setCount,
+    `全部 ${statsAll.load.setCount} < 4 周 ${stats4w.load.setCount}`,
+  );
+  check(
+    '全部历史的窗口右端也是明天零点',
+    toDateStr(statsAll.to) === toDateStr(addDays(new Date(), 1)),
+    toDateStr(statsAll.to),
+  );
+
+  console.log('\n▸ 跟踪动作：PR 看全部历史，热力图看窗口');
+
+  // 造一条**窗口之外**的历史。直接写库而不是走 addSet：addSet 把 completedAt
+  // 钉成此刻，造不出一年前的记录，而这正是要测的那个差别
+  const YEAR = 365 * 86_400_000;
+  const pastT = Date.now() - YEAR;
+  const pastWeId = newId();
+  const pastSessionId = newId();
+  await db.sessions.add({
+    id: pastSessionId, startedAt: pastT, endedAt: pastT + 3_600_000, status: 'completed',
+    createdAt: pastT, updatedAt: pastT, deletedAt: null,
+  });
+  await db.workoutExercises.add({
+    id: pastWeId, sessionId: pastSessionId, exerciseId: bench.id, order: 0,
+    exerciseNameSnapshot: '杠铃卧推', createdAt: pastT, updatedAt: pastT, deletedAt: null,
+  });
+  await db.sets.add({
+    id: newId(), workoutExerciseId: pastWeId, sessionId: pastSessionId, exerciseId: bench.id,
+    setIndex: 1, weightKg: 200, reps: 1, isWarmup: false,
+    completedAt: pastT, createdAt: pastT, updatedAt: pastT, deletedAt: null,
+  });
+
+  const tracked = await getTrackedRecords();
+  const benchRec = tracked.records.find((r) => r.exerciseId === bench.id)!;
+  eq('进步页认下一年前的 PR', benchRec.maxWeight, 200);
+  eq('进步页顺带给出动作名', benchRec.name, '杠铃卧推');
+  eq('跟踪列表按传入顺序出卡片', tracked.records.length, tracked.ids.length);
+
+  const statsAfterPast = await getTrainingStats(1);
+  eq(
+    '热力图只看窗口，一年前那组不进今天的统计',
+    statsAfterPast.load.setCount,
+    statsToday.load.setCount,
+  );
+
+  // 软删除的组必须从统计里消失。这里单独造一组、删掉、再比一次 ——
+  // 套件前面删过训练（软删除连带删掉了它的组），但那些组都带着「今天」的
+  // 时间戳，跟着窗口一起漂：过滤条件去掉之后两边同时多算，差值是 0，
+  // 断言照样是绿的。**必须造一条只影响一边的记录才测得到这个过滤。**
+  const ghostWeId = newId();
+  const ghostSetId = newId();
+  const ghostT = Date.now();
+  await db.workoutExercises.add({
+    id: ghostWeId, sessionId: pastSessionId, exerciseId: bench.id, order: 1,
+    exerciseNameSnapshot: '杠铃卧推', createdAt: ghostT, updatedAt: ghostT, deletedAt: null,
+  });
+  await db.sets.add({
+    id: ghostSetId, workoutExerciseId: ghostWeId, sessionId: pastSessionId, exerciseId: bench.id,
+    setIndex: 2, weightKg: 300, reps: 1, isWarmup: false,
+    completedAt: ghostT, createdAt: ghostT, updatedAt: ghostT, deletedAt: null,
+  });
+
+  const withGhost = await getTrainingStats(1);
+  eq('刚写入的组立刻进统计', withGhost.load.setCount, statsToday.load.setCount + 1);
+
+  await db.sets.update(ghostSetId, { deletedAt: ghostT, updatedAt: ghostT });
+  const withoutGhost = await getTrainingStats(1);
+  eq('软删除的组从统计里消失', withoutGhost.load.setCount, statsToday.load.setCount);
+
+  console.log('\n▸ 跟踪列表解析');
+
+  const allExercises = await listExercises(true);
+  const byId = new Map(allExercises.map((e) => [e.id, e]));
+
+  const defaults = resolveTrackedExerciseIds({}, byId);
+  eq('从没设过时回落默认三项', defaults.length, 3);
+  eq(
+    '默认就是卧推、深蹲、硬拉',
+    defaults.map((id) => byId.get(id)?.name).join(','),
+    '杠铃卧推,杠铃深蹲,硬拉',
+  );
+  eq(
+    '默认 id 指的是真实存在的动作（种子 key 拼错会被这条抓住）',
+    defaults.every((id) => byId.has(id)),
+    true,
+  );
+
+  const squatId = byId.get(seedId('squat'))!.id;
+  const deadliftId = byId.get(seedId('deadlift'))!.id;
+
+  // `[]` 和 `undefined` 必须是两种状态：合并的话用户永远删不掉「杠铃深蹲」
+  eq('明确清空后不回落', resolveTrackedExerciseIds({ trackedExerciseIds: [] }, byId).length, 0);
+  eq('undefined 才回落', resolveTrackedExerciseIds({ trackedExerciseIds: undefined }, byId).length, 3);
+  eq(
+    '悬空的 id 被剔除',
+    resolveTrackedExerciseIds({ trackedExerciseIds: ['没有这个动作', squatId] }, byId).join(','),
+    squatId,
+  );
+  eq(
+    '保序去重',
+    resolveTrackedExerciseIds(
+      { trackedExerciseIds: [deadliftId, squatId, deadliftId] },
+      byId,
+    ).join(','),
+    [deadliftId, squatId].join(','),
+  );
+  eq(
+    '超过上限就截断',
+    resolveTrackedExerciseIds({ trackedExerciseIds: allExercises.map((e) => e.id) }, byId).length,
+    MAX_TRACKED_EXERCISES,
+  );
+
+  // 归档不等于放弃跟踪：用户特意把它放上列表，归档只表示「不再从这里新建」
+  await setExerciseArchived(squatId, true);
+  eq(
+    '已归档的动作仍留在跟踪列表里',
+    resolveTrackedExerciseIds({ trackedExerciseIds: [squatId] }, byId).join(','),
+    squatId,
+  );
+  await setExerciseArchived(squatId, false);
+
+  // 改名之后仍解析到同一个动作 —— 这条守着「用 id 不用中文名」这个决定
+  const deadliftName = byId.get(deadliftId)!.name;
+  await updateExercise(deadliftId, { name: '传统硬拉' });
+  const afterRename = new Map((await listExercises(true)).map((e) => [e.id, e]));
+  eq(
+    '动作改名后跟踪列表不受影响',
+    resolveTrackedExerciseIds({ trackedExerciseIds: DEFAULT_TRACKED_EXERCISE_IDS }, afterRename).join(','),
+    DEFAULT_TRACKED_EXERCISE_IDS.join(','),
+  );
+  eq(
+    '改名后进步页显示的是新名字',
+    (await getTrackedRecords()).records.find((r) => r.exerciseId === deadliftId)?.name,
+    '传统硬拉',
+  );
+  await updateExercise(deadliftId, { name: deadliftName });
+
+  console.log('\n▸ 跟踪列表的写入与备份');
+
+  await setTrackedExerciseIds(allExercises.map((e) => e.id));
+  eq(
+    '写入时就截断，不留下「存了 8 项只显示 6 项」',
+    (await getSettings()).trackedExerciseIds?.length,
+    MAX_TRACKED_EXERCISES,
+  );
+
+  await setTrackedExerciseIds([bench.id]);
+  const backupBeforeTrip = await exportBackup();
+  check(
+    '备份里没有跟踪动作列表（和 API Key、身高同一个先例）',
+    !JSON.stringify(backupBeforeTrip).includes('trackedExerciseIds'),
+  );
+  await importBackup(backupBeforeTrip);
+  eq(
+    '导入备份不会清空跟踪列表',
+    (await getSettings()).trackedExerciseIds?.join(','),
+    bench.id,
+  );
+
+  await setTrackedExerciseIds([]);
+  eq('清空后就是空的，不回落默认', (await getTrackedRecords()).records.length, 0);
 
   await db.delete();
 

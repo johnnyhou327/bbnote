@@ -110,6 +110,17 @@ export function isSeedId(id: string): boolean {
   return id.startsWith(SEED_ID_PREFIX);
 }
 
+/**
+ * 按 key 取某个种子条目的 id。
+ *
+ * 给 repo 里引用「三大项」这类内置动作的地方用 —— 直接写 `'seed:bench'`
+ * 这种字面量的话，拼错一个字母不会编译报错，只会在运行时变成一个查不到的
+ * 悬空 id，而悬空 id 是被静默剔除的（看起来就像用户没练过）。
+ */
+export function seedId(key: string): string {
+  return `${SEED_ID_PREFIX}${key}`;
+}
+
 // ─────────────────────────────────────────────────────────
 // 身体指标库
 // ─────────────────────────────────────────────────────────

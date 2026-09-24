@@ -61,6 +61,24 @@ export function recentWeekStarts(n: number, from = new Date()): Date[] {
   return out;
 }
 
+/**
+ * 最近 n 天的时间窗，**半开区间** `[from, to)`。
+ *
+ * `to` 是「明天」的本地零点而不是此刻：把 `to` 定成 `new Date()` 的话，
+ * 今天刚记的那组是否落在窗口内就取决于调用发生在几分几秒 —— 同一份数据，
+ * 早上打开和晚上打开统计出来不一样。取整到天就没有这个问题。
+ *
+ * 全部走 `addDays`，**绝不用 `toISOString().slice(0, 10)`**：那是 UTC，
+ * 在 +0800 下会把当天 00:00–08:00 之间的一切算到前一天去。这个仓库里
+ * 已经有两处这么写了（GoalsScreen），不新增第三处。
+ *
+ * n=1 表示「今天这一天」：[今天 00:00, 明天 00:00)。
+ */
+export function recentDayRange(days: number, from = new Date()): { from: Date; to: Date } {
+  const today = new Date(from.getFullYear(), from.getMonth(), from.getDate());
+  return { from: addDays(today, -(days - 1)), to: addDays(today, 1) };
+}
+
 export function daysBetween(a: DateStr | Date, b: DateStr | Date): number {
   const da = typeof a === 'string' ? fromDateStr(a) : a;
   const db = typeof b === 'string' ? fromDateStr(b) : b;

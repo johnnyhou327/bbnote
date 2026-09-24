@@ -1,4 +1,14 @@
-import type { BodyMetric, Goal, Millis, MuscleGroup, SetEntry } from '../db/types';
+import {
+  MUSCLE_GROUPS,
+  type BodyMetric,
+  type Exercise,
+  type Goal,
+  type ID,
+  type Millis,
+  type MuscleGroup,
+  type SetEntry,
+  type WorkoutSession,
+} from '../db/types';
 import { startOfWeek, weekKey } from './date';
 
 // ─────────────────────────────────────────────────────────
@@ -90,6 +100,277 @@ export function weeklyBuckets(
 }
 
 // ─────────────────────────────────────────────────────────
+// 兼练肌群计权
+// ─────────────────────────────────────────────────────────
+
+/**
+ * 兼练肌群算几组。
+ *
+ * 这个数字是权衡出来的，两个极端都不行：
+ * - 算 0：只练卧推的人会看到胸深蓝、肩和手臂是灰的 —— 和动作选择器刚告诉他的
+ *   「卧推兼练三头」自相矛盾。
+ * - 算 1：硬拉会把腿和背同时点满，看上去像那天练了两个部位。
+ *
+ * 0.5 = 「半组」，粗到能心算，也够让「练了但没专门练」和「完全没碰」在图上分开。
+ */
+export const SECONDARY_MUSCLE_WEIGHT = 0.5;
+
+export interface MuscleWeight {
+  muscle: MuscleGroup;
+  /** 1 = 主肌群，SECONDARY_MUSCLE_WEIGHT = 兼练 */
+  weight: number;
+}
+
+/**
+ * 建一个「动作 id → 它练到哪些肌群、各算多少」的查表函数。
+ *
+ * 返回闭包而不是 Map，是为了让 `weeklyBuckets` 的 `muscleOf` 参数那种
+ * `(id) => ...` 形状和新代码共用同一份判定 —— 「这个动作练到什么」这个问题的
+ * 答案必须只有一处，否则热力图和 AI 摘要会逐年漂移成两个说法。
+ *
+ * 必须去重：动作的兼练里如果又写了一遍主肌群（用户手滑，或种子数据如此），
+ * 不去重就会让一组算成 1.5 组，凭空多出 50% 的训练量。
+ */
+export function muscleWeightsOf(
+  exercises: Exercise[],
+  secondaryWeight = SECONDARY_MUSCLE_WEIGHT,
+): (exerciseId: ID) => MuscleWeight[] | undefined {
+  const table = new Map<ID, MuscleWeight[]>();
+  for (const e of exercises) {
+    const out: MuscleWeight[] = [{ muscle: e.muscleGroup, weight: 1 }];
+    const seen = new Set<MuscleGroup>([e.muscleGroup]);
+    for (const m of e.secondaryMuscles ?? []) {
+      if (seen.has(m)) continue;
+      seen.add(m);
+      out.push({ muscle: m, weight: secondaryWeight });
+    }
+    table.set(e.id, out);
+  }
+  // 查不到 = 动作已被删除（或调用方没把归档的算进来）。调用方必须把这个情况
+  // 和「练的是有氧」区分开 —— 见 MuscleLoadWindow.unattributedSets
+  return (id) => table.get(id);
+}
+
+// ─────────────────────────────────────────────────────────
+// 窗口内的部位负载
+// ─────────────────────────────────────────────────────────
+
+export interface MuscleLoad {
+  muscle: MuscleGroup;
+  /** 把它当主肌群练的组数，整数 */
+  primarySets: number;
+  /** 含兼练计权的组数，可能是小数 */
+  sets: number;
+  /** 主肌群的容量小计 */
+  primaryVolume: number;
+  /** 含兼练计权的容量小计 */
+  volume: number;
+}
+
+export interface MuscleLoadWindow {
+  from: Date;
+  /** 开区间端点，见 date.ts 的 recentDayRange */
+  to: Date;
+  days: number;
+  /** days / 7，用来把窗口内的量折算成「每周」。可以是小数 */
+  weeks: number;
+  /** **恒有 9 项**，顺序同 MUSCLE_GROUPS。图和表都靠这一点对齐 */
+  byMuscle: MuscleLoad[];
+  /** 窗口内的原始组数（非热身）。0 表示这段时间真的没练 */
+  setCount: number;
+  /** 各肌群 sets 之和，是**加权**组数：主 1 + 兼 0.5，别当成原始组数用 */
+  totalSets: number;
+  totalVolume: number;
+  /** 动作已被删除、无法归到任何肌群的组数 */
+  unattributedSets: number;
+}
+
+/**
+ * 聚合某个时间窗内的部位负载。
+ *
+ * 为什么不扩展 `weeklyBuckets`：它的 `byMuscle` 被文档和 `getAIContextSnapshot`
+ * 钉死为「组数不是容量」，往里塞容量就是破坏既有数据结构；而且它按周起点分桶，
+ * 算不出「窗口内的周均速率」。两者共用 `muscleWeightsOf` 这个回调，
+ * 保证对「这个动作练到什么」答案一致。
+ *
+ * 热身组一律走 `workingSets()`，不在任何地方就地重写 `filter(s => !s.isWarmup)`。
+ */
+export function muscleLoadWindow(
+  sets: SetEntry[],
+  from: Date,
+  to: Date,
+  muscleWeights: (exerciseId: ID) => MuscleWeight[] | undefined = () => undefined,
+): MuscleLoadWindow {
+  const byMuscle = new Map<MuscleGroup, MuscleLoad>(
+    MUSCLE_GROUPS.map((m) => [
+      m,
+      { muscle: m, primarySets: 0, sets: 0, primaryVolume: 0, volume: 0 },
+    ]),
+  );
+
+  const window: MuscleLoadWindow = {
+    from,
+    to,
+    days: Math.max(0, Math.round((to.getTime() - from.getTime()) / 86_400_000)),
+    weeks: 0,
+    byMuscle: [],
+    setCount: 0,
+    totalSets: 0,
+    totalVolume: 0,
+    unattributedSets: 0,
+  };
+  window.weeks = window.days / 7;
+
+  const fromMs = from.getTime();
+  const toMs = to.getTime();
+
+  for (const s of workingSets(sets)) {
+    if (!(s.completedAt >= fromMs && s.completedAt < toMs)) continue;
+    window.setCount += 1;
+
+    const weights = muscleWeights(s.exerciseId);
+    if (!weights || weights.length === 0) {
+      window.unattributedSets += 1;
+      continue;
+    }
+    const vol = setVolume(s);
+    for (const { muscle, weight } of weights) {
+      const row = byMuscle.get(muscle);
+      // 理论上去重之后不会重复，但 Map 查找失败也不能静默跳过 ——
+      // 那是「肌群表加了一项、MUSCLE_GROUPS 忘了加」的症状
+      if (!row) continue;
+      row.sets += weight;
+      row.volume += vol * weight;
+      if (weight === 1) {
+        row.primarySets += 1;
+        row.primaryVolume += vol;
+      }
+    }
+  }
+
+  window.byMuscle = MUSCLE_GROUPS.map((m) => byMuscle.get(m)!);
+  window.totalSets = window.byMuscle.reduce((sum, r) => sum + r.sets, 0);
+  window.totalVolume = window.byMuscle.reduce((sum, r) => sum + r.volume, 0);
+  return window;
+}
+
+// ─────────────────────────────────────────────────────────
+// 部位强度色阶
+// ─────────────────────────────────────────────────────────
+
+/**
+ * 每个肌群每周多少组算「练够了」。
+ *
+ * 10–20 不是拍脑袋：进步页一直把这个区间写给用户看（「每个部位每周 10–20 组」），
+ * 热力图必须编码同一组边界 —— 图说「偏少」而文字说「达标」是最难被发现的 bug，
+ * 因为两个数字分别看都合理。
+ */
+export const WEEKLY_SET_BAND = { low: 10, high: 20 } as const;
+
+/**
+ * 「接近达标」的下界，取达标下限的一半。
+ *
+ * 由 band 推导而不是写死 5：有人调整达标区间时，「接近」应该跟着动。
+ */
+export const APPROACH_RATIO = 0.5;
+
+export type MuscleIntensityLevel = 'none' | 'low' | 'near' | 'in' | 'over';
+
+export interface MuscleIntensity {
+  muscle: MuscleGroup;
+  level: MuscleIntensityLevel;
+  /** 窗口内的加权组数折算成每周 */
+  setsPerWeek: number;
+  sets: number;
+}
+
+/**
+ * 把负载折算成每周速率并分档。
+ *
+ * **恒返回 9 个肌群**：图和表的行数对不上，用户会以为漏了。没练到的肌群返回
+ * level `'none'`，由界面画成「未练到」色而不是留白 —— 留白和「这块没画」
+ * 分不出来。
+ *
+ * 分母是整个窗口长度，不是「有训练的天数」。问的是「这段时间平均每周练多少」，
+ * 只在窗口的一小段里猛练然后停掉，周均就应该掉下来。
+ */
+export function muscleIntensity(
+  load: MuscleLoadWindow,
+  band: { low: number; high: number } = WEEKLY_SET_BAND,
+): MuscleIntensity[] {
+  const approachFrom = band.low * APPROACH_RATIO;
+  return load.byMuscle.map((row) => {
+    const setsPerWeek = load.weeks > 0 ? row.sets / load.weeks : row.sets;
+    let level: MuscleIntensityLevel;
+    if (row.sets <= 0) level = 'none';
+    else if (setsPerWeek < approachFrom) level = 'low';
+    else if (setsPerWeek < band.low) level = 'near';
+    else if (setsPerWeek <= band.high) level = 'in';
+    else level = 'over';
+    return { muscle: row.muscle, level, setsPerWeek, sets: row.sets };
+  });
+}
+
+// ─────────────────────────────────────────────────────────
+// 训练时间
+// ─────────────────────────────────────────────────────────
+
+export interface TimeTotals {
+  /** 窗口内的已完成训练次数 */
+  sessionCount: number;
+  /** 有有效时长的次数，avgMs 的分母 */
+  timedCount: number;
+  /** 总时长（毫秒） */
+  totalMs: number;
+  /** 平均时长，无有效样本时为 **null 不是 0**（界面渲染成「—」） */
+  avgMs: number | null;
+}
+
+/**
+ * 某个时间窗内的训练时间合计。
+ *
+ * 三条口径，每一条都是为了不给出一个偏低的假数字：
+ * - **按 `startedAt` 归属窗口**，不是 `endedAt`。跨午夜的一次训练只能落进一周，
+ *   否则同一场训练会在两周里各算一次。
+ * - **只算 `status === 'completed'`**。`in_progress` 是正在练的那次，
+ *   把它算进平均时长会拖低整个数字；`discarded` 是用户主动放弃的，
+ *   更不该当成训练量。
+ * - **`endedAt < startedAt` 的脏数据只计次数、不计时长**。一条坏行相加
+ *   能把平均时长拖成负数。它仍然计进 `sessionCount`，因为训练确实发生了 ——
+ *   日历上那天有记录，计数却说没有，两个页面会互相矛盾。
+ */
+export function sessionTimeTotals(
+  sessions: WorkoutSession[],
+  from: Date,
+  to: Date,
+): TimeTotals {
+  const fromMs = from.getTime();
+  const toMs = to.getTime();
+  let sessionCount = 0;
+  let timedCount = 0;
+  let totalMs = 0;
+
+  for (const s of sessions) {
+    if (s.status !== 'completed') continue;
+    if (!(s.startedAt >= fromMs && s.startedAt < toMs)) continue;
+    sessionCount += 1;
+    const end = s.endedAt;
+    if (typeof end !== 'number' || !Number.isFinite(end)) continue;
+    const span = end - s.startedAt;
+    if (span <= 0) continue;
+    timedCount += 1;
+    totalMs += span;
+  }
+
+  return {
+    sessionCount,
+    timedCount,
+    totalMs,
+    avgMs: timedCount === 0 ? null : totalMs / timedCount,
+  };
+}
+
+// ─────────────────────────────────────────────────────────
 // 个人纪录（PR）
 // ─────────────────────────────────────────────────────────
 
@@ -177,6 +458,49 @@ export function detectPR(candidate: SetEntry, history: SetEntry[]): PRVerdict {
 /** 某动作历史最大重量，用于记录界面的 PB 徽标 */
 export function exerciseMaxWeight(sets: SetEntry[]): number {
   return computeRecord(sets).maxWeight;
+}
+
+export interface ExerciseRecordSummary {
+  exerciseId: ID;
+  maxWeight: number;
+  maxWeightSet?: SetEntry;
+  bestE1RM: number | null;
+  bestE1RMSet?: SetEntry;
+  /** 该动作历史总组数（非热身）。用来区分「从没练过」和「练过但都是自重」 */
+  setCount: number;
+}
+
+/**
+ * 按给定顺序汇总若干动作的 PR。
+ *
+ * **看全部历史，不看时间窗。** 「我能举起多少」和「我最近在练什么」是两个问题：
+ * 上个月推了 100kg，这个月没推，最大重量依然是 100kg —— 套上 4 周窗口
+ * 会让这个数字掉下去，而它衡量的从来不是最近的状态。
+ *
+ * **包含没有数据的动作。** 用户刚把「杠铃硬拉」加进跟踪列表，看到卡片是空的
+ * 会怀疑功能坏了；显示「暂无记录」才是诚实的。所以这里不 filter，由调用方
+ * 用 `setCount === 0` 决定文案。
+ */
+export function summarizeRecords(sets: SetEntry[], exerciseIds: ID[]): ExerciseRecordSummary[] {
+  const byExercise = new Map<ID, SetEntry[]>();
+  for (const s of sets) {
+    const list = byExercise.get(s.exerciseId);
+    if (list) list.push(s);
+    else byExercise.set(s.exerciseId, [s]);
+  }
+
+  return exerciseIds.map((exerciseId) => {
+    const own = byExercise.get(exerciseId) ?? [];
+    const rec = computeRecord(own);
+    return {
+      exerciseId,
+      maxWeight: rec.maxWeight,
+      maxWeightSet: rec.maxWeightSet,
+      bestE1RM: rec.bestE1RM,
+      bestE1RMSet: rec.bestE1RMSet,
+      setCount: workingSets(own).length,
+    };
+  });
 }
 
 // ─────────────────────────────────────────────────────────

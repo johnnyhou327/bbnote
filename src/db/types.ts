@@ -275,6 +275,19 @@ export interface AppSettings {
    * 往外发数据必须是用户明确点过头的 —— 为空时不允许发出任何请求。
    */
   aiConsentedAt?: Millis | null;
+  /**
+   * 「进步」页跟踪哪些动作的纪录，顺序就是卡片顺序。
+   *
+   * 两个状态必须分开，不能合并：
+   * - `undefined` —— 用户从没设过，回落到默认的三大项
+   * - `[]`       —— 用户明确清空了，**不回落**
+   * 合并的话用户永远删不掉「杠铃深蹲」，删完下次打开它又回来了。
+   *
+   * 放在 AppSettings 而不是新建一张表，是因为它**不进备份**（和 API Key、
+   * 身高同一个先例）：不动 db.ts / SCHEMA_VERSION / BackupFile，也就不碰
+   * smoke.ts 里那些按行号写死的断言。代价是换设备后回到默认三项。
+   */
+  trackedExerciseIds?: ID[];
   createdAt: Millis;
   updatedAt: Millis;
 }
@@ -311,6 +324,26 @@ export interface BackupFile {
 
 /** v3：AI 助手（模型配置 + 对话记录） */
 export const SCHEMA_VERSION = 3;
+
+/**
+ * 肌群的**规范顺序**：胸 背 肩 腿 臀 手臂 核心 有氧 其他。
+ *
+ * 单独的数组，而不是靠 MUSCLE_GROUP_LABEL 的对象键顺序。对象键顺序是
+ * 「碰巧」的 —— 有人为了排版去重排那张标签表，所有按肌群排列的列表
+ * （动作库分组、统计表格、人体图色阶）会跟着静默换序，没有编译错误，
+ * 也没有测试会响。顺序是产品决策，就该写成一个显式的数组。
+ */
+export const MUSCLE_GROUPS: MuscleGroup[] = [
+  'chest',
+  'back',
+  'shoulders',
+  'legs',
+  'glutes',
+  'arms',
+  'core',
+  'cardio',
+  'other',
+];
 
 /** 肌群的中文名 */
 export const MUSCLE_GROUP_LABEL: Record<MuscleGroup, string> = {

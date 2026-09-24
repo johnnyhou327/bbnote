@@ -20,6 +20,8 @@ import {
   getAIThread,
   getSettings,
   getLastSessionTemplate,
+  getTrackedRecords,
+  getTrainingStats,
   listAIMessages,
   listAIProviders,
   listAIThreads,
@@ -27,6 +29,9 @@ import {
   listMeasures,
   listMeasuresByDate,
   listMeasuresByType,
+  type StatsRange,
+  type TrackingSnapshot,
+  type TrainingStats,
 } from '../db/repo';
 import { startOfWeek } from '../lib/date';
 
@@ -176,6 +181,22 @@ export function useRecentSets(weeks: number): SetEntry[] | undefined {
 /** 全部组。只在数据量可控的派生统计里用，避免到处写范围查询 */
 export function useAllSets(): SetEntry[] | undefined {
   return useLiveQuery(async () => (await db.sets.toArray()).filter((s) => !s.deletedAt), []);
+}
+
+/**
+ * 统计页的全部数字。`range` 是天数或 'all'，切换时 Dexie 会重跑查询。
+ *
+ * 返回 undefined 表示「还在加载」，与「这段时间没练过」是两回事 ——
+ * 调用方必须先判 undefined 再判数据为空，否则打开页面的第一帧会闪一下
+ * 「暂无训练记录」。
+ */
+export function useTrainingStats(range: StatsRange): TrainingStats | undefined {
+  return useLiveQuery(() => getTrainingStats(range), [range]);
+}
+
+/** 进步页跟踪的动作及其历史 PR */
+export function useTrackedRecords(): TrackingSnapshot | undefined {
+  return useLiveQuery(() => getTrackedRecords(), []);
 }
 
 // ─────────────────────────────────────────────────────────

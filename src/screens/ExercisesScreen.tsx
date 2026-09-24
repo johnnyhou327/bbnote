@@ -11,6 +11,7 @@ import {
 import {
   EQUIPMENT_LABEL,
   METRIC_TYPE_LABEL,
+  MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
   type Equipment,
   type Exercise,
@@ -26,7 +27,7 @@ import { useNav } from '../nav';
 import { humanDay } from '../lib/date';
 import { computeRecord, estimate1RM, roundTo } from '../lib/calc';
 
-const MUSCLE_GROUPS = Object.keys(MUSCLE_GROUP_LABEL) as MuscleGroup[];
+// 肌群顺序取自 types.ts 的显式数组，不是标签表的对象键顺序 —— 见那里的注释
 const EQUIPMENTS = Object.keys(EQUIPMENT_LABEL) as Equipment[];
 const METRIC_TYPES = Object.keys(METRIC_TYPE_LABEL) as MetricType[];
 
