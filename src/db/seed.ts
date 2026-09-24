@@ -111,6 +111,17 @@ export function isSeedId(id: string): boolean {
 }
 
 /**
+ * 从种子 id 反解出 key（`seed:bench` → `bench`），不是种子就返回 null。
+ *
+ * 给「按 key 查内置说明」这种反查用：调用方只需要知道「这个 id 是哪个内置动作」，
+ * 不该自己去 `slice('seed:'.length)` —— 前缀换个写法就会静默切错位置，
+ * 而 key 切错的后果是查不到东西（界面上少一段说明），不会报错。
+ */
+export function seedKeyOf(id: string): string | null {
+  return isSeedId(id) ? id.slice(SEED_ID_PREFIX.length) : null;
+}
+
+/**
  * 按 key 取某个种子条目的 id。
  *
  * 给 repo 里引用「三大项」这类内置动作的地方用 —— 直接写 `'seed:bench'`

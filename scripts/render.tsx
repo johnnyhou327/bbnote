@@ -1010,6 +1010,74 @@ async function main() {
     await click('‹');
   });
 
+  console.log('\n▸ 内置动作的说明');
+  await step('内置动作的说明', async () => {
+    await clickTab('训练');
+    await click('动作库');
+    await click('杠铃深蹲');
+
+    // 四段标题按 DOM 顺序读，不看全页文本：这几个词在别处也可能出现，
+    // 而且顺序错了（比如误区排到收益前面）全页文本一样能过
+    const labels = () =>
+      [...rootEl.querySelectorAll('.guide__label')].map((n) => (n.textContent ?? '').trim());
+    eq(
+      '内置动作有四段说明',
+      labels().join(','),
+      '训练方法,核心要点,预期收益,常见误区',
+    );
+    check('训练方法的正文渲染出来了', has('压住腹腔'), `实际：${text().slice(0, 200)}`);
+    // 训练方法是一段话，其余三段是列表：四段一个样会变成一堵墙
+    eq('训练方法渲染成一段话', rootEl.querySelectorAll('.guide__text').length, 1);
+    eq('要点/收益/误区渲染成列表', rootEl.querySelectorAll('.guide__list').length, 3);
+    check('还没写备注时不出现「我的备注」', !has('我的备注'));
+
+    // 写一段自己的备注：内置说明是通用的，用户的器械档位、旧伤这些只能自己写
+    await click('编辑');
+    await typeIntoTextarea('我的备注', '经常用的那台，脚跟下面垫一片，膝盖更舒服');
+    await clickDialogButton('保存');
+    check('备注保存后显示在详情页', has('脚跟下面垫一片'), `实际：${text().slice(0, 200)}`);
+    eq('内置说明后面多了「我的备注」一段', labels().join(','), '训练方法,核心要点,预期收益,常见误区,我的备注');
+
+    // 清空要真的清掉，不能留下一个空段落挂在页面上
+    await click('编辑');
+    await typeIntoTextarea('我的备注', '');
+    await clickDialogButton('保存');
+    check('清空后备注那一段整个消失', !has('我的备注'), `实际：${text().slice(0, 200)}`);
+    eq('四段说明还在', labels().length, 4);
+
+    await click('‹');
+    await click('‹');
+  });
+
+  console.log('\n▸ 自建动作的说明');
+  await step('自建动作的说明', async () => {
+    // 这一段同时是第一份「新建 / 编辑 / 删除动作」的覆盖 —— 自建动作没有内置
+    // 说明，它那一段文字是用户自己写的，两条路径要分开验
+    await clickTab('训练');
+    await click('动作库');
+    await click('新建');
+    await typeInto('动作名称', '史密斯机卧推');
+    await clickDialogButton('保存');
+    check('新建的动作出现在列表里', await waitFor(() => has('史密斯机卧推')), `实际：${text().slice(0, 200)}`);
+
+    await click('史密斯机卧推');
+    check('自建动作没有内置说明，给一句提示', has('还没有写说明'));
+    eq('自建动作不显示四段说明', rootEl.querySelectorAll('.guide__label').length, 0);
+
+    await click('编辑');
+    await typeIntoTextarea('我的备注', '史密斯机，凳子放第 3 格，肩胛要夹住');
+    await clickDialogButton('保存');
+    check('自建动作的说明显示出来', has('凳子放第 3 格'), `实际：${text().slice(0, 200)}`);
+    eq('自建动作的说明只有一段', rootEl.querySelectorAll('.guide__label').length, 0);
+
+    // 删掉，别给后面的步骤留下一个多余的动作
+    await clickExactButton('删除这个动作');
+    await clickDialogButton('删除');
+    check('删除后回到动作库', headerTitle() === '动作库', `实际落在「${headerTitle()}」`);
+    check('列表里没有它了', !has('史密斯机卧推'), `实际：${text().slice(0, 200)}`);
+    await click('‹');
+  });
+
   console.log('\n▸ 准备页：选好动作再开始');
   await step('准备页', async () => {
     // 先把手上这次训练走完。有进行中的训练时首页显示的是「继续训练」，

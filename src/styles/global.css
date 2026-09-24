@@ -1065,3 +1065,47 @@ select {
   min-height: 32px;
   font-size: 13.5px;
 }
+
+/* ── 动作说明 ──────────────────────────────────────────── */
+/* 内置说明（训练方法 / 核心要点 / 预期收益 / 常见误区）和用户自己的备注。
+   四段共用一个卡片：一段一张卡会变成一列等宽盒子，正是要避免的那种排版。
+   段与段之间用一条细线分开，不另外起卡片 */
+.guide + .guide {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.guide__label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-faint);
+  margin-bottom: 6px;
+}
+
+/* 正文用 --text-dim 而不是 --text：这是参考文字，不能和上面的
+   最大重量、1RM 那些数字抢注意力 */
+.guide__text {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text-dim);
+}
+
+.guide__list {
+  margin: 0;
+  padding-left: 17px;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+
+.guide__list li + li {
+  margin-top: 5px;
+}
+
+/* 备注输入框。高度固定、不许拖拽 —— 手机上拽手柄会跟页面滚动打架 */
+.guide-input {
+  min-height: 96px;
+  resize: none;
+  line-height: 1.6;
+}

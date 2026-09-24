@@ -19,6 +19,7 @@ import {
   type MetricType,
   type MuscleGroup,
 } from '../db/types';
+import { guideFor } from '../db/exerciseNotes';
 import { ChipGroup, ConfirmSheet, Empty, Header, Sheet, Stat, StatRow } from '../components/ui';
 import { LineChart, type LineSeries } from '../components/charts/LineChart';
 import { CHART } from '../components/charts/chartUtils';
@@ -51,6 +52,29 @@ function ExerciseRow({ exercise, onTap }: { exercise: Exercise; onTap: () => voi
       </div>
       <span className="row__chevron">›</span>
     </button>
+  );
+}
+
+/**
+ * 动作说明里的一段：小标题 + 一段话（`text`）或几条要点（`items`）。
+ *
+ * 两种形态是有意的 —— 训练方法适合写成一段话，要点和误区一眼扫过更好，
+ * 四段全用同一种排版会变成一堵墙。`label` 留空时不画小标题（用户的备注
+ * 只有一个段落、外面已经有小节标题时用得上）。
+ */
+function GuideBlock({ label, text, items }: { label?: string; text?: string; items?: string[] }) {
+  return (
+    <div className="guide">
+      {label && <div className="guide__label">{label}</div>}
+      {text && <div className="guide__text">{text}</div>}
+      {items && (
+        <ul className="guide__list">
+          {items.map((t) => (
+            <li key={t}>{t}</li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
@@ -202,6 +226,9 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
   }
 
   const setCount = history?.length ?? 0;
+  // 内置说明认 id 不认名字：动作改过名之后这段说明还得在（见 exerciseNotes.ts）
+  const guide = guideFor(exercise);
+  const myNote = exercise.notes?.trim();
 
   return (
     <>
@@ -353,6 +380,35 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
           </>
         )}
 
+        {/* 说明排在训练数据后面、归档/删除前面：这一页主角还是「这个动作练得怎么样」，
+            参考文字是补充。没有说明的新建动作给一句提示，否则用户不会知道有这个字段 */}
+        {(guide || myNote) && (
+          <>
+            <div className="section-label">{guide ? '动作说明' : '我的备注'}</div>
+            <div className="card">
+              {guide && (
+                <>
+                  <GuideBlock label="训练方法" text={guide.how} />
+                  <GuideBlock label="核心要点" items={guide.cues} />
+                  <GuideBlock label="预期收益" items={guide.gains} />
+                  <GuideBlock label="常见误区" items={guide.mistakes} />
+                </>
+              )}
+              {myNote && <GuideBlock label={guide ? '我的备注' : undefined} text={myNote} />}
+            </div>
+          </>
+        )}
+        {!guide && !myNote && (
+          <>
+            <div className="section-label">动作说明</div>
+            <div className="card card--plain">
+              <div className="card__hint">
+                这是你自己建的动作，还没有写说明。点右上角「编辑」可以补上做法和要点。
+              </div>
+            </div>
+          </>
+        )}
+
         <div style={{ marginTop: 24, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <button
             className="btn btn--block"
@@ -415,11 +471,20 @@ function ExerciseEditor({
   const [muscleGroup, setMuscleGroup] = useState<MuscleGroup>(initial?.muscleGroup ?? 'chest');
   const [equipment, setEquipment] = useState<Equipment>(initial?.equipment ?? 'barbell');
   const [metricType, setMetricType] = useState<MetricType>(initial?.metricType ?? 'weight_reps');
+  const [notes, setNotes] = useState(initial?.notes ?? '');
 
   const valid = name.trim() !== '';
 
   const submit = () => {
-    const payload = { name: name.trim(), muscleGroup, equipment, metricType };
+    // 清空输入框要真的清掉：传空字符串会留下一个空字段，界面上「我的备注」
+    // 那一块就会一直挂在详情页上、里面什么都没有
+    const payload = {
+      name: name.trim(),
+      muscleGroup,
+      equipment,
+      metricType,
+      notes: notes.trim() || undefined,
+    };
     if (initial && onSave) onSave(payload);
     else void createExercise(payload);
     onClose();
@@ -439,6 +504,7 @@ function ExerciseEditor({
         <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>动作名称</div>
         <input
           className="input"
+          aria-label="动作名称"
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="例如：史密斯机卧推"
@@ -471,6 +537,26 @@ function ExerciseEditor({
       <div style={{ fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
         记录方式决定每次记一组时要填什么。引体向上、俯卧撑这类自重动作选「仅次数」，
         平板支撑选「仅时间」，多数负重动作保持默认的「重量 × 次数」。
+      </div>
+
+      <div style={{ marginTop: 16 }}>
+        <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>我的备注</div>
+        <textarea
+          className="input guide-input"
+          aria-label="我的备注"
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+          placeholder={
+            initial?.isSeed
+              ? '例：安全杆放在第 5 孔，握距小指压住滚花'
+              : '例：史密斯机，凳子放第 3 格'
+          }
+        />
+        <div style={{ fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6, marginTop: 6 }}>
+          {initial?.isSeed
+            ? '写你自己的：器械档位、握距、注意的地方。内置动作另有一份通用的动作说明，这一段是补充。'
+            : '这段就是它的说明，写清怎么做、要注意什么。'}
+        </div>
       </div>
     </Sheet>
   );

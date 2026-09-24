@@ -77,7 +77,8 @@ import {
   upsertBodyMetric,
   upsertMeasure,
 } from '../src/db/repo';
-import { seedId } from '../src/db/seed';
+import { seedId, seedKeyOf } from '../src/db/seed';
+import { EXERCISE_GUIDES, guideFor } from '../src/db/exerciseNotes';
 import {
   ANTERIOR_SHAPES,
   BODY_VIEWBOX,
@@ -1086,6 +1087,56 @@ async function main() {
     MUSCLE_GROUPS.join(','),
     'chest,back,shoulders,legs,glutes,arms,core,cardio,other',
   );
+
+  console.log('\n▸ 内置动作的说明');
+  // 拿真实播种出来的动作逐个反查，而不是比对「说明表的 key 列表」：
+  // key 写错一个字母不会编译报错，只会让那个动作的整段说明在界面上静默消失
+  eq(
+    '每个内置动作都能查到说明',
+    exercises.filter((e) => guideFor(e) === undefined).map((e) => e.name).join(','),
+    '',
+  );
+  eq(
+    '说明表里没有多余的 key（也没有拼错的）',
+    Object.keys(EXERCISE_GUIDES).sort().join(','),
+    exercises.map((e) => seedKeyOf(e.id)).sort().join(','),
+  );
+
+  // 认 id 不认名字：内置动作允许用户改名，改了名说明还得在
+  const squatSeed = exercises.find((e) => e.name === '杠铃深蹲')!;
+  eq(
+    '内置动作改了名，说明还在',
+    guideFor({ id: squatSeed.id })?.how,
+    guideFor({ id: squatSeed.id, name: '我自己改的名字' } as Exercise)?.how,
+  );
+  // 「没有」而不是「空」：界面上要因此显示一句提示，而不是渲染四段空白
+  eq('自建动作没有内置说明', guideFor({ id: 'abc-123' }), undefined);
+  eq('自建动作就算重名也没有', guideFor({ id: '杠铃深蹲' }), undefined);
+
+  const guides = exercises.map((e) => guideFor(e)!);
+  eq(
+    '训练方法各不相同（不是复制粘贴出来的）',
+    new Set(guides.map((g) => g.how)).size,
+    guides.length,
+  );
+  // 四段的长度上限。这些字是在手机上读的：详情页被塞成一堵墙不会有任何
+  // 一条测试失败，只会让人不再往下滚 —— 所以把「读得完」写成断言
+  const sections: [string, number, string[]][] = [
+    ['训练方法', 110, guides.map((g) => g.how)],
+    ['核心要点', 40, guides.flatMap((g) => g.cues)],
+    ['预期收益', 40, guides.flatMap((g) => g.gains)],
+    ['常见误区', 40, guides.flatMap((g) => g.mistakes)],
+  ];
+  for (const [label, max, list] of sections) {
+    eq(`${label}没有空条目`, list.filter((t) => t !== t.trim() || t === '').length, 0);
+    const longest = Math.max(...list.map((t) => t.length));
+    check(`${label}最长一条 ${longest} 字，不超过 ${max}`, longest <= max);
+  }
+  // 要点和误区是列表项，不是句子：句号结尾会让列表读起来像被截断的段落
+  const bullets = guides.flatMap((g) => [...g.cues, ...g.gains, ...g.mistakes]);
+  eq('要点/收益/误区都不以句号结尾', bullets.filter((t) => t.endsWith('。')).length, 0);
+  eq('同一段说明里没有重复的条目', guides.filter((g) => new Set([...g.cues, ...g.gains, ...g.mistakes]).size < g.cues.length + g.gains.length + g.mistakes.length).length, 0);
+  eq('每段至少两条要点、两条误区', guides.filter((g) => g.cues.length < 2 || g.mistakes.length < 2).length, 0);
 
   // 这一段放在最后是有意的：上面的流程在 session 里一直留着数据，
   // 早些插进来只会命中「复用已有训练」那一条分支，新建分支根本覆盖不到
