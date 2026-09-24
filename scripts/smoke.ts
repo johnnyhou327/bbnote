@@ -112,6 +112,7 @@ import {
 import { createSSEDecoder, type SSEFrame } from '../src/lib/sse';
 import {
   SECONDARY_MUSCLE_WEIGHT,
+  MUSCLE_LEVEL_LABEL,
   WEEKLY_SET_BAND,
   bmi,
   computeRecord,
@@ -674,6 +675,19 @@ async function main() {
     '每一档都有区间文案（图例和表格共用）',
     HEAT_RAMP.every((s) => s.label.length > 0 && s.hint.length > 0),
     true,
+  );
+  // 名字现在只有一个出处（MUSCLE_LEVEL_LABEL），色阶从这里取。这条守着它别被
+  // 就地改回去 —— 统计页的表格用的是 calc 那份，两边各写一份就会出现
+  // 「图例说达标、表格说够量」，而两个词分别看都合理，没人会发现
+  eq(
+    '色阶的档位名字就是 calc 里那一份',
+    HEAT_RAMP.map((s) => s.label).join(','),
+    HEAT_RAMP.map((s) => MUSCLE_LEVEL_LABEL[s.level]).join(','),
+  );
+  eq(
+    '五个档位都有说法',
+    Object.keys(MUSCLE_LEVEL_LABEL).length,
+    HEAT_RAMP.length,
   );
 
   /** WCAG 相对亮度 */

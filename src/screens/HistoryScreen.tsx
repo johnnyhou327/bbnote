@@ -10,16 +10,16 @@ import {
   type StatsRange,
 } from '../db/repo';
 import { MUSCLE_GROUP_LABEL, type DateStr, type Exercise, type ID, type SetEntry } from '../db/types';
-import { BodyFigure } from '../components/BodyFigure';
-import { CalendarMonth, type DayMark } from '../components/CalendarMonth';
-import { Segmented } from '../components/Segmented';
+// BodyFigure 和它的几何数据先留着，下个版本回到这一页 —— 所以是本文件
+// 不引用它，而不是删掉它。没有 import 它就不会进包，留着不花运行时的钱
+import { CalendarMonth, type DayMark } from '../components/CalendarMonth';import { Segmented } from '../components/Segmented';
 import { BarChart } from '../components/charts/BarChart';
 import { ConfirmSheet, Empty, Header, Stat, StatRow } from '../components/ui';
 import { SetEditor, draftFromSet, parseDraft } from '../components/SetEditor';
 import { useExercises, useSession, useSessions, useTrainingStats } from '../hooks/useData';
 import { useNav } from '../nav';
 import { formatDuration, humanDay, toDateStr, todayStr } from '../lib/date';
-import { setVolume, workingSets } from '../lib/calc';
+import { APPROACH_RATIO, MUSCLE_LEVEL_LABEL, WEEKLY_SET_BAND, setVolume, workingSets } from '../lib/calc';
 
 /**
  * 历史 = 「我练了多少」。两个视图回答两个不同的问题：
@@ -197,11 +197,17 @@ function StatsPane() {
   const { load, time, weeks, weeksTruncated } = stats;
   const total = durationParts(time.totalMs);
 
-  // 只列真的练到的部位，按容量从大到小。容量是 0 的自重动作在这里没有意义 ——
-  // 那是上面那张人体图的表格要回答的问题
-  const volumeRows = load.byMuscle
-    .filter((r) => r.volume > 0)
-    .sort((a, b) => b.volume - a.volume);
+  // 组数（频次）来自 intensity、容量来自 byMuscle，两边都是按 MUSCLE_GROUPS
+  // 排好的同样 9 行，按肌群名对上即可 —— 各排各的再按下标 join 会多一个
+  // 「哪天有人改了排序就静默错位」的机会
+  const volumeOf = new Map(load.byMuscle.map((r) => [r.muscle, r.volume]));
+  const muscleRows = stats.intensity.map((row) => ({
+    ...row,
+    volume: volumeOf.get(row.muscle) ?? 0,
+  }));
+
+  /** 合计行的每周组数。weeks 为 0 的情况和 muscleIntensity 里同一处理 */
+  const totalPerWeek = load.weeks > 0 ? load.totalSets / load.weeks : load.totalSets;
 
   return (
     <>
@@ -247,56 +253,77 @@ function StatsPane() {
         </div>
       </div>
 
+      {/* 频次和容量合成一张表。分开摆是人体图还在时的分工 —— 图上只有组数，
+          容量得另起一张。图推到了下个版本，两张表并排就只剩下重复：
+          同样的 9 行、同样的顺序，用户要对着两张表找同一个部位。
+          用户要的就是「各部位练了多少次、多少量」，那本来就是同一行里的四格 */}
       <div className="section-label">训练部位</div>
       <div className="card">
-        <BodyFigure intensity={stats.intensity} setCount={load.setCount} />
-      </div>
-
-      <div className="section-label">部位容量</div>
-      <div className="card">
-        {volumeRows.length === 0 ? (
-          <div className="card__hint">
-            这段时间没有负重记录。自重和计时动作的容量恒为 0，部位训练量请看上面的表格。
+        {load.setCount === 0 && (
+          <div className="card__hint" style={{ marginBottom: 12 }}>
+            这段时间没有训练记录。
           </div>
-        ) : (
-          <table className="bodyfig__table">
-            <thead>
-              <tr>
-                <th>部位</th>
-                <th className="num">容量</th>
-                <th className="num">占比</th>
-              </tr>
-            </thead>
-            <tbody>
-              {volumeRows.map((r) => (
-                <tr key={r.muscle}>
-                  <td>{MUSCLE_GROUP_LABEL[r.muscle]}</td>
-                  <td className="num">
-                    {Math.round(r.volume).toLocaleString('zh-CN')}
-                    <span className="bodyfig__table-note"> kg</span>
-                  </td>
-                  <td className="num">{Math.round((r.volume / load.totalVolume) * 100)}%</td>
-                </tr>
-              ))}
-              {/* 合计行不能省。占比的分母是「各部位分摊到的负荷」，它比上面的
-                  「总容量」大 —— 一次卧推的重量同时记进胸和肩。不把这个分母
-                  摆出来，用户把这一列加一遍再和总容量对，只会以为总数算错了 */}
-              <tr className="bodyfig__table-total">
-                <td>合计</td>
-                <td className="num">
-                  {Math.round(load.totalVolume).toLocaleString('zh-CN')}
-                  <span className="bodyfig__table-note"> kg</span>
-                </td>
-                <td className="num">100%</td>
-              </tr>
-            </tbody>
-          </table>
         )}
-        {volumeRows.length > 0 && (
-          // 用模板字符串而不是多行 JSX 文本：JSX 会把换行接成一个空格，
-          // 中文里就成了「进两行， 合计」——逗号后面多一个空格，肉眼看得出来
+        <table className="bodyfig__table">
+          <thead>
+            <tr>
+              <th>部位</th>
+              <th className="num">每周组数</th>
+              <th className="num">容量</th>
+              <th className="num">占比</th>
+            </tr>
+          </thead>
+          <tbody>
+            {/* 恒 9 行、固定顺序。按容量排序看着更「智能」，但换个时间窗顺序就变，
+                找同一个部位得重新扫一遍；空行留着还能一眼看出哪块没练到 */}
+            {muscleRows.map((row) => (
+              <tr key={row.muscle}>
+                <td>
+                  {MUSCLE_GROUP_LABEL[row.muscle]}
+                  <span className="bodyfig__table-note"> {MUSCLE_LEVEL_LABEL[row.level]}</span>
+                </td>
+                <td className="num">{row.setsPerWeek > 0 ? row.setsPerWeek.toFixed(1) : '—'}</td>
+                <td className="num">
+                  {row.volume > 0 ? Math.round(row.volume).toLocaleString('zh-CN') : '—'}
+                  {row.volume > 0 && <span className="bodyfig__table-note"> kg</span>}
+                </td>
+                <td className="num">
+                  {row.volume > 0 ? `${Math.round((row.volume / load.totalVolume) * 100)}%` : '—'}
+                </td>
+              </tr>
+            ))}
+            {/* 合计行不能省。占比的分母是「各部位分摊到的负荷」，它比上面的
+                「总容量」大 —— 一次卧推的重量同时记进胸和肩。不把这个分母
+                摆出来，用户把这一列加一遍再和总容量对，只会以为总数算错了 */}
+            <tr className="bodyfig__table-total">
+              <td>合计</td>
+              <td className="num">{totalPerWeek > 0 ? totalPerWeek.toFixed(1) : '—'}</td>
+              <td className="num">
+                {load.totalVolume > 0 ? Math.round(load.totalVolume).toLocaleString('zh-CN') : '—'}
+                {load.totalVolume > 0 && <span className="bodyfig__table-note"> kg</span>}
+              </td>
+              <td className="num">{load.totalVolume > 0 ? '100%' : '—'}</td>
+            </tr>
+          </tbody>
+        </table>
+
+        {/* 用模板字符串而不是多行 JSX 文本：JSX 会把换行接成一个空格，
+            中文里就成了「进两行， 合计」——逗号后面多一个空格，肉眼看得出来 */}
+        {load.setCount > 0 && (
           <div className="bodyfig__note">
-            {`练到的部位按主肌群记满、兼练的记一半，所以一次动作的容量会同时进两行，合计大于上面的「总容量」。`}
+            {`每周 ${WEEKLY_SET_BAND.low}–${WEEKLY_SET_BAND.high} 组是常见的增肌区间，少于 ${
+              WEEKLY_SET_BAND.low * APPROACH_RATIO
+            } 组基本没有刺激。`}
+          </div>
+        )}
+        {load.setCount > 0 && (
+          <div className="bodyfig__note">
+            {/* 「合计比总容量大」这句话是有条件的：只有存在兼练肌群时才成立。
+                没有兼练动作的人（自己建的动作默认不带 secondaryMuscles）
+                两块数字相等，还写着「大于」就是明着说错 */}
+            {load.totalVolume > load.tonnage
+              ? `兼练肌群按半组计入：卧推的每组给肩和手臂各算 0.5 组，所以「每周组数」和「合计」是分摊口径，比实际练的多，合计也就大于上面的「总容量」。`
+              : '这些动作都没有兼练肌群，容量「合计」就是各部位容量之和，和上面的「总容量」相等。'}
           </div>
         )}
         {/* 动作被删掉的那些组。静默丢掉就是「遗漏导致的谎话」——

@@ -93,6 +93,7 @@ const {
   setActiveProvider,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
+const { MUSCLE_GROUP_LABEL } = await import('../src/db/types');
 const { todayStr, humanDay } = await import('../src/lib/date');
 // 平台标志的写入口。不在这里自己拼 '__bbnote_isNative' 字符串 ——
 // 名字一旦改了，测试会安静地继续测网页分支，而不是报错
@@ -651,56 +652,100 @@ async function main() {
     check('组数标了不含热身', has('不含热身'));
     check('容量标了自重不计', has('自重动作不计'));
 
-    check('训练部位有两张人体图（前/后）', rootEl.querySelectorAll('.screen svg.bodyfig__svg').length === 2);
+    // 人体图这一版砍掉了（用户看过截图后定：本版先不做，下个版本再说）。
+    // 留这条断言是为了让「图又长回来了」这件事有人看得见 —— 否则下次有人
+    // 顺手挂上去，测试全绿，而这一版本来是不带它的
     check(
-      '图上按肌肉着色',
-      rootEl.querySelector('.bodyfig__data polygon[data-muscle="quadriceps"]') !== null,
+      '统计页没有人图（本版推后，只出表格）',
+      rootEl.querySelectorAll('.screen svg.bodyfig__svg').length === 0,
+    );
+    check('训练部位有表格', rootEl.querySelector('table.bodyfig__table') !== null);
+
+    const allRows = [...rootEl.querySelectorAll('table.bodyfig__table tbody tr')];
+    const bodyRows = allRows.filter((r) => !r.classList.contains('bodyfig__table-total'));
+    const cellsOf = (tr: Element) =>
+      [...tr.querySelectorAll('td')].map((td) => (td.textContent ?? '').trim());
+    /** 格子里的数。'—' 里没有数字，这里会得到空串，正好拿来当「没有数据」的判据 */
+    const digitsOf = (tr: Element, i: number) => (cellsOf(tr)[i] ?? '').replace(/[^\d.]/g, '');
+
+    // 恒 9 行、顺序固定。空行不能省 —— 「哪块没练到」正是这张表要回答的问题，
+    // 只列练到的部位，用户就没法从这张表里发现自己偏科
+    const { MUSCLE_GROUPS } = await import('../src/db/types');
+    const { MUSCLE_LEVEL_LABEL } = await import('../src/lib/calc');
+    eq('部位表恒 9 行', bodyRows.length, MUSCLE_GROUPS.length);
+    eq(
+      '顺序不随时间窗和训练量变',
+      bodyRows.map((r) => (cellsOf(r)[0] ?? '').split(' ')[0]).join('/'),
+      MUSCLE_GROUPS.map((m) => MUSCLE_GROUP_LABEL[m]).join('/'),
+    );
+    check(
+      '每行四格',
+      bodyRows.every((r) => cellsOf(r).length === 4),
+      `实际：${cellsOf(bodyRows[0]!).join('|')}`,
     );
 
     // 深蹲 660kg（主）+ 臀/核心各半；卧推 640kg（主）+ 肩/手臂各半。
     // 四个兼练部位都该有自己的一行 —— 只练卧推的人要是看不到肩和手臂，
-    // 选择器刚告诉他的「兼练肩、手臂」就跟统计自相矛盾了。
-    // 顺序不比：四行都是 330，并列名次的先后是排序稳定性的产物，不是规格
-    const allVolRows = [...rootEl.querySelectorAll('table.bodyfig__table tbody tr')];
-    const volRows = allVolRows.filter((r) => !r.classList.contains('bodyfig__table-total'));
-    const volNames = volRows.map((r) => (r.querySelector('td')?.textContent ?? '').trim());
-    const wantVol = ['腿', '胸', '臀', '核心', '肩', '手臂'];
-    eq(
-      '容量表列出主肌群和兼练肌群',
-      [...volNames].sort().join('/'),
-      [...wantVol].sort().join('/'),
-    );
-    const pcts = volRows.map((r) => parseInt(r.querySelectorAll('td')[2]?.textContent ?? '', 10));
+    // 选择器刚告诉他的「兼练肩、手臂」就跟统计自相矛盾了
+    const rowOf = (name: string) =>
+      bodyRows.find((r) => (cellsOf(r)[0] ?? '').startsWith(name));
+    for (const name of ['肩', '手臂']) {
+      const r = rowOf(name);
+      check(
+        `兼练的${name}有组数`,
+        r !== undefined && digitsOf(r, 1) !== '',
+        `实际：${r ? cellsOf(r).join('|') : '没有这一行'}`,
+      );
+    }
     check(
-      '占位是百分数',
-      pcts.every((p) => Number.isFinite(p) && p > 0 && p <= 100),
+      '没练到的部位留行并标出来',
+      (cellsOf(rowOf('有氧')!)[0] ?? '').endsWith(MUSCLE_LEVEL_LABEL.none) &&
+        digitsOf(rowOf('有氧')!, 1) === '' &&
+        digitsOf(rowOf('有氧')!, 2) === '',
+      `实际：${cellsOf(rowOf('有氧')!).join('|')}`,
+    );
+    check(
+      '每行都带档位说法',
+      bodyRows.every((r) => {
+        const cell = cellsOf(r)[0] ?? '';
+        return Object.values(MUSCLE_LEVEL_LABEL).some((w) => cell.endsWith(w));
+      }),
+      `实际：${bodyRows.map((r) => cellsOf(r)[0]).join(' / ')}`,
+    );
+
+    // 容量为 0 的行没有占比可言，格子里是「—」而不是 0% ——
+    // 「0%」读起来像「算了但是零」，这里是「没东西可算」。所以先筛出有容量的行
+    const withVolume = bodyRows.filter((r) => digitsOf(r, 2) !== '');
+    const pcts = withVolume.map((r) => parseInt(digitsOf(r, 3), 10));
+    check(
+      '占比是百分数',
+      withVolume.length > 0 && pcts.every((p) => Number.isFinite(p) && p > 0 && p <= 100),
       `实际：${pcts.join('/')}`,
     );
 
     // 合计行是这个表的分母。它比上面的「总容量」大（一次动作会同时记进主肌群
     // 和兼练肌群），所以必须自己露一次脸 —— 藏起来的话，用户把「容量」这一列
     // 加起来和「总容量」对一遍，只会以为总数算错了
-    const kgOf = (tr: Element) =>
-      parseFloat((tr.querySelectorAll('td')[1]?.textContent ?? '').replace(/[^\d.]/g, ''));
+    const kgOf = (tr: Element) => parseFloat(digitsOf(tr, 2));
     const totalRow = rootEl.querySelector('tr.bodyfig__table-total');
-    check('容量表有合计行', totalRow !== null, `实际：${text().slice(0, 200)}`);
+    check('部位表有合计行', totalRow !== null, `实际：${text().slice(0, 200)}`);
     if (totalRow) {
       check(
         '合计行的占比是 100%',
-        (totalRow.querySelectorAll('td')[2]?.textContent ?? '').trim() === '100%',
-        `实际：${(totalRow.querySelectorAll('td')[2]?.textContent ?? '').trim()}`,
+        (cellsOf(totalRow)[3] ?? '') === '100%',
+        `实际：${cellsOf(totalRow)[3] ?? ''}`,
       );
-      // 每行都做过四舍五入，6 行最多差 ±3
-      const rowSum = volRows.reduce((n, r) => n + kgOf(r), 0);
+      // 每行都做过四舍五入，9 行最多差 ±4.5
+      const rowSum = withVolume.reduce((n, r) => n + kgOf(r), 0);
       check(
         '合计行等于各行之和（守卫：占比的分母就是它）',
-        Math.abs(rowSum - kgOf(totalRow)) <= 3.5,
+        Math.abs(rowSum - kgOf(totalRow)) <= 4.5,
         `各行合计 ${rowSum} vs 合计行 ${kgOf(totalRow)}`,
       );
     }
     check(
       '说明了兼练按半份算，所以合计大于总容量',
-      has('合计大于上面的「总容量」'),
+      has('合计') && has('大于上面的「总容量」'),
       `实际：${text().slice(0, 260)}`,
     );
     // 「总容量」和合计行都是容量、都带 kg，但分母不同：前者是举起来的重量，

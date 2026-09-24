@@ -30,7 +30,7 @@
  * 画图才有规格可依。
  */
 import type { MuscleGroup } from '../db/types';
-import type { MuscleIntensityLevel } from '../lib/calc';
+import { MUSCLE_LEVEL_LABEL, type MuscleIntensityLevel } from '../lib/calc';
 
 /** 上游肌肉键。注意是**值**不是枚举名 —— 上游把 ABDUCTOR 的值写成了 'adductor' */
 export type MuscleKey =
@@ -374,12 +374,17 @@ export interface HeatStop {
   hint: string;
 }
 
+/**
+ * 名字从 `MUSCLE_LEVEL_LABEL` 取，**不在这里再写一遍** —— 图例写「达标」而
+ * 表格写「够量」是最难被发现的一类 bug，两个词分别看都合理。
+ * 这里只负责颜色和区间文案（那两样是「怎么画」的事）。
+ */
 export const HEAT_RAMP: HeatStop[] = [
-  { level: 'none', color: '#26262f', label: '未练到', hint: '0 组/周' },
-  { level: 'low', color: '#3a63bd', label: '不足', hint: '少于 5 组/周' },
-  { level: 'near', color: '#5b8cff', label: '接近达标', hint: '5–10 组/周' },
-  { level: 'in', color: '#8fb0ff', label: '达标', hint: '10–20 组/周' },
-  { level: 'over', color: '#ffb340', label: '偏多', hint: '超过 20 组/周' },
+  { level: 'none', color: '#26262f', label: MUSCLE_LEVEL_LABEL.none, hint: '0 组/周' },
+  { level: 'low', color: '#3a63bd', label: MUSCLE_LEVEL_LABEL.low, hint: '少于 5 组/周' },
+  { level: 'near', color: '#5b8cff', label: MUSCLE_LEVEL_LABEL.near, hint: '5–10 组/周' },
+  { level: 'in', color: '#8fb0ff', label: MUSCLE_LEVEL_LABEL.in, hint: '10–20 组/周' },
+  { level: 'over', color: '#ffb340', label: MUSCLE_LEVEL_LABEL.over, hint: '超过 20 组/周' },
 ];
 
 /** 取某一档的颜色。查不到时回落到「未练到」而不是抛异常 —— 少一块色不该白屏 */

@@ -296,6 +296,20 @@ export const APPROACH_RATIO = 0.5;
 
 export type MuscleIntensityLevel = 'none' | 'low' | 'near' | 'in' | 'over';
 
+/**
+ * 档位对应的说法。**判定和说法放在一起**，颜色留在 `bodyData`（那是画图的事）。
+ *
+ * 统计页现在是纯文字表，人体图推到下个版本 —— 但「达标 / 不足」这套词是
+ * 区间的含义，不是图的装饰，所以它的家在 calc 这边，图回来了也不用搬家。
+ */
+export const MUSCLE_LEVEL_LABEL: Record<MuscleIntensityLevel, string> = {
+  none: '未练到',
+  low: '不足',
+  near: '接近达标',
+  in: '达标',
+  over: '偏多',
+};
+
 export interface MuscleIntensity {
   muscle: MuscleGroup;
   level: MuscleIntensityLevel;
