@@ -12,6 +12,8 @@ import './tz';
 
 import 'fake-indexeddb/auto';
 
+import { readFileSync } from 'node:fs';
+
 import { db } from '../src/db/db';
 import {
   DEFAULT_TRACKED_EXERCISE_IDS,
@@ -75,6 +77,17 @@ import {
   upsertMeasure,
 } from '../src/db/repo';
 import { seedId } from '../src/db/seed';
+import {
+  ANTERIOR_SHAPES,
+  BODY_VIEWBOX,
+  HEAT_RAMP,
+  MUSCLE_TO_GROUP,
+  NEUTRAL_MUSCLE_KEYS,
+  POSTERIOR_SHAPES,
+  SHAPE_MUSCLE_KEYS,
+  heatColorOf,
+} from '../src/components/bodyData';
+import type { MuscleIntensityLevel } from '../src/lib/calc';
 import {
   MAX_CONTEXT_CHARS,
   buildFirstUserMessage,
@@ -545,6 +558,150 @@ async function main() {
   eq('从没练过时最大重量是 0', summary[2]?.maxWeight, 0);
   eq('从没练过时 1RM 是 null 而不是 0', summary[2]?.bestE1RM, null);
   eq('从没练过时组数是 0（界面靠它决定说「暂无记录」）', summary[2]?.setCount, 0);
+
+  // ─────────────────────────────────────────────────────────
+  // 人体图的几何数据与色阶
+  //
+  // 这一段守的是「vendor 进来的第三方数据有没有被正确理解」：映射表漏一个键、
+  // viewBox 照抄上游、色阶被人改散 —— 三种都不会有编译错误，只会在图上
+  // 表现成一块灰、一截截掉的腿、或者两档颜色分不出来。
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 人体图：几何数据');
+
+  const allShapes = [...ANTERIOR_SHAPES, ...POSTERIOR_SHAPES];
+  eq('前视图多边形数', ANTERIOR_SHAPES.length, 13);
+  eq('后视图多边形数', POSTERIOR_SHAPES.length, 14);
+  eq('肌肉键总数', SHAPE_MUSCLE_KEYS.length, 22);
+  eq('肌肉键没有重复', new Set(SHAPE_MUSCLE_KEYS).size, SHAPE_MUSCLE_KEYS.length);
+  // 上游加了新肌肉而映射表没跟上时，那一块会静默变成透明 —— 图上看是「洞」
+  check(
+    '映射表覆盖了每一个肌肉键',
+    SHAPE_MUSCLE_KEYS.every((k) => k in MUSCLE_TO_GROUP),
+    SHAPE_MUSCLE_KEYS.filter((k) => !(k in MUSCLE_TO_GROUP)).join(','),
+  );
+  check(
+    '映射表里没有多余的键',
+    Object.keys(MUSCLE_TO_GROUP).length === SHAPE_MUSCLE_KEYS.length,
+    `映射表 ${Object.keys(MUSCLE_TO_GROUP).length} 项 vs 数据 ${SHAPE_MUSCLE_KEYS.length} 个键`,
+  );
+  check(
+    '每块多边形的肌肉键都在映射表里',
+    allShapes.every((s) => s.muscle in MUSCLE_TO_GROUP),
+    allShapes.filter((s) => !(s.muscle in MUSCLE_TO_GROUP)).map((s) => s.muscle).join(','),
+  );
+
+  // 有氧和其他在人体图上**没有位置**，这不是遗漏。它必须恰好是这两个 ——
+  // 哪天不小心把某个肌群漏出映射表，这条会把它揪出来
+  const groupsOnFigure = new Set(
+    SHAPE_MUSCLE_KEYS.map((k) => MUSCLE_TO_GROUP[k]).filter((g): g is MuscleGroup => g !== null),
+  );
+  eq(
+    '图上没有位置的肌群恰好是有氧和其他',
+    MUSCLE_GROUPS.filter((g) => !groupsOnFigure.has(g)).join(','),
+    'cardio,other',
+  );
+  eq('不上色、只用来画轮廓的键', NEUTRAL_MUSCLE_KEYS.join(','), 'head,neck');
+
+  // 实测包围盒。上游组件写的是 viewBox="0 0 100 200"，而数据一直画到 y=220 ——
+  // 照抄那个值会把小腿最下面两截整个裁掉。这两条一起才说明问题：
+  // 第一条证明我们装得下，第二条证明「装得下」不是废话
+  let maxX = 0;
+  let maxY = 0;
+  for (const s of allShapes) {
+    for (const p of s.points) {
+      const n = p.split(' ').map(Number);
+      for (let i = 0; i < n.length; i += 2) {
+        if ((n[i] ?? 0) > maxX) maxX = n[i]!;
+        if ((n[i + 1] ?? 0) > maxY) maxY = n[i + 1]!;
+      }
+    }
+  }
+  check(
+    'viewBox 装得下所有坐标',
+    maxX <= BODY_VIEWBOX.width && maxY <= BODY_VIEWBOX.height,
+    `实测包围盒 ${maxX}×${maxY}，viewBox ${BODY_VIEWBOX.width}×${BODY_VIEWBOX.height}`,
+  );
+  check(
+    '上游那个 200 的高度确实装不下（否则上一条是空过）',
+    maxY > 200,
+    `实测最大 y=${maxY}，若 ≤ 200 则上一条测不出任何东西`,
+  );
+  check(
+    '每个 points 都是成对的数字',
+    allShapes.every((s) =>
+      s.points.every((p) => {
+        const n = p.split(' ').map(Number);
+        return n.length >= 6 && n.length % 2 === 0 && n.every((v) => Number.isFinite(v));
+      }),
+    ),
+    '存在点数不足、坐标个数为奇数或含 NaN 的多边形',
+  );
+
+  console.log('\n▸ 人体图：色阶');
+
+  eq('色阶五档', HEAT_RAMP.length, 5);
+  eq('色阶档位与 calc 的五个一致', HEAT_RAMP.map((s) => s.level).join(','), 'none,low,near,in,over');
+  eq('五档颜色互不相同', new Set(HEAT_RAMP.map((s) => s.color)).size, 5);
+  eq(
+    '查不到的档位回落到「未练到」而不是抛异常',
+    heatColorOf('没这个档位' as MuscleIntensityLevel),
+    HEAT_RAMP[0]!.color,
+  );
+  eq(
+    '每一档都有区间文案（图例和表格共用）',
+    HEAT_RAMP.every((s) => s.label.length > 0 && s.hint.length > 0),
+    true,
+  );
+
+  /** WCAG 相对亮度 */
+  const luminance = (hex: string): number => {
+    const n = Number.parseInt(hex.slice(1), 16);
+    const ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * (ch[0] ?? 0) + 0.7152 * (ch[1] ?? 0) + 0.0722 * (ch[2] ?? 0);
+  };
+  /** 相对 --surface 的对比度。图就画在卡片上，所以拿卡片底色当基准 */
+  const contrastOnCard = (hex: string): number => {
+    const a = luminance(hex);
+    const b = luminance('#16161d');
+    const [hi, lo] = a > b ? [a, b] : [b, a];
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  const ratios = HEAT_RAMP.map((s) => contrastOnCard(s.color));
+  // 顺序色阶的定义就是「颜色深浅能读作数值大小」。这四条都从色号现算，
+  // 改色号时它直接告诉你有没有把色阶改散
+  check(
+    '色阶亮度严格单调递增',
+    ratios.every((r, i) => i === 0 || r > (ratios[i - 1] ?? 0)),
+    ratios.map((r) => r.toFixed(2)).join(' → '),
+  );
+  check(
+    '四个着色档在卡片底色上都看得见（对比度 ≥ 3）',
+    ratios.slice(1).every((r) => r >= 3),
+    ratios.slice(1).map((r) => r.toFixed(2)).join(', '),
+  );
+  check(
+    '「未练到」刻意是低对比的（读作「这里没点亮」，不是另一档颜色）',
+    (ratios[0] ?? 0) < 1.5,
+    `实际 ${(ratios[0] ?? 0).toFixed(2)}`,
+  );
+  check(
+    '「不足」和「未练到」分得开（否则 1 组和 0 组看不出区别）',
+    (ratios[1] ?? 0) / (ratios[0] ?? 1) >= 2,
+    `${(ratios[0] ?? 0).toFixed(2)} → ${(ratios[1] ?? 0).toFixed(2)}`,
+  );
+
+  // 色阶里有两个停靠点钉着主题色。改了 --accent 却忘了改色阶，热力图上的
+  // 「达标」就会和按钮的蓝悄悄分家 —— 并排看才发现，而那时已经上线了
+  const css = readFileSync('src/styles/global.css', 'utf8');
+  const tokenOf = (name: string): string | undefined =>
+    css.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{3,8})`))?.[1];
+  eq('色阶的「接近达标」用的是主题色 --accent', heatColorOf('near'), tokenOf('accent'));
+  eq('色阶的「偏多」用的是 --gold', heatColorOf('over'), tokenOf('gold'));
+  eq('色阶的「未练到」用的是 --surface-3', heatColorOf('none'), tokenOf('surface-3'));
 
   console.log('\n▸ 身体数据');
   await upsertBodyMetric('2026-09-01', { weightKg: 70, bodyFatPct: 18 });

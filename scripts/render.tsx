@@ -1207,6 +1207,221 @@ async function main() {
     );
   });
 
+  console.log('\n▸ 人体图');
+  await step('人体图', async () => {
+    // 和「图表刻度」一样把组件直接挂到 root，不点进任何标签页：这里要验的是
+    // 组件在**特定数据**下的表现，而「25 组/周」这种量靠点界面造不出来。
+    // 直接挂还有一个好处 —— 这一节和「统计放在哪个标签页」的决定完全解耦。
+    const { BodyFigure } = await import('../src/components/BodyFigure');
+    const { muscleIntensity, muscleLoadWindow } = await import('../src/lib/calc');
+    const {
+      ANTERIOR_SHAPES,
+      HEAT_RAMP,
+      MUSCLE_TO_GROUP,
+      NEUTRAL_FILL,
+      NEUTRAL_MUSCLE_KEYS,
+      POSTERIOR_SHAPES,
+      heatColorOf,
+    } = await import('../src/components/bodyData');
+
+    // 窗口是一个 28 天（4 周整）的**绝对**区间。这里故意不挂当前时间：
+    // 「每周组数」是除以窗口长度的商，窗口跟着今天动的话期望值就得跟着算，
+    // 而「期望值也用被测代码算出来」的断言等于没测。
+    const from = new Date(2026, 7, 1);
+    const to = new Date(2026, 7, 29);
+    let seq = 0;
+    const mk = (exerciseId: string, day: number, weightKg = 60, isWarmup = false) => {
+      seq += 1;
+      const t = new Date(2026, 7, day, 19).getTime();
+      return {
+        id: `fig-set-${seq}`,
+        workoutExerciseId: `fig-we-${seq}`,
+        sessionId: 'fig-sess',
+        exerciseId,
+        setIndex: seq,
+        weightKg,
+        reps: 5,
+        isWarmup,
+        completedAt: t,
+        createdAt: t,
+        updatedAt: t,
+        deletedAt: null,
+      };
+    };
+    const many = (exerciseId: string, n: number, weightKg = 60) =>
+      Array.from({ length: n }, (_, i) => mk(exerciseId, 2 + (i % 26), weightKg));
+
+    // 兼练肌群给半组，和 calc 里的 SECONDARY_MUSCLE_WEIGHT 一致 ——
+    // 卧推那 12 组要额外给肩和手臂各加 6 组
+    const weights: Record<string, { muscle: string; weight: number }[]> = {
+      'fig-bench': [
+        { muscle: 'chest', weight: 1 },
+        { muscle: 'shoulders', weight: 0.5 },
+        { muscle: 'arms', weight: 0.5 },
+      ],
+      'fig-row': [{ muscle: 'back', weight: 1 }],
+      'fig-squat': [{ muscle: 'legs', weight: 1 }],
+      'fig-press': [{ muscle: 'shoulders', weight: 1 }],
+      'fig-run': [{ muscle: 'cardio', weight: 1 }],
+    };
+    const byExercise = (id: string) => weights[id];
+
+    const sets = [
+      ...many('fig-bench', 12),
+      ...many('fig-row', 40),
+      ...many('fig-squat', 100),
+      ...many('fig-press', 24),
+      ...many('fig-run', 8),
+      mk('fig-bench', 3, 40, true), // 热身组：一组都不该进统计
+    ];
+    const win = muscleLoadWindow(sets, from, to, byExercise);
+    const intensity = muscleIntensity(win);
+    const levelOf = (m: string): string => intensity.find((r) => r.muscle === m)?.level ?? '';
+
+    // 先钉住这一节依赖的数字。图是照着这些档位画的，档位错了图必然错
+    eq('窗口长度是 28 天', win.days, 28);
+    eq('换算成 4 周', win.weeks, 4);
+    eq('窗口内的原始组数（热身组不算）', win.setCount, 184);
+    eq('卧推 12 组 ÷ 4 周 = 3 组/周 → 不足', levelOf('chest'), 'low');
+    eq('背 40 组 ÷ 4 周 = 10 组/周 → 达标（下边界闭）', levelOf('back'), 'in');
+    eq('腿 100 组 ÷ 4 周 = 25 组/周 → 偏多', levelOf('legs'), 'over');
+    eq(
+      '肩 = 24 组 + 卧推 12 组的一半 = 30 组 ÷ 4 周 = 7.5 组/周 → 接近达标',
+      levelOf('shoulders'),
+      'near',
+    );
+    eq('臀部组数算出来是 30', win.byMuscle.find((r) => r.muscle === 'shoulders')?.sets, 30);
+    eq('没练过的臀是「未练到」', levelOf('glutes'), 'none');
+
+    // 现场取 DOM：每次 render 之后旧节点就作废了，缓存成变量会读到上一次的图。
+    // 只取**数据层**的多边形 —— 每张图下面还垫了一层同形状的底色层，
+    // 它是用来补上游数据里肌肉之间那些缝的，不参与配色
+    const polys = (): Element[] => [
+      ...rootEl.querySelectorAll('svg.bodyfig__svg g.bodyfig__data polygon'),
+    ];
+    const muscleOf = (p: Element) => p.getAttribute('data-muscle') ?? '';
+    const polysOf = (m: string) => polys().filter((p) => muscleOf(p) === m);
+    /** 某一肌肉/肌群实际用到的填充色。多于一种就说明它被画花了 */
+    const fillsOf = (m: string) => [
+      ...new Set(polysOf(m).map((p) => p.getAttribute('fill') ?? '')),
+    ];
+    const fillOf = (m: string) => fillsOf(m).join(',');
+
+    await render(createElement(BodyFigure, { intensity, setCount: win.setCount }));
+
+    const svgs = [...rootEl.querySelectorAll('svg.bodyfig__svg')];
+    eq('正面背面两张图都在', svgs.length, 2);
+    eq('两张图的 aria-label 是正面和背面', svgs.map((s) => s.getAttribute('aria-label')).join('/'), '正面/背面');
+    // 66 这个数是写死的，故意的：vendor 进来的几何数据哪天换了版本、条数变了，
+    // 得有人看一眼，而不是让断言跟着数据一起变（一起变就等于没断言）
+    eq('多边形一条不少', polys().length, 66);
+    eq(
+      '这个数就是几何数据里的总条数',
+      [...ANTERIOR_SHAPES, ...POSTERIOR_SHAPES].reduce((n, s) => n + s.points.length, 0),
+      66,
+    );
+
+    // 垫底层：形状和数据层一一对应，颜色全部一样。它存在的理由是上游数据在
+    // 肌肉之间留了缝（胸骨、脊柱、大腿之间），不垫底那些缝里露的是页面背景色 ——
+    // 图会看起来像被切成碎块的机甲
+    const basePolys = [...rootEl.querySelectorAll('svg.bodyfig__svg g.bodyfig__base polygon')];
+    eq('垫底层和数据层一样多', basePolys.length, polys().length);
+    eq(
+      '垫底层是一整块同色的身体底色',
+      [...new Set(basePolys.map((p) => p.getAttribute('fill') ?? ''))].join(','),
+      heatColorOf('none'),
+    );
+    eq('垫底层不带任何数据属性', basePolys.filter((p) => p.getAttribute('data-muscle') !== null).length, 0);
+
+    const bare = polys().filter((p) => muscleOf(p) === '');
+    check('每块多边形都带 data-muscle', bare.length === 0, `${bare.length} 块没有`);
+    const unknown = [...new Set(polys().map(muscleOf))].filter((m) => !(m in MUSCLE_TO_GROUP));
+    check('data-muscle 全是映射表认识的键', unknown.length === 0, unknown.join(','));
+
+    // 同一块肌肉会有左右两瓣（胸 2 条、大腿 6 条）。颜色由肌群决定而不是由多边形
+    // 决定，所以这两瓣不可能不一样 —— 这条断言守的就是那个机制
+    const split = [...new Set(polys().map(muscleOf))].filter((m) => fillsOf(m).length > 1);
+    check('同一块肌肉的多边形同色', split.length === 0, split.join(','));
+
+    eq('肩前束和肩后束同色（同属肩）', fillOf('front-deltoids'), fillOf('back-deltoids'));
+    eq('肩的颜色是「接近达标」那一档', fillOf('front-deltoids'), heatColorOf('near'));
+    eq('背的颜色是「达标」那一档', fillOf('upper-back'), heatColorOf('in'));
+    eq('腿的颜色是「偏多」那一档', fillOf('quadriceps'), heatColorOf('over'));
+    eq('胸的颜色是「不足」那一档', fillOf('chest'), heatColorOf('low'));
+
+    // 「没练到」最容易做错的样子是留白/透明 —— 那和「图没画出来」看起来一样
+    eq('没练过的臀用「未练到」色，不是留白', fillOf('gluteal'), heatColorOf('none'));
+    check('「未练到」也是个真的颜色值', heatColorOf('none').startsWith('#'), heatColorOf('none'));
+    check(
+      '「未练到」和「不足」分得出来（否则这一档白设了）',
+      heatColorOf('none') !== heatColorOf('low'),
+      `${heatColorOf('none')} vs ${heatColorOf('low')}`,
+    );
+
+    // 头颈不属于任何肌群，只用来把轮廓画全
+    eq(
+      '头颈用中性色，不参与统计',
+      [...new Set(NEUTRAL_MUSCLE_KEYS.map(fillOf))].join('/'),
+      NEUTRAL_FILL,
+    );
+
+    // 档位同时挂在 data-level 上，测试和后续排查都不必靠颜色反推
+    const levelAttrs = (m: string) => [...new Set(polysOf(m).map((p) => p.getAttribute('data-level') ?? ''))];
+    eq('臀的档位是 none', levelAttrs('gluteal').join(','), 'none');
+    eq('头的档位是 neutral', levelAttrs('head').join(','), 'neutral');
+
+    eq('图例五档各一行', rootEl.querySelectorAll('.bodyfig__legend-item').length, HEAT_RAMP.length);
+    const missingLegend = HEAT_RAMP.filter((s) => !has(s.label) || !has(s.hint));
+    check(
+      '图例把五档的名字和区间都写出来了',
+      missingLegend.length === 0,
+      missingLegend.map((s) => s.level).join(','),
+    );
+
+    // 有氧和其他**在人体图上没有位置**，必须在这行文字里出现。静默丢掉的话，
+    // 只跑跑步机的人整本记录会从统计里消失 —— 那是遗漏导致的谎话
+    check('有氧不上图，但必须出现在图下面', has('有氧'), text());
+    check('没练过的「其他」也在这一行里', /其他 0\.0 组\/周/.test(text()), text());
+    check('这一行标明了它不上图', has('不画在人体图上'));
+
+    // ② 表格是「色不是唯一线索」的完整通道，也是这张图唯一的交互面（图本身不可点：
+    //    148pt 宽的身体上最小的一块约 14×16pt，远低于 44pt 的触控标准）
+    await click('看表格');
+    const rows = [...rootEl.querySelectorAll('.bodyfig__table tbody tr')];
+    eq('表格九个肌群各一行', rows.length, 9);
+    eq('表头四列', rootEl.querySelectorAll('.bodyfig__table thead th').length, 4);
+    eq('点开表格后人体图收起来了', rootEl.querySelectorAll('svg.bodyfig__svg').length, 0);
+    const rowText = (label: string) =>
+      (rows.find((n) => (n.querySelector('td')?.textContent ?? '').startsWith(label))?.textContent ?? '')
+        .replace(/\s+/g, ' ');
+    check('表格里臀是「未练到」', rowText('臀').includes('未练到'), rowText('臀'));
+    check('表格里肩是「接近达标」', rowText('肩').includes('接近达标'), rowText('肩'));
+    check('表格里有氧标了「不上图」', rowText('有氧').includes('不上图'), rowText('有氧'));
+    check('表格解释了兼练按半组算', has('兼练肌群按半组计入'), text());
+    await click('看人体图');
+    eq('再点一次切回人体图', rootEl.querySelectorAll('svg.bodyfig__svg').length, 2);
+
+    // ③ 这段窗口一次都没练。全灰是**对的**，但不能只有全灰 ——
+    //    没有那句解释，用户看到一整张灰图只会以为功能坏了
+    const empty = muscleIntensity(muscleLoadWindow([], from, to, byExercise));
+    await render(createElement(BodyFigure, { intensity: empty, setCount: 0 }));
+    const bodyPolys = polys().filter((p) => !NEUTRAL_MUSCLE_KEYS.includes(muscleOf(p)));
+    eq('空窗口下身体上还剩 62 块', bodyPolys.length, 62);
+    eq(
+      '空窗口下每一块身体都是「未练到」色',
+      [...new Set(bodyPolys.map((p) => p.getAttribute('fill') ?? ''))].join(','),
+      heatColorOf('none'),
+    );
+    check('空窗口给了一句解释', has('这段时间没有训练记录'), text());
+
+    // ④ 只练自重：`weightKg` 全是 0，容量恒为 0。配色只由**组数**决定，
+    //    所以图照常着色 —— 「容量是 0」不该把人画成灰的，那是另一块内容的事
+    const bw = muscleIntensity(muscleLoadWindow(many('fig-row', 40, 0), from, to, byExercise));
+    await render(createElement(BodyFigure, { intensity: bw, setCount: 40 }));
+    eq('自重窗口的容量是 0', muscleLoadWindow(many('fig-row', 40, 0), from, to, byExercise).totalVolume, 0);
+    eq('容量为 0 也照样把背着色', fillOf('upper-back'), heatColorOf('in'));
+  });
+
   console.log('\n▸ 卸载');
   await act(async () => {
     root.unmount();
