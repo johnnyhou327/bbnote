@@ -83,7 +83,7 @@ function RestTimer({ endsAt, onDismiss }: { endsAt: number; onDismiss: () => voi
         }}
       >
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: 12, color: done ? 'var(--green)' : 'var(--text-dim)', fontWeight: 600 }}>
+          <div style={{ fontSize: 13.5, color: done ? 'var(--green)' : 'var(--text-dim)', fontWeight: 600 }}>
             {done ? '休息结束，可以下一组了' : '组间休息'}
           </div>
           <div
@@ -252,7 +252,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
       <>
         <Header title="训练" onBack={() => nav.back()} />
         <div className="screen">
-          <Empty icon="🔍" title="找不到这次训练" body="它可能已经被删除了" />
+          <Empty icon="search" title="找不到这次训练" body="它可能已经被删除了" />
         </div>
       </>
     );
@@ -284,7 +284,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
       <div className="screen">
         {(workoutExercises ?? []).length === 0 && (
           <Empty
-            icon="🏋️"
+            icon="barbell"
             title="还没有动作"
             body="添加今天要练的第一个动作"
             action={
@@ -355,7 +355,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
                     <span
                       style={{
                         width: 22,
-                        fontSize: 12,
+                        fontSize: 13.5,
                         color: 'var(--text-faint)',
                         fontVariantNumeric: 'tabular-nums',
                       }}
@@ -426,7 +426,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
         <div
           style={{
             marginTop: 16,
-            fontSize: 11,
+            fontSize: 12.5,
             color: 'var(--text-faint)',
             lineHeight: 1.6,
             textAlign: 'center',
@@ -459,7 +459,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
             color: '#1a1200',
             padding: '11px 18px',
             borderRadius: 999,
-            fontSize: 14,
+            fontSize: 15.5,
             fontWeight: 700,
             zIndex: 200,
             boxShadow: '0 8px 28px rgba(0,0,0,0.5)',

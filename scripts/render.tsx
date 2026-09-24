@@ -741,7 +741,7 @@ async function main() {
   console.log('\n▸ 设置页');
   await step('设置页', async () => {
     await clickTab('训练');
-    await click('⚙');
+    await clickAria('设置');
     check('进入设置页', has('备份'));
     check('未安装时提示加到主屏幕', has('添加到主屏幕'));
     check('显示备份状态', has('从未备份'));
@@ -1114,7 +1114,7 @@ async function main() {
     setNative(true);
     try {
       await clickTab('训练');
-      await click('⚙');
+      await clickAria('设置');
       await click('模型配置');
       check('进入了模型配置页', headerTitle() === '模型配置', `实际「${headerTitle()}」`);
       await clickExactButton('新建');

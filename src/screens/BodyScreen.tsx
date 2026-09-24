@@ -136,7 +136,7 @@ export function BodyScreen() {
       <div className="screen">
         {nothingAtAll && (
           <Empty
-            icon="⚖️"
+            icon="scale"
             title="还没有身体数据"
             body="每天固定时间称一次体重（建议早上空腹、上完厕所后），连续记录两周以上才看得出趋势"
             action={
@@ -152,7 +152,9 @@ export function BodyScreen() {
             {/* 最新数据放在最前面：进身体页第一眼要看到的就是「现在是多少」，
                 而不是先滚过趋势图和记录列表 */}
             <div className="section-label">最新数据</div>
-            <div className="card">
+            {/* 无框：这一格是纯数字，不画边界反而更像"一屏数据"而不是"一个盒子"。
+                保留 .card class，既有的 .screen .card 选择器不受影响 */}
+            <div className="card card--plain">
               <StatGrid>
                 <Stat
                   label="体重"
@@ -190,7 +192,7 @@ export function BodyScreen() {
               {!heightCm && (
                 <button
                   className="btn btn--ghost"
-                  style={{ marginTop: 12, fontSize: 13, minHeight: 40 }}
+                  style={{ marginTop: 12, fontSize: 14.5, minHeight: 40 }}
                   onClick={() => setAskHeight(true)}
                 >
                   设置身高以计算 BMI ›
@@ -248,7 +250,7 @@ export function BodyScreen() {
         {withWeight.length > 0 && (
           <>
             <div className="section-label">变化</div>
-            <div className="card">
+            <div className="card card--plain">
               <StatRow>
                 <Stat
                   label="近 7 天"
@@ -275,7 +277,7 @@ export function BodyScreen() {
                   marginTop: 12,
                   paddingTop: 10,
                   borderTop: '1px solid var(--border)',
-                  fontSize: 11,
+                  fontSize: 12.5,
                   color: 'var(--text-faint)',
                   lineHeight: 1.6,
                 }}
@@ -297,7 +299,7 @@ export function BodyScreen() {
                 <div className="card__title">每日体重与 7 日平均</div>
                 <button
                   className="btn btn--ghost"
-                  style={{ minHeight: 30, fontSize: 12, padding: '0 8px' }}
+                  style={{ minHeight: 30, fontSize: 13.5, padding: '0 8px' }}
                   onClick={() => setShowTable((v) => !v)}
                 >
                   {showTable ? '看图表' : '看表格'}
@@ -306,9 +308,9 @@ export function BodyScreen() {
 
               {showTable ? (
                 <div style={{ maxHeight: 260, overflowY: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14.5 }}>
                     <thead>
-                      <tr style={{ color: 'var(--text-faint)', fontSize: 11, textAlign: 'left' }}>
+                      <tr style={{ color: 'var(--text-faint)', fontSize: 12.5, textAlign: 'left' }}>
                         <th style={{ padding: '6px 0', fontWeight: 500 }}>日期</th>
                         <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'right' }}>
                           体重 (kg)
@@ -374,7 +376,7 @@ export function BodyScreen() {
                     <div className="row__title num">
                       {m.weightKg ? `${m.weightKg.toFixed(1)} kg` : '—'}
                       {m.bodyFatPct ? (
-                        <span style={{ color: 'var(--text-dim)', fontSize: 13, marginLeft: 8 }}>
+                        <span style={{ color: 'var(--text-dim)', fontSize: 14.5, marginLeft: 8 }}>
                           体脂 {m.bodyFatPct.toFixed(1)}%
                         </span>
                       ) : null}
@@ -465,7 +467,7 @@ function HeightPrompt({ onClose, onSave }: { onClose: () => void; onSave: (cm: n
         />
         <span className="field__suffix">cm</span>
       </div>
-      <div style={{ marginTop: 14, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+      <div style={{ marginTop: 14, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
         身高只用于计算 BMI，存在设置里，不需要每次记录都填。
       </div>
     </Sheet>

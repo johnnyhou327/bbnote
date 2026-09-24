@@ -6,5 +6,9 @@ dev-dist/
 .smoke/
 .render/
 
+# 开发时用来对照的参考截图（第三方 App 的界面）。只供本地看着做，
+# 不是应用资源，没有理由进仓库
+resources/
+
 .DS_Store
 *.local

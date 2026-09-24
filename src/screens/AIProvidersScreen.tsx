@@ -7,6 +7,7 @@ import {
   type AIProviderInput,
 } from '../db/repo';
 import { LLM_PROTOCOL_LABEL, type AIProvider, type LLMProtocol } from '../db/types';
+import { AppIcon } from '../components/icons';
 import { ChipGroup, ConfirmSheet, Empty, Header, Sheet } from '../components/ui';
 import { useAIProviders } from '../hooks/useData';
 import { useNav } from '../nav';
@@ -124,14 +125,14 @@ export function AIProvidersScreen() {
 
         {err && (
           <div className="banner banner--warn">
-            <span>⚠️</span>
+            <AppIcon name="warning" size={22} />
             <div className="banner__body">{err}</div>
           </div>
         )}
 
         {providers !== undefined && list.length === 0 && (
           <Empty
-            icon="🔌"
+            icon="plug"
             title="还没有配置模型"
             body="至少要有一份可用的配置，助手才能开始聊天。填地址、Key 和模型名三样就行，也可以从常见服务商里选一个预设。"
             action={
@@ -180,7 +181,7 @@ export function AIProvidersScreen() {
           </div>
         )}
 
-        <div style={{ marginTop: 14, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.7 }}>
+        <div style={{ marginTop: 14, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.7 }}>
           可以存多份配置（比如一份线上的、一份本机 Ollama 的），随时切换。聊天用的是标着「启用中」的那一份，
           历史会话不会因为换了配置而丢。
         </div>
@@ -347,19 +348,19 @@ function ProviderSheet({
       >
         {result && (
           <div className={`banner ${result.ok ? 'banner--accent' : 'banner--warn'}`}>
-            <span>{result.ok ? '✅' : '⚠️'}</span>
+            <AppIcon name={result.ok ? 'check' : 'warning'} size={22} />
             <div className="banner__body">{result.detail}</div>
           </div>
         )}
         {err && (
           <div className="banner banner--warn">
-            <span>⚠️</span>
+            <AppIcon name="warning" size={22} />
             <div className="banner__body">{err}</div>
           </div>
         )}
 
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 8 }}>服务商</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>服务商</div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {PROVIDER_PRESETS.map((p) => (
               <button
@@ -367,7 +368,7 @@ function ProviderSheet({
                 className="btn"
                 style={{
                   minHeight: 40,
-                  fontSize: 13,
+                  fontSize: 14.5,
                   padding: '0 12px',
                   background: 'var(--surface-2)',
                   borderColor: 'var(--border)',
@@ -378,13 +379,13 @@ function ProviderSheet({
               </button>
             ))}
           </div>
-          <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+          <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
             选一个只是帮你填好下面几栏，填完照样能改。
           </div>
         </div>
 
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>名称</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>名称</div>
           <input
             className="input"
             value={draft.label}
@@ -404,7 +405,7 @@ function ProviderSheet({
         />
 
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>接口地址</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>接口地址</div>
           <input
             className="input"
             value={draft.baseUrl}
@@ -419,7 +420,7 @@ function ProviderSheet({
             <div
               style={{
                 marginTop: 6,
-                fontSize: 11,
+                fontSize: 12.5,
                 color: 'var(--text-faint)',
                 lineHeight: 1.6,
                 wordBreak: 'break-all',
@@ -433,7 +434,7 @@ function ProviderSheet({
         </div>
 
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>模型名</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>模型名</div>
           <input
             className="input"
             value={draft.model}
@@ -444,13 +445,13 @@ function ProviderSheet({
             autoCapitalize="none"
             spellCheck={false}
           />
-          <div style={{ marginTop: 6, fontSize: 11, color: 'var(--text-faint)' }}>
+          <div style={{ marginTop: 6, fontSize: 12.5, color: 'var(--text-faint)' }}>
             以服务商文档为准 —— 模型名更新很快，填错了会报 404。
           </div>
         </div>
 
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>API Key</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>API Key</div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <input
               className="input"
@@ -475,7 +476,7 @@ function ProviderSheet({
         </div>
 
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
             最大回复长度
           </div>
           <input
@@ -486,7 +487,7 @@ function ProviderSheet({
             onChange={(e) => patch({ maxTokens: e.target.value })}
             placeholder="2048"
           />
-          <div style={{ marginTop: 6, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+          <div style={{ marginTop: 6, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
             Anthropic 协议必填，留空按 2048 算。OpenAI 兼容协议留空就是干脆不发这个字段，
             可以绕开「推理模型只认 max_completion_tokens」那类兼容问题。
           </div>
@@ -494,7 +495,7 @@ function ProviderSheet({
 
         {blockedUrl && (
           <div className="banner banner--warn">
-            <span>⚠️</span>
+            <AppIcon name="warning" size={22} />
             <div className="banner__body">
               {isNative()
                 ? 'iOS 默认不允许发出明文 http 请求。局域网内的地址已经放行，公网的 http 地址连不上 —— 请改用 https。'
@@ -503,7 +504,7 @@ function ProviderSheet({
           </div>
         )}
 
-        <div style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.7 }}>
+        <div style={{ fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.7 }}>
           API Key 只保存在这台设备上，
           <span style={{ color: 'var(--text-dim)' }}>不会写进备份文件</span>
           ，换手机后需要重新填写。密钥以明文存在

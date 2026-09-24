@@ -228,7 +228,7 @@ function DayForm({
         <span className="field__suffix">cm</span>
       </div>
 
-      <div style={{ marginTop: 4, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+      <div style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
         身高存在设置里，只需要填一次，用来算 BMI。
       </div>
 
@@ -240,7 +240,7 @@ function DayForm({
               marginBottom: 12,
               paddingTop: 12,
               borderTop: '1px solid var(--border)',
-              fontSize: 12,
+              fontSize: 13.5,
               color: 'var(--text-faint)',
             }}
           >
@@ -248,7 +248,7 @@ function DayForm({
           </div>
           {types.map((type) => (
             <div key={type.id} style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 6 }}>
+              <div style={{ fontSize: 13.5, color: 'var(--text-dim)', marginBottom: 6 }}>
                 {type.label}
                 {type.unit && (
                   <span style={{ color: 'var(--text-faint)', marginLeft: 5 }}>{type.unit}</span>
@@ -263,7 +263,7 @@ function DayForm({
                       {multi && (
                         <div
                           style={{
-                            fontSize: 11,
+                            fontSize: 12.5,
                             color: 'var(--text-faint)',
                             marginBottom: 4,
                           }}

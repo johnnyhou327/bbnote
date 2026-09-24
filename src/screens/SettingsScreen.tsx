@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { exportBackup, importBackup, updateSettings } from '../db/repo';
+import { AppIcon } from '../components/icons';
 import type { BackupFile } from '../db/types';
 import { ConfirmSheet, Header } from '../components/ui';
 import { useSettings } from '../hooks/useData';
@@ -160,7 +161,7 @@ export function SettingsScreen() {
             已经装在主屏幕上的 app 会叫用户去「添加到主屏幕」。 */}
         {!native && !standalone && (
           <div className="banner banner--warn">
-            <span style={{ fontSize: 17 }}>📲</span>
+            <AppIcon name="phone" size={22} />
             <div className="banner__body">
               <div className="banner__title">请先添加到主屏幕</div>
               现在是在 Safari 标签页里运行。Safari 会清除 7 天未访问的网站数据，
@@ -171,7 +172,7 @@ export function SettingsScreen() {
 
         {message && (
           <div className={`banner banner--${message.tone === 'ok' ? 'accent' : 'warn'}`}>
-            <span>{message.tone === 'ok' ? '✓' : '⚠️'}</span>
+            <AppIcon name={message.tone === 'ok' ? 'check' : 'warning'} size={22} />
             <div className="banner__body">{message.text}</div>
             <button className="btn btn--ghost" onClick={() => setMessage(null)}>
               好
@@ -199,7 +200,7 @@ export function SettingsScreen() {
           <div className="field">
             <div className="field__label">
               默认组间休息
-              <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 2 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginTop: 2 }}>
                 记录一组后自动开始倒计时
               </div>
             </div>
@@ -229,14 +230,14 @@ export function SettingsScreen() {
             <span className="row__chevron">›</span>
           </button>
         </div>
-        <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.7 }}>
+        <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.7 }}>
           聊天时会把你要发送的数据直接发给这里填的服务商。除此外本应用不发任何请求，
           也不会在后台自动联网。API Key 不进备份文件。
         </div>
 
         <div className="section-label">备份</div>
         <div className="card">
-          <div style={{ fontSize: 13, lineHeight: 1.65, color: 'var(--text-dim)' }}>
+          <div style={{ fontSize: 14.5, lineHeight: 1.65, color: 'var(--text-dim)' }}>
             数据只存在这台手机上，没有上传到任何服务器。
             开启 AI 助手后，你选择发送的数据会直接发给模型服务商。
             {/* 这条备份提醒在两种平台下成立的理由不同：网页版是怕 Safari 清数据，
@@ -287,7 +288,7 @@ export function SettingsScreen() {
             }}
           />
 
-          <div style={{ marginTop: 12, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+          <div style={{ marginTop: 12, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
             导入是「合并」不是「覆盖」：同一份记录以更新时间较新的为准，
             所以导入旧备份不会把你手机上更新的数据抹掉。
           </div>

@@ -96,7 +96,7 @@ export function SetupScreen() {
       <div className="screen">
         {picked.length === 0 ? (
           <Empty
-            icon="🏋️"
+            icon="barbell"
             title="今天练什么？"
             body="选好动作再开始。计时从点「开始训练」那一刻起算，挑动作的时间不算进去。"
             action={
@@ -137,7 +137,7 @@ export function SetupScreen() {
                   aria-label={`移除 ${e.name}`}
                   onClick={() => setPickedIds((ids) => ids.filter((x) => x !== e.id))}
                 >
-                  <span style={{ fontSize: 13, color: 'var(--text-faint)', width: 16 }}>{i + 1}</span>
+                  <span style={{ fontSize: 14.5, color: 'var(--text-faint)', width: 16 }}>{i + 1}</span>
                   <div className="row__main">
                     <div className="row__title">{e.name}</div>
                     <div className="row__sub">{EQUIPMENT_LABEL[e.equipment]}</div>

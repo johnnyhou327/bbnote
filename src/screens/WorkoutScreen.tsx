@@ -1,6 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
 import { Header, Stat, StatRow } from '../components/ui';
+import { AppIcon } from '../components/icons';
 import { useActiveSession, useSettings, useThisWeekSets } from '../hooks/useData';
 import { useNow } from '../hooks/useNow';
 import { useNav } from '../nav';
@@ -42,7 +43,7 @@ export function WorkoutScreen() {
             aria-label="设置"
             style={{ minHeight: 36, padding: '0 10px', fontSize: 17 }}
           >
-            ⚙
+            <AppIcon name="settings" size={20} />
           </button>
         }
       />
@@ -50,7 +51,7 @@ export function WorkoutScreen() {
       <div className="screen">
         {needBackup && (
           <div className="banner banner--warn">
-            <span style={{ fontSize: 17 }}>⚠️</span>
+            <AppIcon name="warning" size={22} />
             <div className="banner__body">
               <div className="banner__title">
                 {settings?.lastBackupAt ? '该备份了' : '还没有备份过'}
@@ -96,7 +97,7 @@ export function WorkoutScreen() {
         )}
 
         <div className="section-label">本周</div>
-        <div className="card">
+        <div className="card card--plain">
           <StatRow>
             <Stat label="训练天数" value={distinctDays} unit="天" />
             <Stat label="总组数" value={working.length} unit="组" />
@@ -112,7 +113,7 @@ export function WorkoutScreen() {
                 marginTop: 12,
                 paddingTop: 10,
                 borderTop: '1px solid var(--border)',
-                fontSize: 11,
+                fontSize: 12.5,
                 color: 'var(--text-faint)',
                 lineHeight: 1.5,
               }}
@@ -130,7 +131,7 @@ export function WorkoutScreen() {
             style={{ width: '100%', textAlign: 'left' }}
             onClick={() => nav.push({ name: 'exercises' })}
           >
-            <span style={{ fontSize: 18 }}>📋</span>
+            <AppIcon name="list" size={22} />
             <div className="row__main">
               <div className="row__title">动作库</div>
               <div className="row__sub">添加、编辑、归档你的训练动作</div>
@@ -142,7 +143,7 @@ export function WorkoutScreen() {
             style={{ width: '100%', textAlign: 'left' }}
             onClick={() => nav.switchTab('progress')}
           >
-            <span style={{ fontSize: 18 }}>📈</span>
+            <AppIcon name="trend" size={22} />
             <div className="row__main">
               <div className="row__title">进步</div>
               <div className="row__sub">个人纪录与训练容量趋势</div>

@@ -33,7 +33,7 @@ function Stepper({
 
   return (
     <div style={{ marginBottom: 16 }}>
-      <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>
+      <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
         {label}
         {suffix ? ` (${suffix})` : ''}
       </div>
@@ -173,7 +173,7 @@ export function SetEditor({
         />
       )}
 
-      <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>
+      <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
         RIR 剩余次数（可选）
       </div>
       <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
@@ -194,7 +194,7 @@ export function SetEditor({
           </button>
         ))}
       </div>
-      <div style={{ fontSize: 11, color: 'var(--text-faint)', marginBottom: 16, lineHeight: 1.5 }}>
+      <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginBottom: 16, lineHeight: 1.5 }}>
         这组做完还剩几次力。0 表示力竭。留 1–3 次是增肌的常见练法，长期力竭会拖累恢复。
       </div>
 

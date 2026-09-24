@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ConfirmSheet, Empty, Header, Sheet } from '../components/ui';
+import { AppIcon } from '../components/icons';
 import {
   createAIThread,
   deleteAIThread,
@@ -76,7 +77,7 @@ export function AIThreadsScreen() {
       <div className="screen">
         {providers === undefined ? null : active === undefined ? (
           <Empty
-            icon="🔌"
+            icon="plug"
             title="还没有配置模型"
             body="助手需要一个可以调用的模型。填地址、Key 和模型名三样就能开始，也可以从常见服务商里选一个预设。"
             action={
@@ -90,7 +91,7 @@ export function AIThreadsScreen() {
           />
         ) : threads === undefined ? null : threads.length === 0 ? (
           <Empty
-            icon="💬"
+            icon="chat"
             title="开始聊点什么"
             body={`每次提问都会自动带上最近 8 周的训练与身体数据，发给「${active.label}」。可以从下面这些问起。`}
             action={
@@ -139,13 +140,13 @@ export function AIThreadsScreen() {
         )}
 
         {active !== undefined && (
-          <div style={{ marginTop: 14, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.7 }}>
+          <div style={{ marginTop: 14, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.7 }}>
             {/* 句号收在按钮前面。写成「去 [模型配置] 。」的话，按钮两侧的间隙会把句号
                 推到离前一个字很远的地方，看起来像「模型配置 。」 */}
             用的是「{active.label}」（{active.model}）。想换一个模型，去
             <button
               className="btn btn--ghost"
-              style={{ minHeight: 28, fontSize: 12, padding: '0 6px', margin: 0 }}
+              style={{ minHeight: 28, fontSize: 13.5, padding: '0 6px', margin: 0 }}
               onClick={() => nav.push({ name: 'ai-providers' })}
             >
               模型配置
@@ -278,7 +279,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
                 {m.id === lastId && chat.canRetry && (
                   <button
                     className="btn btn--ghost"
-                    style={{ minHeight: 30, fontSize: 12, padding: '0 10px' }}
+                    style={{ minHeight: 30, fontSize: 13.5, padding: '0 10px' }}
                     onClick={() =>
                       void chat.retry().catch((err) => console.warn('AI 重试失败', err))
                     }
@@ -313,14 +314,14 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
       {chat.error && (
         <div className="banner banner--warn" style={{ margin: '0 12px 8px' }}>
-          <span>⚠️</span>
+          <AppIcon name="warning" size={22} />
           <div className="banner__body">{chat.error}</div>
         </div>
       )}
 
       {active === undefined && (
         <div className="banner banner--warn" style={{ margin: '0 12px 8px' }}>
-          <span>⚠️</span>
+          <AppIcon name="warning" size={22} />
           <div className="banner__body">
             还没有可用的模型配置，先去设置里加一份。
           </div>
@@ -383,7 +384,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
       {ctxOpen && (
         <Sheet title="本次会发送的内容" onClose={() => setCtxOpen(false)}>
-          <div style={{ fontSize: 12, color: 'var(--text-dim)', lineHeight: 1.7 }}>
+          <div style={{ fontSize: 13.5, color: 'var(--text-dim)', lineHeight: 1.7 }}>
             {active ? (
               <>
                 发给「{active.label}」· {LLM_PROTOCOL_LABEL[active.protocol]} · {active.model}
@@ -414,7 +415,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           }
         >
           <div style={{ marginBottom: 8 }}>
-            <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>
+            <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
               会话名称
             </div>
             <input

@@ -65,7 +65,7 @@ export function BarChart({
     return (
       <div
         ref={ref}
-        style={{ height, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-faint)', fontSize: 13 }}
+        style={{ height, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-faint)', fontSize: 14.5 }}
       >
         还没有数据
       </div>
@@ -98,7 +98,7 @@ export function BarChart({
               textAnchor="end"
               dominantBaseline="middle"
               fill={CHART.inkMuted}
-              fontSize={10}
+              fontSize={11.5}
               style={{ fontVariantNumeric: 'tabular-nums' }}
             >
               {fmtK(t)}
@@ -145,18 +145,18 @@ export function BarChart({
             y={sy(maxValue) - 6}
             textAnchor="middle"
             fill="var(--text)"
-            fontSize={10}
+            fontSize={11.5}
             fontWeight={650}
           >
             {fmtK(maxValue)}
           </text>
         )}
 
-        <text x={PAD.left} y={height - 6} fill={CHART.inkMuted} fontSize={10}>
+        <text x={PAD.left} y={height - 6} fill={CHART.inkMuted} fontSize={11.5}>
           {bars[0]?.label}
         </text>
         {bars.length > 1 && (
-          <text x={PAD.left + plotW} y={height - 6} textAnchor="end" fill={CHART.inkMuted} fontSize={10}>
+          <text x={PAD.left + plotW} y={height - 6} textAnchor="end" fill={CHART.inkMuted} fontSize={11.5}>
             {lastBar?.label}
           </text>
         )}
@@ -168,7 +168,7 @@ export function BarChart({
             textAnchor="middle"
             dominantBaseline="middle"
             fill={CHART.inkMuted}
-            fontSize={12}
+            fontSize={13.5}
           >
             这段时间没有可统计的容量
           </text>
@@ -185,7 +185,7 @@ export function BarChart({
             border: '1px solid var(--border-strong)',
             borderRadius: 8,
             padding: '6px 9px',
-            fontSize: 11,
+            fontSize: 12.5,
             lineHeight: 1.5,
             pointerEvents: 'none',
             boxShadow: '0 6px 20px rgba(0,0,0,0.45)',

@@ -135,7 +135,7 @@ export function GoalsScreen() {
       <div className="screen">
         {active.length === 0 && (
           <Empty
-            icon="🎯"
+            icon="target"
             title="还没有目标"
             body="设一个具体、可衡量的目标，比如「3 个月内深蹲最大重量到 140kg」。目标越具体，越容易判断现在的做法对不对。"
             action={
@@ -169,7 +169,7 @@ export function GoalsScreen() {
                     {daysLeft > 0 ? `还剩 ${daysLeft} 天` : daysLeft === 0 ? '今天到期' : `已超期 ${-daysLeft} 天`}
                   </div>
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--text-faint)', whiteSpace: 'nowrap' }}>
+                <div style={{ fontSize: 12.5, color: 'var(--text-faint)', whiteSpace: 'nowrap' }}>
                   {fromDateStr(goal.targetDate).getMonth() + 1}/
                   {fromDateStr(goal.targetDate).getDate()}
                 </div>
@@ -184,10 +184,10 @@ export function GoalsScreen() {
                     >
                       {progress ? roundTo(progress.current, 1) : '—'}
                     </span>
-                    <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>
+                    <span style={{ fontSize: 13.5, color: 'var(--text-faint)' }}>
                       {GOAL_METRIC_UNIT[goal.metric]}
                     </span>
-                    <span style={{ fontSize: 12, color: 'var(--text-dim)', marginLeft: 4 }}>
+                    <span style={{ fontSize: 13.5, color: 'var(--text-dim)', marginLeft: 4 }}>
                       → {goal.targetValue}
                       {GOAL_METRIC_UNIT[goal.metric]}
                     </span>
@@ -227,7 +227,7 @@ export function GoalsScreen() {
                 <div
                   style={{
                     marginTop: 8,
-                    fontSize: 12,
+                    fontSize: 13.5,
                     color: progress?.achieved ? 'var(--green)' : 'var(--text-dim)',
                     display: 'flex',
                     justifyContent: 'space-between',
@@ -435,7 +435,7 @@ function GoalEditor({
       }
     >
       <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>目标名称</div>
+        <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>目标名称</div>
         <input
           className="input"
           value={title}
@@ -447,7 +447,7 @@ function GoalEditor({
 
       {!initial && (
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 8 }}>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>
             衡量指标
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -458,7 +458,7 @@ function GoalEditor({
                 onClick={() => setMetric(m)}
                 style={{
                   minHeight: 40,
-                  fontSize: 13,
+                  fontSize: 14.5,
                   padding: '0 12px',
                   background: metric === m ? 'var(--accent)' : 'var(--surface-2)',
                   borderColor: metric === m ? 'var(--accent)' : 'var(--border)',
@@ -473,7 +473,7 @@ function GoalEditor({
 
       {needsExercise && (
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>选择动作</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>选择动作</div>
           <select
             className="input"
             value={exerciseId}
@@ -504,7 +504,7 @@ function GoalEditor({
 
       <div style={{ display: 'flex', gap: 10, marginBottom: 16 }}>
         <div style={{ flex: 1 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>开始</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>开始</div>
           <input
             className="input"
             type="date"
@@ -514,7 +514,7 @@ function GoalEditor({
           />
         </div>
         <div style={{ flex: 1 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>截止</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>截止</div>
           <input
             className="input"
             type="date"
@@ -526,7 +526,7 @@ function GoalEditor({
       </div>
 
       <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 8 }}>方向</div>
+        <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>方向</div>
         <div style={{ display: 'flex', gap: 6 }}>
           {(['increase', 'decrease'] as const).map((d) => (
             <button
@@ -551,7 +551,7 @@ function GoalEditor({
           padding: 12,
           background: 'var(--surface-2)',
           borderRadius: 'var(--radius-sm)',
-          fontSize: 12,
+          fontSize: 13.5,
           lineHeight: 1.6,
           color: 'var(--text-dim)',
         }}
@@ -579,7 +579,7 @@ function GoalEditor({
 
       {initial && (
         <div style={{ marginTop: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 8 }}>状态</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>状态</div>
           <div style={{ display: 'flex', gap: 6 }}>
             {(
               [
@@ -595,7 +595,7 @@ function GoalEditor({
                 style={{
                   flex: 1,
                   minHeight: 44,
-                  fontSize: 13,
+                  fontSize: 14.5,
                   background: initial.status === s ? 'var(--accent)' : 'var(--surface-2)',
                   borderColor: initial.status === s ? 'var(--accent)' : 'var(--border)',
                 }}

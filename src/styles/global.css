@@ -4,7 +4,10 @@
   --surface: #16161d;
   --surface-2: #1e1e27;
   --surface-3: #26262f;
-  --border: #2b2b36;
+  /* 描边比 --surface 只高一档：卡片边界要"若隐若现"。
+     原来的 #2b2b36 把每张卡片框成清晰的方盒，一屏四五个叠下来
+     就是那种一眼可辨的「AI 生成仪表盘」 */
+  --border: #23232d;
   --border-strong: #3a3a47;
 
   --text: #f2f2f5;
@@ -22,9 +25,10 @@
   --red: #ff5c5c;
   --red-dim: #3d1a1a;
 
-  --radius: 14px;
+  /* 圆角整体收敛一档。全屏统一的大圆角是"AI 味"的招牌之一 */
+  --radius: 12px;
   --radius-sm: 10px;
-  --radius-lg: 20px;
+  --radius-lg: 18px;
 
   /* 安全区：iPhone 刘海与底部横条。缺了这两个，内容会被挡住 */
   --safe-top: env(safe-area-inset-top, 0px);
@@ -153,7 +157,7 @@ select {
    放它们折行的话，顶栏会撑成两行高，右侧的操作按钮则被挤到只剩一个字宽，
    「删除」会竖着排成「删/除」。iOS 导航栏的惯例是省略号，这里照做 */
 .header__title {
-  font-size: 20px;
+  font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.02em;
   overflow: hidden;
@@ -162,7 +166,7 @@ select {
 }
 
 .header__sub {
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--text-dim);
   margin-top: 2px;
   overflow: hidden;
@@ -199,7 +203,7 @@ select {
   justify-content: center;
   gap: 2px;
   color: var(--text-faint);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 500;
   transition: color 0.15s ease;
   position: relative;
@@ -210,7 +214,7 @@ select {
 }
 
 .tabbar__icon {
-  font-size: 19px;
+  font-size: 21px;
   line-height: 1;
 }
 
@@ -231,6 +235,23 @@ select {
   overflow: hidden;
 }
 
+/* 无框卡：只用来分组，不画边界。
+   一屏里如果每一段都套一个等宽圆角盒子，页面就成了一列并排的容器，
+   没有轻重、没有呼吸 —— 这是"AI 味"最大的来源。数字组（体重/体脂/
+   本周组数这类）用这个，把卡片留给真正需要边界的东西：可点的行列表
+   和图表。刻意保留 .card 这个 class，让既有的 .screen .card 选择器
+   和语义不变 */
+.card--plain {
+  background: none;
+  border: none;
+  /* 只留 section-label 那 4px 内缩，让标题和它下面的数字左边缘对齐 */
+  padding: 0 4px;
+}
+
+.card--plain + .card--plain {
+  margin-top: 18px;
+}
+
 .card__head {
   display: flex;
   align-items: baseline;
@@ -240,23 +261,23 @@ select {
 }
 
 .card__title {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 650;
   letter-spacing: -0.01em;
 }
 
 .card__hint {
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--text-dim);
 }
 
+/* 分组小标题。中文没有大小写，uppercase 是空转；而 0.06em 的字距
+   加在汉字之间显得机械 —— 两个都去掉 */
 .section-label {
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text-faint);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  margin: 20px 4px 8px;
+  margin: 22px 4px 8px;
 }
 
 .section-label:first-child {
@@ -273,7 +294,7 @@ select {
   min-height: 44px;
   padding: 0 16px;
   border-radius: var(--radius-sm);
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -349,9 +370,11 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11px;
+  padding: 3px 7px;
+  /* 不是胶囊。999px 在只有 20px 高的徽标上等于全圆角，
+     而"什么东西都是药丸形"正是最扎眼的 AI 味 */
+  border-radius: 6px;
+  font-size: 12px;
   font-weight: 600;
   background: var(--surface-3);
   color: var(--text-dim);
@@ -385,21 +408,24 @@ select {
   color: var(--text-dim);
 }
 
+/* 手绘线条图标，不是 emoji。emoji 由系统字体渲染，颜色和线宽都控制不了，
+   在暗色界面上是一块彩色的异物 —— 和标签栏里那套线条图标也接不上 */
 .empty__icon {
-  font-size: 34px;
-  margin-bottom: 10px;
-  opacity: 0.55;
+  display: flex;
+  justify-content: center;
+  color: var(--text-faint);
+  margin-bottom: 12px;
 }
 
 .empty__title {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   color: var(--text);
   margin-bottom: 6px;
 }
 
 .empty__body {
-  font-size: 13px;
+  font-size: 15px;
   line-height: 1.55;
 }
 
@@ -411,7 +437,7 @@ select {
   padding: 12px 14px;
   border-radius: var(--radius);
   margin-bottom: 12px;
-  font-size: 13px;
+  font-size: 15px;
   line-height: 1.45;
 }
 
@@ -458,7 +484,7 @@ select {
 }
 
 .row__title {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 550;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -466,7 +492,7 @@ select {
 }
 
 .row__sub {
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--text-dim);
   margin-top: 3px;
   overflow: hidden;
@@ -475,7 +501,7 @@ select {
 }
 
 .row__value {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -483,7 +509,7 @@ select {
 
 .row__chevron {
   color: var(--text-faint);
-  font-size: 13px;
+  font-size: 15px;
 }
 
 /* ── 表单 ──────────────────────────────────────────────── */
@@ -501,11 +527,11 @@ select {
 
 .field__label {
   flex: 1;
-  font-size: 15px;
+  font-size: 16px;
 }
 
 .field__suffix {
-  font-size: 13px;
+  font-size: 15px;
   color: var(--text-faint);
 }
 
@@ -574,7 +600,7 @@ select {
 }
 
 .sheet__title {
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 650;
 }
 
@@ -615,7 +641,7 @@ select {
   padding: 10px 13px;
   border-radius: var(--radius);
   background: var(--surface-2);
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.62;
   /* 模型回复里的换行原样保留。不渲染 Markdown 是有意的：
      既不引依赖，也不给自己开一个 XSS 面 */
@@ -636,7 +662,7 @@ select {
 .chat__caret {
   display: inline-block;
   width: 7px;
-  height: 15px;
+  height: 16px;
   margin-left: 3px;
   vertical-align: -2px;
   border-radius: 2px;
@@ -655,21 +681,21 @@ select {
   align-items: center;
   gap: 8px;
   padding: 0 2px;
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--text-faint);
 }
 
 .chat__intro {
   padding: 24px 8px;
   text-align: center;
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.7;
   color: var(--text-faint);
 }
 
 .chat__hint {
   padding: 0 12px 8px;
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.7;
   color: var(--text-faint);
 }
@@ -705,7 +731,7 @@ select {
   overflow-y: auto;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.7;
   color: var(--text-dim);
   white-space: pre-wrap;

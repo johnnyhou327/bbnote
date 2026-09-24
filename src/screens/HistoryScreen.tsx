@@ -60,7 +60,7 @@ export function HistoryScreen() {
       <div className="screen">
         {summaries && summaries.length === 0 && (
           <Empty
-            icon="📓"
+            icon="notebook"
             title="还没有训练记录"
             body="到「训练」标签页开始第一次训练，这里就会有你全部的记录"
           />
@@ -129,7 +129,7 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
       <>
         <Header title="训练详情" onBack={() => nav.back()} />
         <div className="screen">
-          <Empty icon="🔍" title="找不到这次训练" body="它可能已经被删除了" />
+          <Empty icon="search" title="找不到这次训练" body="它可能已经被删除了" />
         </div>
       </>
     );
@@ -190,9 +190,9 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
                   style={{ width: '100%', textAlign: 'left', paddingLeft: 0, paddingRight: 0 }}
                   onClick={() => setEditing(s)}
                 >
-                  <span style={{ width: 22, fontSize: 12, color: 'var(--text-faint)' }}>{i + 1}</span>
+                  <span style={{ width: 22, fontSize: 13.5, color: 'var(--text-faint)' }}>{i + 1}</span>
                   <div className="row__main">
-                    <div className="num" style={{ fontSize: 15, fontWeight: 600 }}>
+                    <div className="num" style={{ fontSize: 16, fontWeight: 600 }}>
                       {s.weightKg > 0 ? `${s.weightKg}kg × ${s.reps}` : `${s.reps} 次`}
                       {s.durationSec ? ` · ${s.durationSec}秒` : ''}
                     </div>
@@ -210,7 +210,7 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
                   marginTop: 8,
                   borderTop: '1px solid var(--border)',
                   borderRadius: 0,
-                  fontSize: 13,
+                  fontSize: 14.5,
                   minHeight: 40,
                 }}
                 onClick={() => void removeWorkoutExercise(we.id)}
@@ -226,7 +226,7 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
             <div className="card__hint" style={{ marginBottom: 6 }}>
               备注
             </div>
-            <div style={{ fontSize: 14, lineHeight: 1.6 }}>{session.notes}</div>
+            <div style={{ fontSize: 15.5, lineHeight: 1.6 }}>{session.notes}</div>
           </div>
         )}
 

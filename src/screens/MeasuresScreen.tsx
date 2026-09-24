@@ -15,6 +15,7 @@ import {
   type MeasureType,
 } from '../db/types';
 import { ChipGroup, ConfirmSheet, Empty, Header, Sheet, Stat, StatRow } from '../components/ui';
+import { AppIcon } from '../components/icons';
 import { Legend, LineChart, type LineSeries } from '../components/charts/LineChart';
 import { seriesColor } from '../components/charts/chartUtils';
 import { BodyDaySheet, componentLabel } from '../components/BodyDaySheet';
@@ -121,7 +122,7 @@ export function MeasureTypesScreen() {
           className="btn btn--ghost"
           style={{
             minHeight: 36,
-            fontSize: 13,
+            fontSize: 14.5,
             padding: '0 10px',
             flexShrink: 0,
             color: type.isTracked ? 'var(--accent)' : 'var(--text-faint)',
@@ -152,7 +153,7 @@ export function MeasureTypesScreen() {
         }
       />
       <div className="screen">
-        <div style={{ fontSize: 12, color: 'var(--text-dim)', lineHeight: 1.7, padding: '0 2px' }}>
+        <div style={{ fontSize: 13.5, color: 'var(--text-dim)', lineHeight: 1.7, padding: '0 2px' }}>
           点「＋ 每日」把指标放进每天的记录弹层，之后记身体数据时顺手就能填。
           只是偶尔看一眼的，不加也不影响在这里查历史。
         </div>
@@ -227,7 +228,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
       <>
         <Header title="指标" onBack={() => nav.back()} />
         <div className="screen">
-          <Empty icon="🔍" title="找不到这个指标" body="它可能已经被删除了" />
+          <Empty icon="search" title="找不到这个指标" body="它可能已经被删除了" />
         </div>
       </>
     );
@@ -273,7 +274,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
 
         {history.length === 0 ? (
           <Empty
-            icon="📈"
+            icon="trend"
             title="还没有记录"
             body={
               type.isTracked
@@ -316,7 +317,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
                   marginTop: 12,
                   paddingTop: 10,
                   borderTop: '1px solid var(--border)',
-                  fontSize: 11,
+                  fontSize: 12.5,
                   color: 'var(--text-faint)',
                 }}
               >
@@ -330,7 +331,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
                 <div className="card__title">{multi ? '各分项变化' : `${type.label}变化`}</div>
                 <button
                   className="btn btn--ghost"
-                  style={{ minHeight: 30, fontSize: 12, padding: '0 8px' }}
+                  style={{ minHeight: 30, fontSize: 13.5, padding: '0 8px' }}
                   onClick={() => setShowTable((v) => !v)}
                 >
                   {showTable ? '看图表' : '看表格'}
@@ -339,9 +340,9 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
 
               {showTable ? (
                 <div style={{ maxHeight: 260, overflowY: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14.5 }}>
                     <thead>
-                      <tr style={{ color: 'var(--text-faint)', fontSize: 11 }}>
+                      <tr style={{ color: 'var(--text-faint)', fontSize: 12.5 }}>
                         <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'left' }}>日期</th>
                         {type.components.map((c) => (
                           <th
@@ -432,7 +433,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
               <div
                 style={{
                   marginTop: 10,
-                  fontSize: 11,
+                  fontSize: 12.5,
                   color: 'var(--text-faint)',
                   lineHeight: 1.6,
                 }}
@@ -468,7 +469,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
 
         {deleteError && (
           <div className="banner banner--warn" style={{ marginTop: 12 }}>
-            <span>⚠️</span>
+            <AppIcon name="warning" size={22} />
             <div className="banner__body">{deleteError}</div>
           </div>
         )}
@@ -571,7 +572,7 @@ function MeasureTypeEditor({
       }
     >
       <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>指标名称</div>
+        <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>指标名称</div>
         <input
           className="input"
           value={label}
@@ -583,7 +584,7 @@ function MeasureTypeEditor({
       </div>
 
       <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>单位</div>
+        <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>单位</div>
         <input
           className="input"
           value={unit}
@@ -604,7 +605,7 @@ function MeasureTypeEditor({
 
       {editing ? (
         <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 8 }}>分项名称</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>分项名称</div>
           {initial!.components.map((c, i) => (
             <div key={c.key} style={{ marginBottom: 10 }}>
               <input
@@ -622,7 +623,7 @@ function MeasureTypeEditor({
               />
             </div>
           ))}
-          <div style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+          <div style={{ fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
             分项的数量不能改 —— 改少了，已经记下的数值会没有归属。需要另一种分法就新建一个指标。
           </div>
         </div>
@@ -643,7 +644,7 @@ function MeasureTypeEditor({
             <div style={{ marginBottom: 16 }}>
               {Array.from({ length: count }, (_, i) => (
                 <div key={i} style={{ marginBottom: 10 }}>
-                  <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 4 }}>
+                  <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 4 }}>
                     第 {i + 1} 项
                   </div>
                   <input
@@ -675,7 +676,7 @@ function MeasureTypeEditor({
       />
 
       {!editing && (
-        <div style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+        <div style={{ fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
           新建的指标默认不进每日记录。存好之后在列表里点「＋ 每日」把它加进去，
           它就会出现在每天的记录弹层里。
         </div>

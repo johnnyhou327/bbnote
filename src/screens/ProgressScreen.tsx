@@ -80,7 +80,7 @@ export function ProgressScreen() {
     <>
       <Header title="进步" sub={`最近 ${WEEKS} 周`} />
       <div className="screen">
-        <div className="card">
+        <div className="card card--plain">
           <StatRow>
             <Stat label="本周组数" value={thisWeek?.setCount ?? 0} unit="组" />
             <Stat
@@ -111,7 +111,7 @@ export function ProgressScreen() {
             <div className="card__title">每周总容量</div>
             <button
               className="btn btn--ghost"
-              style={{ minHeight: 30, fontSize: 12, padding: '0 8px' }}
+              style={{ minHeight: 30, fontSize: 13.5, padding: '0 8px' }}
               onClick={() => setShowVolumeTable((v) => !v)}
             >
               {showVolumeTable ? '看图表' : '看表格'}
@@ -120,9 +120,9 @@ export function ProgressScreen() {
 
           {showVolumeTable ? (
             <div style={{ maxHeight: 280, overflowY: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14.5 }}>
                 <thead>
-                  <tr style={{ color: 'var(--text-faint)', fontSize: 11, textAlign: 'left' }}>
+                  <tr style={{ color: 'var(--text-faint)', fontSize: 12.5, textAlign: 'left' }}>
                     <th style={{ padding: '6px 0', fontWeight: 500 }}>周起始</th>
                     <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'right' }}>组数</th>
                     <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'right' }}>容量</th>
@@ -156,7 +156,7 @@ export function ProgressScreen() {
           <div
             style={{
               marginTop: 10,
-              fontSize: 11,
+              fontSize: 12.5,
               color: 'var(--text-faint)',
               lineHeight: 1.6,
             }}
@@ -178,7 +178,7 @@ export function ProgressScreen() {
                       style={{
                         display: 'flex',
                         justifyContent: 'space-between',
-                        fontSize: 13,
+                        fontSize: 14.5,
                         marginBottom: 4,
                       }}
                     >
@@ -207,7 +207,7 @@ export function ProgressScreen() {
                   </div>
                 );
               })}
-              <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 12, lineHeight: 1.6 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginTop: 12, lineHeight: 1.6 }}>
                 组数是跨动作可比的指标。每个部位每周 10–20 组对多数人是有效的增肌区间，
                 低于 10 组进步会慢，长期高于 20 组恢复会跟不上。
               </div>
@@ -218,7 +218,7 @@ export function ProgressScreen() {
         <div className="section-label">个人纪录</div>
         {records.length === 0 ? (
           <Empty
-            icon="🏆"
+            icon="trophy"
             title="还没有个人纪录"
             body="记录几次负重组，这里会自动算出每个动作的最大重量和估算 1RM"
           />
@@ -241,9 +241,9 @@ export function ProgressScreen() {
                 <div style={{ textAlign: 'right' }}>
                   <div className="num" style={{ fontWeight: 700, fontSize: 16 }}>
                     {r.rec.maxWeight}
-                    <span style={{ fontSize: 11, color: 'var(--text-faint)', marginLeft: 2 }}>kg</span>
+                    <span style={{ fontSize: 12.5, color: 'var(--text-faint)', marginLeft: 2 }}>kg</span>
                   </div>
-                  <div style={{ fontSize: 10, color: 'var(--gold)' }}>最大重量</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--gold)' }}>最大重量</div>
                 </div>
               </button>
             ))}

@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
+import { AppIcon } from '../components/icons';
 import {
   createExercise,
   deleteExercise,
@@ -193,7 +194,7 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
       <>
         <Header title="动作" onBack={() => nav.back()} />
         <div className="screen">
-          <Empty icon="🔍" title="找不到这个动作" body="它可能已经被删除了" />
+          <Empty icon="search" title="找不到这个动作" body="它可能已经被删除了" />
         </div>
       </>
     );
@@ -224,7 +225,7 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
         )}
 
         {setCount === 0 ? (
-          <Empty icon="📊" title="还没有训练记录" body="练过这个动作之后，这里会显示力量进展曲线" />
+          <Empty icon="chart" title="还没有训练记录" body="练过这个动作之后，这里会显示力量进展曲线" />
         ) : (
           <>
             <div className="card">
@@ -243,7 +244,7 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
                     marginTop: 12,
                     paddingTop: 10,
                     borderTop: '1px solid var(--border)',
-                    fontSize: 11,
+                    fontSize: 12.5,
                     color: 'var(--text-faint)',
                   }}
                 >
@@ -261,7 +262,7 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
                     <div className="card__title">力量趋势</div>
                     <button
                       className="btn btn--ghost"
-                      style={{ minHeight: 30, fontSize: 12, padding: '0 8px' }}
+                      style={{ minHeight: 30, fontSize: 13.5, padding: '0 8px' }}
                       onClick={() => setShowTable((v) => !v)}
                     >
                       {showTable ? '看图表' : '看表格'}
@@ -270,9 +271,9 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
 
                   {showTable ? (
                     <div style={{ maxHeight: 260, overflowY: 'auto' }}>
-                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14.5 }}>
                         <thead>
-                          <tr style={{ color: 'var(--text-faint)', fontSize: 11, textAlign: 'left' }}>
+                          <tr style={{ color: 'var(--text-faint)', fontSize: 12.5, textAlign: 'left' }}>
                             <th style={{ padding: '6px 0', fontWeight: 500 }}>日期</th>
                             <th style={{ padding: '6px 0', fontWeight: 500, textAlign: 'right' }}>
                               重量 × 次数
@@ -314,7 +315,7 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
                       <div
                         style={{
                           marginTop: 10,
-                          fontSize: 11,
+                          fontSize: 12.5,
                           color: 'var(--text-faint)',
                           lineHeight: 1.6,
                         }}
@@ -339,7 +340,7 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
                       </div>
                       <div className="num" style={{ fontWeight: 650 }}>
                         {b.weight}
-                        <span style={{ fontSize: 11, color: 'var(--text-faint)', marginLeft: 2 }}>
+                        <span style={{ fontSize: 12.5, color: 'var(--text-faint)', marginLeft: 2 }}>
                           kg
                         </span>
                       </div>
@@ -367,7 +368,7 @@ export function ExerciseDetailScreen({ exerciseId }: { exerciseId: ID }) {
 
         {deleteError && (
           <div className="banner banner--warn" style={{ marginTop: 12 }}>
-            <span>⚠️</span>
+            <AppIcon name="warning" size={22} />
             <div className="banner__body">{deleteError}</div>
           </div>
         )}
@@ -434,7 +435,7 @@ function ExerciseEditor({
       }
     >
       <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6 }}>动作名称</div>
+        <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>动作名称</div>
         <input
           className="input"
           value={name}
@@ -466,7 +467,7 @@ function ExerciseEditor({
         labels={METRIC_TYPE_LABEL}
       />
 
-      <div style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+      <div style={{ fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
         记录方式决定每次记一组时要填什么。引体向上、俯卧撑这类自重动作选「仅次数」，
         平板支撑选「仅时间」，多数负重动作保持默认的「重量 × 次数」。
       </div>

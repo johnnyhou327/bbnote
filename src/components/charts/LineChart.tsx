@@ -93,7 +93,7 @@ export function LineChart({
           alignItems: 'center',
           justifyContent: 'center',
           color: 'var(--text-faint)',
-          fontSize: 13,
+          fontSize: 14.5,
         }}
       >
         {emptyHint}
@@ -133,7 +133,7 @@ export function LineChart({
               textAnchor="end"
               dominantBaseline="middle"
               fill={CHART.inkMuted}
-              fontSize={10}
+              fontSize={11.5}
               style={{ fontVariantNumeric: 'tabular-nums' }}
             >
               {fmtTick(t)}
@@ -150,13 +150,13 @@ export function LineChart({
             y={height - 6}
             textAnchor="middle"
             fill={CHART.inkMuted}
-            fontSize={10}
+            fontSize={11.5}
           >
             {formatX(xMin)}
           </text>
         ) : (
           <>
-            <text x={PAD.left} y={height - 6} fill={CHART.inkMuted} fontSize={10}>
+            <text x={PAD.left} y={height - 6} fill={CHART.inkMuted} fontSize={11.5}>
               {formatX(xMin)}
             </text>
             <text
@@ -164,7 +164,7 @@ export function LineChart({
               y={height - 6}
               textAnchor="end"
               fill={CHART.inkMuted}
-              fontSize={10}
+              fontSize={11.5}
             >
               {formatX(xMax)}
             </text>
@@ -229,7 +229,7 @@ export function LineChart({
                 y={above ? y - 7 : y + 15}
                 textAnchor="end"
                 fill="var(--text)"
-                fontSize={11}
+                fontSize={12.5}
                 fontWeight={650}
                 style={{ fontVariantNumeric: 'tabular-nums' }}
               >
@@ -291,7 +291,7 @@ export function LineChart({
             border: '1px solid var(--border-strong)',
             borderRadius: 8,
             padding: '6px 9px',
-            fontSize: 11,
+            fontSize: 12.5,
             lineHeight: 1.5,
             pointerEvents: 'none',
             whiteSpace: 'nowrap',
@@ -332,7 +332,7 @@ export function Legend({ items }: { items: { color: string; label: string }[] })
       {items.map((it) => (
         <span
           key={it.label}
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-dim)' }}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--text-dim)' }}
         >
           <span
             style={{

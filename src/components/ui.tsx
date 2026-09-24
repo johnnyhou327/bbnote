@@ -1,4 +1,5 @@
 import { useEffect, type ReactNode } from 'react';
+import { AppIcon, type IconName } from './icons';
 
 export function Header({
   title,
@@ -19,7 +20,7 @@ export function Header({
       <div className="header__title">
         {title}
         {onTitleTap && (
-          <span style={{ fontSize: 13, color: 'var(--text-faint)', marginLeft: 5 }}>✎</span>
+          <span style={{ fontSize: 14.5, color: 'var(--text-faint)', marginLeft: 5 }}>✎</span>
         )}
       </div>
       {sub && <div className="header__sub">{sub}</div>}
@@ -64,14 +65,17 @@ export function Empty({
   body,
   action,
 }: {
-  icon: string;
+  /** 取 icons.tsx 里的名字，不是 emoji —— 见那个文件的头注释 */
+  icon: IconName;
   title: string;
   body?: string;
   action?: ReactNode;
 }) {
   return (
     <div className="empty">
-      <div className="empty__icon">{icon}</div>
+      <div className="empty__icon">
+        <AppIcon name={icon} size={40} />
+      </div>
       <div className="empty__title">{title}</div>
       {body && <div className="empty__body">{body}</div>}
       {action && <div style={{ marginTop: 16 }}>{action}</div>}
@@ -155,7 +159,7 @@ export function ConfirmSheet({
 }) {
   return (
     <Sheet title={title} onClose={onClose}>
-      <p style={{ margin: '0 0 18px', lineHeight: 1.6, color: 'var(--text-dim)', fontSize: 14 }}>
+      <p style={{ margin: '0 0 18px', lineHeight: 1.6, color: 'var(--text-dim)', fontSize: 15.5 }}>
         {message}
       </p>
       <div className="btn-row">
@@ -202,19 +206,19 @@ export function Stat({
             : 'var(--text)';
   return (
     <div style={{ flex: 1, minWidth: 0 }}>
-      <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 4 }}>{label}</div>
+      <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 4 }}>{label}</div>
       <div
         className="num"
-        style={{ fontSize: 21, fontWeight: 700, color, letterSpacing: '-0.02em' }}
+        style={{ fontSize: 23, fontWeight: 700, color, letterSpacing: '-0.02em' }}
       >
         {value === null || value === undefined || value === '' ? '—' : value}
         {unit && value !== null && value !== undefined && value !== '' && (
-          <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-faint)', marginLeft: 3 }}>
+          <span style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-faint)', marginLeft: 3 }}>
             {unit}
           </span>
         )}
       </div>
-      {hint && <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 3 }}>{hint}</div>}
+      {hint && <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginTop: 3 }}>{hint}</div>}
     </div>
   );
 }
@@ -261,7 +265,7 @@ export function ChipGroup<T extends string | number>({
 }) {
   return (
     <div style={{ marginBottom: 16 }}>
-      <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 8 }}>{label}</div>
+      <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>{label}</div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         {options.map((o) => (
           <button
@@ -271,7 +275,7 @@ export function ChipGroup<T extends string | number>({
             aria-pressed={value === o}
             style={{
               minHeight: 40,
-              fontSize: 13,
+              fontSize: 14.5,
               padding: '0 12px',
               background: value === o ? 'var(--accent)' : 'var(--surface-2)',
               borderColor: value === o ? 'var(--accent)' : 'var(--border)',
@@ -282,7 +286,7 @@ export function ChipGroup<T extends string | number>({
         ))}
       </div>
       {hint && (
-        <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+        <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
           {hint}
         </div>
       )}
