@@ -21,6 +21,19 @@ function fmtDate(ts: number): string {
 }
 
 /**
+ * 体重记录默认只列最近 7 条。
+ *
+ * 每天称一次的话这就是一周，够回答「我最近有没有在记、记成什么样」；而「有没有在变」
+ * 是上面那张图和「变化」那两格的事，列表不是趋势的载体。全列出来的话，记满一年
+ * 就是 365 行，把页面底下拖成一条没有信息量的长尾巴 —— 真要翻旧账的人点一下
+ * 「全部 N 条」就是了。
+ *
+ * 按**条数**卡，不按「最近 7 天」：隔三差五才称一次的人，按天数会剩下一两行、
+ * 甚至一行都不剩，而这一段的任务恰恰是「我最近记下了什么」。
+ */
+const RECENT_RECORDS = 7;
+
+/**
  * 某一项最近一个有值的记录，连同那天的日期。
  *
  * 刻意**不**取「最新那条记录」：体脂不是每次称重都测，取整条的话，
@@ -52,6 +65,7 @@ export function BodyScreen() {
   const [sheetDate, setSheetDate] = useState<DateStr | null>(null);
   const [showTable, setShowTable] = useState(false);
   const [askHeight, setAskHeight] = useState(false);
+  const [showAllRecords, setShowAllRecords] = useState(false);
 
   const withWeight = useMemo(
     () => (metrics ?? []).filter((m) => typeof m.weightKg === 'number' && (m.weightKg ?? 0) > 0),
@@ -64,6 +78,10 @@ export function BodyScreen() {
   );
 
   const trend = useMemo(() => weightTrend(metrics ?? []), [metrics]);
+
+  // 记录列表：新的在前。默认只画最近 RECENT_RECORDS 条，其余的等「全部 N 条」
+  const records = useMemo(() => [...(metrics ?? [])].reverse(), [metrics]);
+  const shownRecords = showAllRecords ? records : records.slice(0, RECENT_RECORDS);
 
   const series = useMemo((): LineSeries[] => {
     if (withWeight.length === 0) return [];
@@ -362,9 +380,25 @@ export function BodyScreen() {
               )}
             </div>
 
-            <div className="section-label">体重记录</div>
+            {/* 展开/收起放在小标题这一行，不放列表末尾：展开之后列表会长出几百行，
+                按钮留在末尾的话，想收起来得先滚到底，而这一趟滚动本身没有信息 */}
+            <div
+              className="section-label"
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
+            >
+              <span>体重记录</span>
+              {records.length > RECENT_RECORDS && (
+                <button
+                  className="btn btn--ghost"
+                  style={{ minHeight: 28, fontSize: 13.5, padding: '0 6px' }}
+                  onClick={() => setShowAllRecords((v) => !v)}
+                >
+                  {showAllRecords ? '只显示最近 7 条' : `全部 ${records.length} 条`}
+                </button>
+              )}
+            </div>
             <div className="card card--flush">
-              {[...(metrics ?? [])].reverse().map((m) => (
+              {shownRecords.map((m) => (
                 <button
                   key={m.id}
                   className="row row--tap"

@@ -487,6 +487,11 @@ async function main() {
   await upsertBodyMetric('2026-09-01', { weightKg: 70, bodyFatPct: 18 });
   await upsertBodyMetric('2026-09-10', { weightKg: 70.6, bodyFatPct: 17.5 });
   await upsertBodyMetric('2026-09-20', { weightKg: 71.2, bodyFatPct: 17 });
+  // 再多 8 天，凑过 7 条这条线 —— 「体重记录」默认折叠的断言需要真的超过 7 条，
+  // 否则「只显示最近 7 条」那条断言在任何实现下都会通过，等于没测
+  for (let i = 1; i <= 8; i++) {
+    await upsertBodyMetric(`2026-08-0${i}`, { weightKg: 72 + i * 0.1, bodyFatPct: 18.5 });
+  }
   await createGoal({
     title: '增重到 73kg', metric: 'weight', exerciseId: null,
     startValue: 70, targetValue: 73,
@@ -795,6 +800,30 @@ async function main() {
     check('折线图渲染了矢量图元', rootEl.querySelectorAll('.screen svg path').length > 0);
     await click('看表格');
     check('表格视图可切换', has('体脂'), `实际：${text().slice(0, 140)}`);
+
+    // 体重记录默认只列最近 7 条。记满一年就是 365 行，把页面底下拖成一条
+    // 没有信息量的长尾巴 —— 而这一段的任务只是「我最近记下了什么」
+    const recordRows = (): string[] =>
+      [...rootEl.querySelectorAll('[aria-label$="的身体数据"]')].map(
+        (n) => n.getAttribute('aria-label') ?? '',
+      );
+    const metricCount = (await listBodyMetrics()).length;
+    check(`夹具里有超过 7 条体重记录（${metricCount} 条）`, metricCount > 7);
+    check('默认只列最近 7 条', recordRows().length === 7, `实际 ${recordRows().length} 行`);
+    check(
+      '折叠时更早的记录根本不渲染',
+      !recordRows().some((l) => l.includes('2026-08-01')),
+      recordRows().join(' | '),
+    );
+    await clickExactButton(`全部 ${metricCount} 条`);
+    check(
+      '展开后全部都在',
+      recordRows().length === metricCount,
+      `实际 ${recordRows().length} 行`,
+    );
+    check('展开后给出了收起入口', has('只显示最近 7 条'));
+    await clickExactButton('只显示最近 7 条');
+    check('收起后回到 7 条', recordRows().length === 7, `实际 ${recordRows().length} 行`);
   });
 
   console.log('\n▸ 身体指标：每日记录弹层');
