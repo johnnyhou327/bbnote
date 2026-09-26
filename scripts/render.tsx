@@ -657,14 +657,26 @@ async function main() {
     check('组数标了不含热身', has('不含热身'));
     check('容量标了自重不计', has('自重动作不计'));
 
-    // 人体图这一版砍掉了（用户看过截图后定：本版先不做，下个版本再说）。
-    // 留这条断言是为了让「图又长回来了」这件事有人看得见 —— 否则下次有人
-    // 顺手挂上去，测试全绿，而这一版本来是不带它的
-    check(
-      '统计页没有人图（本版推后，只出表格）',
-      rootEl.querySelectorAll('.screen svg.bodyfig__svg').length === 0,
+    // 人体图这一版挂上来了。上一版这里断言的是「统计页没有人图」——
+    // 那时图被推到下个版本，留着反向断言好让「图又长回来了」这件事有人看得见。
+    // 现在反过来钉住它，免得哪天又被顺手摘掉而测试全绿
+    eq(
+      '统计页有正面背面两张人体图',
+      rootEl.querySelectorAll('.screen svg.bodyfig__svg').length,
+      2,
     );
     check('训练部位有表格', rootEl.querySelector('table.bodyfig__table') !== null);
+    // 图和表是同一份数据的两个通道，**同时在**：图只有组数这一个维度，
+    // 容量和占比只有表里有。做成「点一下看图、再点一下看表」的话，
+    // 想同时对照就得来回点，而这两件事本来就是一起看的
+    check(
+      '图上有图例（色阶不靠猜）',
+      rootEl.querySelectorAll('.screen .bodyfig__legend-item').length > 0,
+    );
+    eq('没有「看表格」开关', rootEl.querySelectorAll('.bodyfig__toggle').length, 0);
+    // 组件自带过一张 9 行的表。两张同内容、同顺序的表并排，用户得对着两张表
+    // 找同一个部位 —— 这一条守的就是「别再长回第二张」
+    eq('整页只有一张部位表', rootEl.querySelectorAll('table.bodyfig__table').length, 1);
 
     const allRows = [...rootEl.querySelectorAll('table.bodyfig__table tbody tr')];
     const bodyRows = allRows.filter((r) => !r.classList.contains('bodyfig__table-total'));
@@ -1818,26 +1830,26 @@ async function main() {
 
     // 有氧和其他**在人体图上没有位置**，必须在这行文字里出现。静默丢掉的话，
     // 只跑跑步机的人整本记录会从统计里消失 —— 那是遗漏导致的谎话
+    const offLine = (): string => rootEl.querySelector('.bodyfig__off')?.textContent ?? '';
     check('有氧不上图，但必须出现在图下面', has('有氧'), text());
-    check('没练过的「其他」也在这一行里', /其他 0\.0 组\/周/.test(text()), text());
+    check('这一行连着组数一起给', /有氧 2\.0 组\/周/.test(offLine()), offLine());
     check('这一行标明了它不上图', has('不画在人体图上'));
+    // 反过来：0 组的不列。列一行「其他 0.0 组/周」等于什么都没说，
+    // 而窗口空的时候它还会紧跟图里那句「这段时间没有训练记录」再讲一遍
+    check('没练过的「其他」不占这一行', !/其他/.test(offLine()), offLine());
 
-    // ② 表格是「色不是唯一线索」的完整通道，也是这张图唯一的交互面（图本身不可点：
-    //    148pt 宽的身体上最小的一块约 14×16pt，远低于 44pt 的触控标准）
-    await click('看表格');
-    const rows = [...rootEl.querySelectorAll('.bodyfig__table tbody tr')];
-    eq('表格九个肌群各一行', rows.length, 9);
-    eq('表头四列', rootEl.querySelectorAll('.bodyfig__table thead th').length, 4);
-    eq('点开表格后人体图收起来了', rootEl.querySelectorAll('svg.bodyfig__svg').length, 0);
-    const rowText = (label: string) =>
-      (rows.find((n) => (n.querySelector('td')?.textContent ?? '').startsWith(label))?.textContent ?? '')
-        .replace(/\s+/g, ' ');
-    check('表格里臀是「未练到」', rowText('臀').includes('未练到'), rowText('臀'));
-    check('表格里肩是「接近达标」', rowText('肩').includes('接近达标'), rowText('肩'));
-    check('表格里有氧标了「不上图」', rowText('有氧').includes('不上图'), rowText('有氧'));
-    check('表格解释了兼练按半组算', has('兼练肌群按半组计入'), text());
-    await click('看人体图');
-    eq('再点一次切回人体图', rootEl.querySelectorAll('svg.bodyfig__svg').length, 2);
+    // ② 组件自己不带表格、也没有「看表格」开关。表回到了统计页里、就在图下面，
+    //    而且比这里原来那张多两列（容量、占比）—— 表是图的补充而不是替代，
+    //    所以不该做成切换，也不该再有一份同内容的表。
+    //    「色不是唯一线索」由图例 + 统计页那张表一起满足
+    eq('组件自己不带表格', rootEl.querySelectorAll('.bodyfig__table').length, 0);
+    eq('没有「看表格」开关', rootEl.querySelectorAll('.bodyfig__toggle').length, 0);
+    eq(
+      '图例始终在场（不跟表格二选一）',
+      rootEl.querySelectorAll('.bodyfig__legend-item').length,
+      HEAT_RAMP.length,
+    );
+    eq('两张图也始终在场', rootEl.querySelectorAll('svg.bodyfig__svg').length, 2);
 
     // ③ 这段窗口一次都没练。全灰是**对的**，但不能只有全灰 ——
     //    没有那句解释，用户看到一整张灰图只会以为功能坏了
@@ -1851,6 +1863,7 @@ async function main() {
       heatColorOf('none'),
     );
     check('空窗口给了一句解释', has('这段时间没有训练记录'), text());
+    check('空窗口下「不画在人体图上」那行整行消失', offLine() === '', offLine());
 
     // ④ 只练自重：`weightKg` 全是 0，容量恒为 0。配色只由**组数**决定，
     //    所以图照常着色 —— 「容量是 0」不该把人画成灰的，那是另一块内容的事

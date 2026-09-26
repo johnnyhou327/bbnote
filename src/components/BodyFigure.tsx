@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { MUSCLE_GROUP_LABEL } from '../db/types';
 import type { MuscleIntensity } from '../lib/calc';
 import {
@@ -17,16 +16,19 @@ import {
 /**
  * 各部位训练热力图：正面 + 背面两张人体图，每块肌肉按「每周组数」着色。
  *
- * ## 当前没有被任何页面挂载
+ * 挂在「历史 → 统计」里，图下面紧跟一张 9 行的表。
  *
- * 用户看过截图后决定**本版先不上人体图，留到下个版本**。统计页现在用一张
- * 纯文字表回答同一个问题（部位 / 每周组数 / 容量 / 占比）。
+ * ## 组件自己不带表格，也没有「看表格」的开关
  *
- * 所以这个文件 + `bodyData.ts` 是**有意的留存**，不是忘了删的死代码：
- * 几何数据和映射是这次改版里最难补的部分，删掉下个版本要重来一遍。
- * 没有任何页面 import 它们，因此不会进打包产物，也不花运行时的钱 ——
- * 渲染套件里那一节直接拿 props 挂载它，和统计页长什么样无关，
- * 图哪天回来，那一节断言原样有效。
+ * 组件原先自带一张表和一个切换按钮。现在那张表回到了统计页里，就在图下面
+ * 一张卡上 —— 因为**图答不了的两个问题（容量、占比）只有表里才有**，
+ * 也就是说表不是图的另一种画法，是它的补充。做成切换的话，用户想知道
+ * 「胸红了，到底练了多少」还得先点一下；而且切换的另一头必然是第二张
+ * 几乎同内容的表（同样的 9 行、同样的顺序，对着两张表找同一个部位，
+ * 正是上一个版本删掉的那类重复）。
+ *
+ * 于是「色不是唯一线索」由三件一起满足：图例给色阶的含义、表格给每个部位的
+ * 档位文字、每块多边形还有 `<title>`。图本身仍然不可点。
  *
  * ## 关键机制：颜色由**肌群**决定，不由多边形决定
  *
@@ -46,14 +48,10 @@ import {
  *
  * ## 图上没有位置的肌群必须另说
  *
- * 有氧和其他画不出来。它们**必须**在图下面那行文字里出现：只跑跑步机的人
- * 整本记录从「训练统计」里消失，那是遗漏导致的谎话，比一个不精确的数字更糟。
+ * 有氧和其他画不出来。窗口内真有组数的，**必须**在图下面那行文字里出现：
+ * 只跑跑步机的人整本记录从「训练统计」里消失，那是遗漏导致的谎话，比一个
+ * 不精确的数字更糟。0 组的不列 —— 理由写在 `offFigure` 那儿。
  */
-
-/** 加权组数。整数就不带小数点 —— 「12 组」比「12.0 组」干净 */
-function setsText(n: number): string {
-  return Number.isInteger(n) ? String(n) : n.toFixed(1);
-}
 
 /**
  * 垫底层的颜色，就是「未练到」那一档。
@@ -166,7 +164,6 @@ export function BodyFigure({
   /** 窗口内的原始组数。0 表示这段时间真的一次都没练 —— 要给出解释 */
   setCount: number;
 }) {
-  const [showTable, setShowTable] = useState(false);
   const byMuscle = new Map(intensity.map((row) => [row.muscle, row]));
 
   /** 肌肉键 → 它所属肌群的统计行。查不到 = 头颈这种不参与统计的部分 */
@@ -189,53 +186,19 @@ export function BodyFigure({
 
   const levelOf = (key: MuscleKey): string => rowOf(key)?.level ?? 'neutral';
 
-  /** 画不进人体图的肌群（有氧、其他） */
-  const offFigure = intensity.filter((row) => !GROUPS_ON_FIGURE.includes(row.muscle));
-
-  if (showTable) {
-    return (
-      <div className="bodyfig">
-        <button className="btn btn--ghost bodyfig__toggle" onClick={() => setShowTable(false)}>
-          看人体图
-        </button>
-        <table className="bodyfig__table">
-          <thead>
-            <tr>
-              <th>部位</th>
-              <th className="num">每周组数</th>
-              <th className="num">总组数</th>
-              <th className="num">状态</th>
-            </tr>
-          </thead>
-          <tbody>
-            {intensity.map((row) => (
-              <tr key={row.muscle}>
-                <td>
-                  <span
-                    className="bodyfig__swatch bodyfig__swatch--inline"
-                    style={{ background: heatColorOf(row.level) }}
-                  />
-                  {MUSCLE_GROUP_LABEL[row.muscle]}
-                  {!GROUPS_ON_FIGURE.includes(row.muscle) && (
-                    <span className="bodyfig__table-note"> 不上图</span>
-                  )}
-                </td>
-                <td className="num">{row.setsPerWeek > 0 ? row.setsPerWeek.toFixed(1) : '—'}</td>
-                <td className="num">{row.sets > 0 ? setsText(row.sets) : '—'}</td>
-                <td className="num bodyfig__state">
-                  {HEAT_RAMP.find((s) => s.level === row.level)?.label ?? '—'}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <div className="bodyfig__note">
-          兼练肌群按半组计入 —— 卧推的每一组给肩和手臂各算 0.5 组。所以「总组数」加起来
-          会大于实际练的组数：它衡量的是训练刺激分给了谁，不是做了多少功。
-        </div>
-      </div>
-    );
-  }
+  /**
+   * 画不进人体图的肌群（有氧、其他），**只留窗口内真有组数的**。
+   *
+   * 全列的话，一个不跑步的人每次打开统计都会看到「有氧 0.0 组/周 · 其他 0.0 组/周」；
+   * 而窗口内一次都没练的时候，这行零会紧跟着图里那句「这段时间没有训练记录」，
+   * 把同一件事再说一遍。
+   *
+   * 不算「静默丢掉」：下面那张表 9 行始终都在，有氧和其他各占一行。省掉的只是
+   * 图下面这行提示里多余的 0 —— 这行字存在的理由是「有组数、但画不出来」。
+   */
+  const offFigure = intensity.filter(
+    (row) => !GROUPS_ON_FIGURE.includes(row.muscle) && row.sets > 0,
+  );
 
   return (
     <div className="bodyfig">
@@ -270,10 +233,6 @@ export function BodyFigure({
       )}
 
       <Legend />
-
-      <button className="btn btn--ghost bodyfig__toggle" onClick={() => setShowTable(true)}>
-        看表格
-      </button>
     </div>
   );
 }

@@ -10,9 +10,9 @@ import {
   type StatsRange,
 } from '../db/repo';
 import { MUSCLE_GROUP_LABEL, type DateStr, type Exercise, type ID, type SetEntry } from '../db/types';
-// BodyFigure 和它的几何数据先留着，下个版本回到这一页 —— 所以是本文件
-// 不引用它，而不是删掉它。没有 import 它就不会进包，留着不花运行时的钱
-import { CalendarMonth, type DayMark } from '../components/CalendarMonth';import { Segmented } from '../components/Segmented';
+import { BodyFigure } from '../components/BodyFigure';
+import { CalendarMonth, type DayMark } from '../components/CalendarMonth';
+import { Segmented } from '../components/Segmented';
 import { BarChart } from '../components/charts/BarChart';
 import { ConfirmSheet, Empty, Header, Stat, StatRow } from '../components/ui';
 import { SetEditor, draftFromSet, parseDraft } from '../components/SetEditor';
@@ -253,17 +253,20 @@ function StatsPane() {
         </div>
       </div>
 
-      {/* 频次和容量合成一张表。分开摆是人体图还在时的分工 —— 图上只有组数，
-          容量得另起一张。图推到了下个版本，两张表并排就只剩下重复：
-          同样的 9 行、同样的顺序，用户要对着两张表找同一个部位。
-          用户要的就是「各部位练了多少次、多少量」，那本来就是同一行里的四格 */}
+      {/* 图在上面、表在下面，不分两个视图、也不做切换。
+
+          图只有「组数」一个维度（颜色就是组数），容量和占比它答不了 —— 所以
+          表不是图的另一种画法，是它的补充，两个都得在场。图那边原先自带一个
+          「看表格」开关，撤掉了：切换的另一头只会是这张表，而这张表本来就
+          要多两列，做成切换等于「点一下才看得到另一列数字」，白白多一次交互。
+
+          空窗口那句话在图里（「整个人体图都是灰的」），这里不再重复一遍 ——
+          同一屏上两张卡各说一句同义的话，是最容易被忽略的那种啰嗦 */}
       <div className="section-label">训练部位</div>
       <div className="card">
-        {load.setCount === 0 && (
-          <div className="card__hint" style={{ marginBottom: 12 }}>
-            这段时间没有训练记录。
-          </div>
-        )}
+        <BodyFigure intensity={stats.intensity} setCount={load.setCount} />
+      </div>
+      <div className="card" style={{ marginTop: 12 }}>
         <table className="bodyfig__table">
           <thead>
             <tr>

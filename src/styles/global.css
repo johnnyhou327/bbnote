@@ -808,12 +808,6 @@ select {
   flex: 0 0 auto;
 }
 
-.bodyfig__swatch--inline {
-  display: inline-block;
-  margin-right: 6px;
-  vertical-align: -1px;
-}
-
 .bodyfig__legend-label {
   color: var(--text-dim);
   flex: 0 0 auto;
@@ -848,13 +842,6 @@ select {
   line-height: 1.6;
 }
 
-.bodyfig__toggle {
-  margin-top: 14px;
-  min-height: 32px;
-  font-size: 13.5px;
-  padding: 0 12px;
-}
-
 .bodyfig__table {
   width: 100%;
   border-collapse: collapse;
@@ -872,10 +859,6 @@ select {
 .bodyfig__table td {
   padding: 9px 0;
   border-top: 1px solid var(--border);
-}
-
-.bodyfig__state {
-  color: var(--text-dim);
 }
 
 /* 合计行。它比别的行粗一道上边线、文字压暗 —— 是「收口」不是「又一条数据」，
