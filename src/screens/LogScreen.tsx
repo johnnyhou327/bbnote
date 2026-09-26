@@ -20,7 +20,7 @@ import { useNow } from '../hooks/useNow';
 import { useWakeLock } from '../hooks/useWakeLock';
 import { useNav } from '../nav';
 import { formatClock, formatDuration, formatTime } from '../lib/date';
-import { computeRecord, detectPR, estimate1RM, roundTo, setVolume } from '../lib/calc';
+import { bySetOrder, computeRecord, detectPR, estimate1RM, roundTo, setVolume } from '../lib/calc';
 import { isNative } from '../lib/platform';
 
 /** 休息结束的提示音。iOS 上 navigator.vibrate 不可用，声音是唯一能穿透耳机/嘈杂环境的通道 */
@@ -152,7 +152,12 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
       arr.push(s);
       map.set(s.workoutExerciseId, arr);
     }
-    for (const arr of map.values()) arr.sort((a, b) => a.completedAt - b.completedAt);
+    // 用 bySetOrder 而不是就地比 completedAt：同一毫秒内记下的两组只比完成时间
+    // 会排出随机顺序（主键是随机 UUID）。历史页那一份列表走的是同一个比较器，
+    // 同一份数据走哪个入口拿到的顺序都该是一样的
+    for (const arr of map.values()) {
+      arr.sort(bySetOrder);
+    }
     return map;
   }, [allSets, sessionId]);
 
@@ -163,7 +168,10 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
       arr.push(s);
       map.set(s.exerciseId, arr);
     }
-    for (const arr of map.values()) arr.sort((a, b) => a.completedAt - b.completedAt);
+    // 同 setsByWe：同一毫秒的两组要靠组序收口，否则 history 的顺序也是随机的
+    for (const arr of map.values()) {
+      arr.sort(bySetOrder);
+    }
     return map;
   }, [allSets]);
 
@@ -197,16 +205,22 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
   }, [prToast]);
 
   const checkPR = (candidate: SetEntry, exerciseId: ID) => {
-    const history = (historyByExercise.get(exerciseId) ?? []).filter((s) => s.id !== candidate.id);
-    const verdict = detectPR(candidate, history);
+    const verdict = detectPR(candidate, historyByExercise.get(exerciseId) ?? []);
     if (verdict.isWeightPR) {
       setPrToast(
         `🏆 新纪录！${candidate.weightKg}kg × ${candidate.reps}` +
-          (verdict.prevMaxWeight > 0 ? `，超过之前的 ${verdict.prevMaxWeight}kg` : ''),
+          // 同重量多做一次也算重量 PB（见 calc.ts 的排序键），那时候不能说「超过
+          // 之前的 100kg」—— 重量根本没超过，超过的是次数
+          (candidate.weightKg > verdict.prevMaxWeight
+            ? `，超过之前的 ${verdict.prevMaxWeight}kg`
+            : ''),
       );
-    } else if (verdict.isE1RMPR) {
+    } else if (verdict.isStrengthPR) {
+      // 13 次以上的组没有可展示的估算 1RM（公式在那里失真），这时报喜不报数
       const e = estimate1RM(candidate.weightKg, candidate.reps);
-      setPrToast(`📈 力量新高！估算 1RM 达到 ${e ? roundTo(e) : '—'}kg`);
+      setPrToast(
+        e !== null ? `📈 力量新高！估算 1RM 达到 ${roundTo(e)}kg` : '📈 力量新高！',
+      );
     }
     return verdict;
   };
@@ -336,7 +350,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
               </div>
 
               {sets.map((s, i) => {
-                const verdict = detectPR(s, history.filter((h) => h.id !== s.id));
+                const verdict = detectPR(s, history);
                 const isNew = s.id === newSetId;
                 return (
                   <button
@@ -375,8 +389,11 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
                         {s.weightKg > 0 && s.durationSec ? (
                           <span style={{ color: 'var(--text-dim)' }}>{s.durationSec}秒</span>
                         ) : null}
+                        {/* 两个徽标各说各的：重量 PB 是「举起了没用过的重量」，力量 PB
+                            是「估算 1RM 最高」。一组可以只占其一 —— 120kg×1 是重量 PB
+                            但不是力量 PB（如果历史上有 110kg×3 的话），两个都要显示 */}
                         {verdict.isWeightPR && <span className="badge badge--pr">🏆 重量PB</span>}
-                        {!verdict.isWeightPR && verdict.isE1RMPR && (
+                        {verdict.isStrengthPR && (
                           <span className="badge badge--green">📈 力量PB</span>
                         )}
                       </div>

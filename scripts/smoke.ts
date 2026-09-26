@@ -116,6 +116,7 @@ import {
   MUSCLE_LEVEL_LABEL,
   WEEKLY_SET_BAND,
   bmi,
+  bySetOrder,
   computeRecord,
   detectPR,
   estimate1RM,
@@ -250,6 +251,95 @@ async function main() {
     const only = [prSet];
     return detectPR(prSet, only.filter((h) => h.id !== prSet.id)).isWeightPR === false;
   })());
+
+  // ─────────────────────────────────────────────────────────
+  // 破纪录判定：平手、加时赛、高次数
+  //
+  // 手搭的夹具，不走库：这里要验的是排序规则本身（谁比谁强、平手算谁的），
+  // 塞进库里只会把上面「该动作累计 4 组」那类计数断言搅乱。
+  // 数字取自用户实机上报的那一场：臀推 40×10 → 60×12 → 70×13，之后又补了一组 70×12。
+  // ─────────────────────────────────────────────────────────
+  let prSeq = 0;
+  const mkPRSet = (weightKg: number, reps: number): SetEntry => {
+    prSeq += 1;
+    // 先造的 completedAt / setIndex 更小，也就是「先做到的」
+    return {
+      ...s1,
+      id: `pr-fixture-${prSeq}`,
+      weightKg,
+      reps,
+      setIndex: prSeq,
+      completedAt: 1_700_000_000_000 + prSeq,
+    };
+  };
+
+  const hip40 = mkPRSet(40, 10);
+  const hip60 = mkPRSet(60, 12);
+  const hip70x13 = mkPRSet(70, 13);
+  const hip70x12 = mkPRSet(70, 12);
+  // 候选组自己也在数组里，顺带验一下「排除自己」这步没漏
+  const hipAll = [hip40, hip60, hip70x13, hip70x12];
+
+  const v70x13 = detectPR(hip70x13, hipAll);
+  eq('同重量多做一次，仍然判为重量 PB', v70x13.isWeightPR, true);
+  eq('13 次也拿得到力量 PB', v70x13.isStrengthPR, true);
+
+  const v70x12 = detectPR(hip70x12, hipAll);
+  eq('被 70kg×13 压住的 70kg×12 不算重量 PB', v70x12.isWeightPR, false);
+  eq('同一组也不算力量 PB', v70x12.isStrengthPR, false);
+
+  // 判据是「没有别的组不弱于你」。写成「排除自己、再比严格大于」的话，
+  // 上面这两组会互相判平、双双丢徽标 —— 用户报的就是这个：
+  // 加了一组 70kg×12 之后，前面 70kg×13 的「重量PB」凭空消失
+  eq(
+    '少了 70kg×13 自己那一行，它照样是重量 PB',
+    detectPR(hip70x13, [hip40, hip60, hip70x12]).isWeightPR,
+    true,
+  );
+
+  // 完全相同的两组：先做到的持有徽标，后来追平的不算破纪录（既有语义）
+  eq('后来追平的那一组不算破纪录', detectPR(mkPRSet(70, 13), [hip70x13]).isWeightPR, false);
+  eq('先做到的那一组不会被后来追平的挤掉', detectPR(hip70x13, [mkPRSet(70, 13)]).isWeightPR, true);
+
+  // 排序分封顶在 12 次：超过 12 次的部分只做加时赛，不许凭失真的公式抬分。
+  // 不封顶的话 20kg×40 会算出 46.7，把 45kg×1 的 45 压在下面
+  const heavy45x1 = mkPRSet(45, 1);
+  const highRep20x40 = mkPRSet(20, 40);
+  eq(
+    '20kg×40 抢不走 45kg×1 的力量纪录',
+    detectPR(highRep20x40, [heavy45x1]).isStrengthPR,
+    false,
+  );
+  eq('45kg×1 仍然是力量 PB', detectPR(heavy45x1, [highRep20x40]).isStrengthPR, true);
+  eq('20kg×40 没有可展示的估算 1RM', estimate1RM(20, 40), null);
+
+  // 两个徽标各说各的：举起了没用过的重量 ≠ 估算 1RM 最高
+  const sq95x5 = mkPRSet(95, 5);
+  const sq100x1 = mkPRSet(100, 1);
+  eq('100kg×1 是重量 PB（更重）', detectPR(sq100x1, [sq95x5]).isWeightPR, true);
+  eq(
+    '100kg×1 不是力量 PB（95kg×5 的估算 1RM 更高）',
+    detectPR(sq100x1, [sq95x5]).isStrengthPR,
+    false,
+  );
+  eq('95kg×5 仍然是力量 PB', detectPR(sq95x5, [sq100x1]).isStrengthPR, true);
+
+  // 组的排列：同一毫秒的两组按组序收口。
+  // 只比完成时间的话，这一对的先后取决于库里返回的顺序（主键是随机 UUID），
+  // 于是「哪一组在前」会随运行变化 —— 记录页和 repo 都按这个顺序渲染，
+  // 顺序一飘，徽标落在哪一行也就跟着飘。所以比较器只此一份，且在这里锁住。
+  const sameMs1 = { ...hip70x13, id: 'same-ms-1', completedAt: 1_700_000_009_000, setIndex: 1 };
+  const sameMs2 = { ...hip70x12, id: 'same-ms-2', completedAt: 1_700_000_009_000, setIndex: 2 };
+  eq(
+    '同一毫秒的两组按组序排（组序小的在前）',
+    [sameMs2, sameMs1].sort(bySetOrder).map((s) => s.id).join(','),
+    'same-ms-1,same-ms-2',
+  );
+  eq(
+    '完成时间不同时，组序不参与比较',
+    [hip70x13, hip40].sort(bySetOrder).map((s) => s.id).join(','),
+    `${hip40.id},${hip70x13.id}`,
+  );
 
   // 自重动作：容量为 0，但组数要算数
   const wePull = await addWorkoutExercise(session.id, pullup.id);

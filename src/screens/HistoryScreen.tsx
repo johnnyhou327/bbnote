@@ -19,7 +19,14 @@ import { SetEditor, draftFromSet, parseDraft } from '../components/SetEditor';
 import { useExercises, useSession, useSessions, useTrainingStats } from '../hooks/useData';
 import { useNav } from '../nav';
 import { formatDuration, humanDay, toDateStr, todayStr } from '../lib/date';
-import { APPROACH_RATIO, MUSCLE_LEVEL_LABEL, WEEKLY_SET_BAND, setVolume, workingSets } from '../lib/calc';
+import {
+  APPROACH_RATIO,
+  MUSCLE_LEVEL_LABEL,
+  WEEKLY_SET_BAND,
+  bySetOrder,
+  setVolume,
+  workingSets,
+} from '../lib/calc';
 
 /**
  * 历史 = 「我练了多少」。两个视图回答两个不同的问题：
@@ -378,7 +385,7 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
       .sort((a, b) => a.order - b.order);
     const sets = (await db.sets.where('sessionId').equals(sessionId).toArray())
       .filter((s) => !s.deletedAt)
-      .sort((a, b) => a.completedAt - b.completedAt);
+      .sort(bySetOrder);
     return { wes, sets };
   }, [sessionId]);
 

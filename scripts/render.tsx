@@ -230,6 +230,28 @@ function setRowCount(): number {
 }
 
 /**
+ * 屏幕上每一「组行」的整行文字，以及它挂着的 PB 徽标。
+ *
+ * 为什么要整行地取，而不是全屏 `has('重量PB')`：那样看不出徽标落在哪一行上 ——
+ * 而「徽标跑到别的组头上」和「徽标全部消失」正是 PB 判定最容易错的两种表现。
+ *
+ * 为什么按**行号**定位、不按「110kg × 3」这样的文字找：点一下「添加一组」就会
+ * 复制出第二行一模一样的成绩，按文字找会找到哪一行是碰运气，断言也就时对时错。
+ * 行序是按完成时间排的，先做的那组在前。
+ */
+function setRows(): { text: string; pr: string[] }[] {
+  return [...rootEl.querySelectorAll('button')]
+    .filter((n) => /\d+(?:\.\d+)?kg × \d+/.test(n.textContent ?? ''))
+    .map((n) => ({
+      text: (n.textContent ?? '').replace(/\s+/g, ' ').trim(),
+      // 只留 PB 徽标，同行还有「RIR 1」这类徽标
+      pr: [...n.querySelectorAll('.badge')]
+        .map((b) => (b.textContent ?? '').trim())
+        .filter((t) => t.includes('PB')),
+    }));
+}
+
+/**
  * 柱状图画了几根柱子。
  *
  * 数的是每根柱子那个透明的命中矩形，不是 `<path>`：值为 0 的周不画柱体、
@@ -522,14 +544,54 @@ async function main() {
     check('显示 RIR', has('RIR 1'));
     check('高重量组标了破纪录', has('重量PB'));
 
+    // 110kg×3 既是举起了没用过的重量（此前最多 100kg），也是估算 1RM 最高的一组
+    // （121 vs 100kg×5 的 116.7）—— 两个徽标要一起出现在这一行上，不能二选一
+    const rows0 = setRows();
+    check(
+      '110kg×3 同时挂着重量 PB 和力量 PB',
+      rows0[1]?.pr.join('｜') === '🏆 重量PB｜📈 力量PB',
+      `${rows0[1]?.text ?? '(没有第二行)'} → ${rows0[1]?.pr.join('｜') || '(一个徽标都没有)'}`,
+    );
+    check(
+      '100kg×5 被 110kg×3 压住，不带任何 PB 徽标',
+      rows0[0]?.pr.length === 0,
+      `${rows0[0]?.text ?? '(没有第一行)'} → ${rows0[0]?.pr.join('｜')}`,
+    );
+
     const before = setRowCount();
     check(`读到了 ${before} 组`, before === 3);
     await click('＋ 添加一组');
+    // 「添加一组」是异步写库：写入要跨好几个 fake-indexeddb 的宏任务，落地时间
+    // 从几毫秒到两百多毫秒都出现过。必须以**库里真的多了一组**为准来等，
+    // 不能点完就查 —— 这个测试第一版就是这么写的，同一份代码连跑三次两过一败：
+    // 快的那次读到的是「组还没落库」的中间态，于是拿旧历史算出的徽标被当成了结论。
+    const inDb = async () => (await listSetsBySession(s1.id)).length;
+    for (let i = 0; i < 100 && (await inDb()) < 4; i++) await settle(15);
+    check('点「添加一组」后库里多了一组', (await inDb()) === 4, `库里 ${await inDb()} 组`);
     check(
       '点「添加一组」后组数 +1',
-      setRowCount() === before + 1,
+      await waitFor(() => setRowCount() === before + 1),
       `加之前 ${before}，加之后 ${setRowCount()}`,
     );
+
+    // 「添加一组」复制的是上一组，于是出现两组一模一样的 110kg×3。
+    // 判定写成「排除自己、再比严格大于」的话，这两组会互相判平、双双丢徽标 ——
+    // 用户在实机上就是这么丢的：加了一组 70kg×12，前面 70kg×13 的徽标凭空消失。
+    // 两行文字一样，所以按行号取：先做的那组在前，它该保住两个徽标
+    const rows1 = setRows();
+    check(
+      '复制出一组完全相同的成绩之后，先做的那组仍然带着两个徽标',
+      rows1[1]?.pr.join('｜') === '🏆 重量PB｜📈 力量PB',
+      `${rows1[1]?.text ?? '(没有第二行)'} → ${rows1[1]?.pr.join('｜') || '(一个徽标都没有)'}`,
+    );
+    check(
+      '追平的那一组自己不算破纪录，不带徽标',
+      rows1[2]?.pr.length === 0,
+      `${rows1[2]?.text ?? '(没有第三行)'} → ${rows1[2]?.pr.join('｜')}`,
+    );
+    // 整屏只该有一行带 PB 徽标：追平的那组不抢，剩下的组也没破
+    const pbRows = rows1.filter((r) => r.pr.length > 0);
+    check('整屏只有一行带 PB 徽标', pbRows.length === 1, `实际 ${pbRows.length} 行`);
 
     await click('添加动作');
     // 断言要限定在弹出层内部 —— 背后的记录页也写着「杠铃深蹲」，

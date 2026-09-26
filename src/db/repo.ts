@@ -3,6 +3,7 @@ import { buildSeedExercises, buildSeedMeasureTypes, isSeedId, seedId } from './s
 import { AI_CONTEXT_LIMITS, type AIContextSnapshot } from '../lib/aiContext';
 import {
   bmi,
+  bySetOrder,
   computeRecord,
   muscleIntensity,
   muscleLoadWindow,
@@ -433,9 +434,7 @@ export async function listSetsByWorkoutExercise(workoutExerciseId: ID): Promise<
 
 export async function listSetsBySession(sessionId: ID): Promise<SetEntry[]> {
   const list = await db.sets.where('sessionId').equals(sessionId).toArray();
-  return list
-    .filter((s) => !s.deletedAt)
-    .sort((a, b) => a.completedAt - b.completedAt || a.setIndex - b.setIndex);
+  return list.filter((s) => !s.deletedAt).sort(bySetOrder);
 }
 
 export interface NewSetInput {
@@ -765,7 +764,7 @@ export async function deleteGoal(id: ID): Promise<void> {
 /** 某动作的全部历史组，按完成时间升序。PR 计算和 e1RM 进展曲线都用它 */
 export async function getExerciseHistory(exerciseId: ID): Promise<SetEntry[]> {
   const list = await db.sets.where('exerciseId').equals(exerciseId).toArray();
-  return list.filter((s) => !s.deletedAt).sort((a, b) => a.completedAt - b.completedAt);
+  return list.filter((s) => !s.deletedAt).sort(bySetOrder);
 }
 
 /** 指定时间范围内的全部组，用于周容量统计 */

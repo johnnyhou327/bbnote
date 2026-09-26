@@ -54,6 +54,17 @@ export function workingSets(sets: SetEntry[]): SetEntry[] {
   return sets.filter((s) => !s.isWarmup);
 }
 
+/**
+ * 组的排列顺序：先按完成时间，同一毫秒的按组序。
+ *
+ * 只比完成时间的话，同一毫秒内记下的两组谁在前是随机的 —— 取决于库里返回的顺序，
+ * 而主键是随机 UUID。记录页和 repo 各自排一遍，两边的顺序就会悄悄分叉；
+ * 所以这个比较器只此一份，谁要排序都拿它。
+ */
+export function bySetOrder(a: SetEntry, b: SetEntry): number {
+  return a.completedAt - b.completedAt || a.setIndex - b.setIndex;
+}
+
 export function totalVolume(sets: SetEntry[]): number {
   return workingSets(sets).reduce((sum, s) => sum + setVolume(s), 0);
 }
@@ -459,33 +470,93 @@ export function computeRecord(sets: SetEntry[], excludeId?: string): PersonalRec
 
 export interface PRVerdict {
   isWeightPR: boolean;
-  isE1RMPR: boolean;
+  /** 力量 PB。和 isWeightPR 相互独立 —— 一组可以只占其中一个，也可以两个都占 */
+  isStrengthPR: boolean;
   /** 突破前的旧纪录，用于文案「超过之前的 100kg」 */
   prevMaxWeight: number;
+  /** 之前最好的估算 1RM。这是会被展示的显示口径，因此封顶在 12 次 */
   prevBestE1RM: number | null;
 }
 
 /**
+ * 排「谁更重」的键：先比重量，重量相同时比次数。
+ *
+ * 重量相同时把次数拉进来做加时赛，是为了让 70kg×13 和 70kg×12 分得出胜负。
+ * 少了这一位，两组会互相判平，谁都拿不到徽标 —— 用户加了一组 70kg×12，
+ * 前面那组 70kg×13 的「重量PB」反而消失了。
+ */
+function weightRankKey(s: SetEntry): readonly number[] {
+  return [s.weightKg, s.reps];
+}
+
+/**
+ * 排「谁更强」的键：估算 1RM 封顶在 12 次，再拿重量、次数做加时赛。
+ *
+ * 为什么不直接用 estimate1RM：它在 12 次以上返回 null（那个数字会被展示，
+ * 公式在该区间失真，宁可不说）。但 null 没法参与排序 —— 70kg×13 同重量、
+ * 比 70kg×12 多做一次，显然不弱，却因为 null 被判成「不是力量纪录」，
+ * 徽标就没了。
+ *
+ * 为什么不干脆把上限拿掉、一路算到 40 次：公式在高次数区会高估，
+ * 20kg×40 算出来 46.7，会盖过 45kg×1 的 45 —— 随手练的高次数组把真正的大重量
+ * 从力量纪录上挤下去。封顶之后，超过 12 次的部分不抬分、只做加时赛：
+ * 既不凭失真公式抢纪录，也不像 null 那样把 13 次直接判死。
+ */
+function strengthRankKey(s: SetEntry): readonly number[] {
+  return [estimate1RM(s.weightKg, Math.min(s.reps, 12)) ?? 0, s.weightKg, s.reps];
+}
+
+/**
+ * a 是否「不弱于」b —— 逐位比排序键，遇到第一个不同的位就分胜负。
+ *
+ * 键完全相同时（同重量同次数，也就是同一组成绩）**先做到的算纪录持有者**。
+ * 这一条是「追平纪录不算破纪录」的落点：后做的那组判给自己「不算」，
+ * 而先做的那组不会因为后面又来一组一样的就把徽标丢掉。
+ */
+function atLeastAsStrong(
+  a: SetEntry,
+  b: SetEntry,
+  key: (s: SetEntry) => readonly number[],
+): boolean {
+  const ka = key(a);
+  const kb = key(b);
+  for (let i = 0; i < ka.length; i++) {
+    const x = ka[i] ?? 0;
+    const y = kb[i] ?? 0;
+    if (x !== y) return x > y;
+  }
+  if (a.completedAt !== b.completedAt) return a.completedAt < b.completedAt;
+  return a.setIndex < b.setIndex;
+}
+
+/**
  * 判断某一组是否破了纪录。这是记录界面即时反馈的依据。
- * 必须有历史数据才有「破纪录」可言 —— 第一次练某个动作不算破纪录，
+ *
+ * 判据是「**没有别的组不弱于你**」，而不是「你比别的组都强」。两者只差一个等号，
+ * 但这个等号在平手时就是全部差别：认前者，追平纪录的那一组不算破纪录，
+ * 先达成的那一组保住徽标；认后者，平手的两组会互相判负，谁都没有徽标。
+ *
+ * 必须有别的组才有「破纪录」可言 —— 第一次练某个动作不算破纪录，
  * 否则新人每个动作的第一组都会弹 PR，反馈就失去意义了。
  */
 export function detectPR(candidate: SetEntry, history: SetEntry[]): PRVerdict {
-  const hasHistory = history.some((s) => !s.isWarmup && s.weightKg > 0);
-  const prior = computeRecord(history, candidate.id);
+  // 候选组自己排除在外，别人是不是也把它传进来了都不影响结果
+  const others = history.filter(
+    (s) => s.id !== candidate.id && !s.isWarmup && s.weightKg > 0,
+  );
+  const prior = computeRecord(others);
 
   const verdict: PRVerdict = {
     isWeightPR: false,
-    isE1RMPR: false,
+    isStrengthPR: false,
     prevMaxWeight: prior.maxWeight,
     prevBestE1RM: prior.bestE1RM,
   };
 
-  if (!hasHistory || candidate.isWarmup || !(candidate.weightKg > 0)) return verdict;
+  if (others.length === 0 || candidate.isWarmup || !(candidate.weightKg > 0)) return verdict;
 
-  verdict.isWeightPR = candidate.weightKg > prior.maxWeight;
-  const e = estimate1RM(candidate.weightKg, candidate.reps);
-  verdict.isE1RMPR = e !== null && prior.bestE1RM !== null && e > prior.bestE1RM;
+  verdict.isWeightPR = !others.some((o) => atLeastAsStrong(o, candidate, weightRankKey));
+  verdict.isStrengthPR = !others.some((o) => atLeastAsStrong(o, candidate, strengthRankKey));
   return verdict;
 }
 
