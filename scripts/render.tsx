@@ -83,7 +83,9 @@ const {
   createGoal,
   listBodyMetrics,
   listExercises,
+  listMeasureTypes,
   listMeasures,
+  upsertMeasure,
   listSetsBySession,
   appendAIMessage,
   createAIProvider,
@@ -985,6 +987,38 @@ async function main() {
     await clickRowAction('静息心率', '＋ 每日');
     check('加入后按钮变成已加入', has('2 项加入每日记录'), `实际：${text().slice(0, 160)}`);
 
+    // 弹层开在哪一天，是这一页最容易搞错的地方：日期是这份数据的主键之一
+    // （唯一索引 [typeId+date]），开错一天就是把另一天的值改掉。
+    //
+    // 拿静息心率来验，不是最大握力：握力最新那条就是今天，而「打开今天」和
+    // 「打开最新一条」在今天重合，开错了也看不出来 —— 变异测试里这条断言真的
+    // 空过了。静息心率只在这一天量过，两个日期分得开。
+    const restingHr = (await listMeasureTypes(true)).find((t) => t.label === '静息心率')!;
+    await upsertMeasure('2026-08-15', restingHr.id, { value: 58 });
+    const dialogDate = (): string =>
+      (rootEl.querySelector('[role="dialog"] input[type="date"]') as HTMLInputElement | null)
+        ?.value ?? '(没有日期框)';
+
+    await clickAria('查看 静息心率');
+    check('进入静息心率详情', headerTitle() === '静息心率', `实际落在「${headerTitle()}」`);
+    await clickExactButton('记录');
+    check(
+      '「记录」打开的是今天，不是上次那天',
+      dialogDate() === todayStr(),
+      `库里的最新一条是 2026-08-15，弹层却开在 ${dialogDate()}`,
+    );
+    await clickDialogButton('关闭');
+
+    await clickAria('修改 2026-08-15 的记录');
+    check(
+      '点历史里的一行，打开的就是那一天',
+      dialogDate() === '2026-08-15',
+      `点的是 2026-08-15，开在 ${dialogDate()}`,
+    );
+    await clickDialogButton('关闭');
+    await click('‹');
+    check('从静息心率退回指标库', headerTitle() === '指标库', `实际落在「${headerTitle()}」`);
+
     // 自建指标：用户以后想加什么就得能加什么，这是这套模型存在的理由
     await clickExactButton('新建');
     check('弹出新建指标的弹层', dialogOpen());
@@ -1008,6 +1042,10 @@ async function main() {
       `实际 ${rootEl.querySelectorAll('.row').length} 行`,
     );
 
+    // 给最大握力再补一天历史：只有今天一个点时，「趋势」图是一条画不出来的单点
+    const gripType = (await listMeasureTypes(true)).find((t) => t.label === '最大握力')!;
+    await upsertMeasure('2026-08-15', gripType.id, { left: 44, right: 49 });
+
     // 进最大握力详情：曲线必须真的画出来
     await clickAria('查看 最大握力');
     check('进入指标详情', headerTitle() === '最大握力', `实际落在「${headerTitle()}」`);
@@ -1030,6 +1068,275 @@ async function main() {
       rootEl.querySelector('input[aria-label="静息心率"]') !== null,
     );
     await clickDialogButton('关闭');
+  });
+
+  console.log('\n▸ 历史数据：单项编辑');
+  await step('历史数据单项编辑', async () => {
+    // 用户报的原始问题：更新一条历史握力，却必须先填上那天的体重体脂。
+    // 根因是那时候点历史行开的是「一整天」的表单 —— 它保存时会把整天重写一遍，
+    // 改日期还会把数据从原来那天搬走。现在点历史行开的是**单项**弹层。
+    const gripType = (await listMeasureTypes(true)).find((t) => t.label === '最大握力')!;
+    const hrType = (await listMeasureTypes(true)).find((t) => t.label === '静息心率')!;
+    // 2026-08-15 有握力和静息心率，独独没有体重。补一条体重 ——
+    // 「只改握力」得有个同一天的体重摆在旁边，才验得出它没被动过
+    await upsertBodyMetric('2026-08-15', { weightKg: 73.3, bodyFatPct: 19.9 });
+
+    const bodyOn = async (d: string) => (await listBodyMetrics()).find((m) => m.date === d);
+    const measureOn = async (typeId: string, d: string) =>
+      (await listMeasures()).find((m) => m.typeId === typeId && m.date === d);
+
+    /** 弹层里每个输入框的 aria-label，按 DOM 顺序。空数组 = 弹层还没渲染出来 */
+    const dialogInputs = (): string[] =>
+      [...rootEl.querySelectorAll('[role="dialog"] input')].map(
+        (n) => n.getAttribute('aria-label') ?? '(无名)',
+      );
+    /** 弹层里某个框当前的值。框不在（换日期的重挂载间隙）时是 undefined，不是空串 */
+    const dialogValue = (label: string): string | undefined =>
+      (
+        rootEl.querySelector(`[role="dialog"] input[aria-label="${label}"]`) as HTMLInputElement | null
+      )?.value;
+    /** 弹层里的「保存」是不是禁用的 */
+    const saveDisabled = (): boolean =>
+      [...rootEl.querySelectorAll('[role="dialog"] button')].some(
+        (b) => (b.textContent ?? '').trim() === '保存' && (b as HTMLButtonElement).disabled,
+      );
+    /** 体重记录默认只列最近 7 条。要更早的日子先展开。已经在展开态就什么也不做 */
+    const showAllBodyRows = async () => {
+      const n = (await listBodyMetrics()).length;
+      const btn = [...rootEl.querySelectorAll('button')].find(
+        (b) => (b.textContent ?? '').trim() === `全部 ${n} 条`,
+      );
+      if (!btn) return;
+      await act(async () => {
+        btn.click();
+      });
+      await settle();
+    };
+
+    // ── ① 点一条历史握力，弹层里只有握力 ──
+    await click('指标库');
+    check('从身体页回到指标库', headerTitle() === '指标库', `实际落在「${headerTitle()}」`);
+    await clickAria('查看 最大握力');
+    check('进入最大握力详情', headerTitle() === '最大握力', `实际落在「${headerTitle()}」`);
+    await clickAria('修改 2026-08-15 的记录');
+    check('点历史行打开的是弹层', dialogOpen());
+    check('弹层标题说清了改的是哪一项', has('记录最大握力'), `实际：${text().slice(0, 160)}`);
+    check(
+      '弹层里没有体重、体脂率、身高',
+      !['体重', '体脂率', '身高'].some((l) => dialogInputs().includes(l)),
+      dialogInputs().join(' | '),
+    );
+    check(
+      '弹层里只有日期和握力那两个框',
+      dialogInputs().length === 3 &&
+        dialogInputs().includes('最大握力 左手') &&
+        dialogInputs().includes('最大握力 右手'),
+      dialogInputs().join(' | '),
+    );
+    check(
+      '左手回填的是那一天的值，不是今天那条',
+      dialogValue('最大握力 左手') === '44',
+      `实际 ${String(dialogValue('最大握力 左手'))}`,
+    );
+
+    // ── ② 只改右手：左手、同一天的体重、同一天的其他指标都不许动 ──
+    const bodyBefore = await bodyOn('2026-08-15');
+    await typeInto('最大握力 右手', '51');
+    await clickDialogButton('保存');
+    check('保存后弹层关闭', !dialogOpen());
+    check(
+      '右手改成了 51',
+      await waitForAsync(
+        async () => (await measureOn(gripType.id, '2026-08-15'))?.values.right === 51,
+      ),
+      JSON.stringify((await measureOn(gripType.id, '2026-08-15'))?.values),
+    );
+    const gripAfter = await measureOn(gripType.id, '2026-08-15');
+    check('左手没被抹掉', gripAfter?.values.left === 44, JSON.stringify(gripAfter?.values));
+    const bodyAfter = await bodyOn('2026-08-15');
+    check(
+      '那天的体重体脂一个字没动',
+      bodyAfter?.weightKg === bodyBefore?.weightKg && bodyAfter?.bodyFatPct === bodyBefore?.bodyFatPct,
+      `之前 ${bodyBefore?.weightKg}/${bodyBefore?.bodyFatPct}，之后 ${bodyAfter?.weightKg}/${bodyAfter?.bodyFatPct}`,
+    );
+    check(
+      '那天的静息心率也没被动',
+      (await measureOn(hrType.id, '2026-08-15'))?.values.value === 58,
+      JSON.stringify((await measureOn(hrType.id, '2026-08-15'))?.values),
+    );
+
+    // ── ③ 全空不给保存：清空这件事归「删除」，两条路各有各的名字 ──
+    await clickAria('修改 2026-08-15 的记录');
+    check(
+      '重开弹层带出了刚改的 51',
+      dialogValue('最大握力 右手') === '51',
+      `实际 ${String(dialogValue('最大握力 右手'))}`,
+    );
+    check(
+      '那天本来有记录，所以给删除按钮',
+      [...rootEl.querySelectorAll('[role="dialog"] button')].some(
+        (b) => (b.textContent ?? '').trim() === '删除',
+      ),
+    );
+    await typeInto('最大握力 左手', '');
+    await typeInto('最大握力 右手', '');
+    check(
+      '两个框都空着时保存是禁用的',
+      saveDisabled(),
+      `实际 ${saveDisabled() ? '禁用' : '可点'}（若可点，说明清空+保存会变成一次静默删除）`,
+    );
+    await clickDialogButton('关闭');
+
+    // ── ④ 体重行只管体重 ──
+    await click('‹');
+    await click('‹');
+    check('退回身体页', headerTitle() === '身体', `实际落在「${headerTitle()}」`);
+    await showAllBodyRows();
+    await clickAria('修改 2026-08-15 的身体数据');
+    check('体重行的弹层打开了', dialogOpen());
+    check('弹层标题是「记录体重体脂」', has('记录体重体脂'), `实际：${text().slice(0, 160)}`);
+    check(
+      '弹层里只有日期、体重、体脂率',
+      dialogInputs().length === 3 &&
+        dialogInputs().includes('体重') &&
+        dialogInputs().includes('体脂率') &&
+        dialogInputs().includes('日期'),
+      dialogInputs().join(' | '),
+    );
+    check(
+      '弹层里没有握力的框',
+      !dialogInputs().some((l) => l.includes('最大握力')),
+      dialogInputs().join(' | '),
+    );
+    check('体重回填的是那天那条', dialogValue('体重') === '73.3', `实际 ${String(dialogValue('体重'))}`);
+    const gripBefore2 = await measureOn(gripType.id, '2026-08-15');
+    await typeInto('体重', '73.8');
+    await clickDialogButton('保存');
+    check(
+      '体重改成了 73.8',
+      await waitForAsync(async () => (await bodyOn('2026-08-15'))?.weightKg === 73.8),
+      `实际 ${String((await bodyOn('2026-08-15'))?.weightKg)}`,
+    );
+    check(
+      '同一天的握力没被动',
+      (await measureOn(gripType.id, '2026-08-15'))?.values.left === gripBefore2?.values.left &&
+        (await measureOn(gripType.id, '2026-08-15'))?.values.right === gripBefore2?.values.right,
+      `之前 ${JSON.stringify(gripBefore2?.values)}，之后 ${JSON.stringify((await measureOn(gripType.id, '2026-08-15'))?.values)}`,
+    );
+    check(
+      '没被顺手写掉的体脂率还在',
+      (await bodyOn('2026-08-15'))?.bodyFatPct === 19.9,
+      `实际 ${String((await bodyOn('2026-08-15'))?.bodyFatPct)}`,
+    );
+
+    // ── ⑤ 整日表单：改日期不是搬家（用户报的那条 bug 的直接回归）──
+    await clickExactButton('记录');
+    check('整日弹层打开了', dialogOpen());
+    check('整日弹层里仍然有身高', dialogInputs().includes('身高'), dialogInputs().join(' | '));
+    check(
+      '整日弹层里仍然有每个已追踪指标',
+      dialogInputs().includes('最大握力 左手') &&
+        dialogInputs().includes('最大握力 右手') &&
+        dialogInputs().includes('静息心率'),
+      dialogInputs().join(' | '),
+    );
+    check(
+      '整日弹层回填了今天的体重',
+      dialogValue('体重') === '71.5',
+      `实际 ${String(dialogValue('体重'))}`,
+    );
+    const todayBodyBefore = await bodyOn(todayStr());
+    const todayGripBefore = await measureOn(gripType.id, todayStr());
+
+    await typeInto('日期', '2026-08-24');
+    // 这一条同时锁住那个坑：useLiveQuery 换 deps 不会把结果重置成 undefined，
+    // 所以「弹层自己拿着日期、同一个实例接着渲染」的写法会把上一天的值填进来
+    check(
+      '换到空白日后体重框自己清空了，不是还留着上一天的值',
+      await waitFor(() => dialogValue('体重') === ''),
+      `实际 ${String(dialogValue('体重'))}`,
+    );
+    check(
+      '握力框也清空了',
+      dialogValue('最大握力 右手') === '',
+      `实际 ${String(dialogValue('最大握力 右手'))}`,
+    );
+    await typeInto('体重', '74.4');
+    await clickDialogButton('保存');
+    check('整日弹层保存后关闭', !dialogOpen());
+    check(
+      '新日期拿到了新值',
+      await waitForAsync(async () => (await bodyOn('2026-08-24'))?.weightKg === 74.4),
+      `实际 ${String((await bodyOn('2026-08-24'))?.weightKg)}`,
+    );
+    const todayBodyAfter = await bodyOn(todayStr());
+    const todayGripAfter = await measureOn(gripType.id, todayStr());
+    check(
+      '原来那天的体重一条不少，字段也没变',
+      todayBodyAfter?.weightKg === todayBodyBefore?.weightKg &&
+        todayBodyAfter?.bodyFatPct === todayBodyBefore?.bodyFatPct,
+      `之前 ${todayBodyBefore?.weightKg}/${todayBodyBefore?.bodyFatPct}，之后 ${todayBodyAfter?.weightKg}/${todayBodyAfter?.bodyFatPct}`,
+    );
+    check(
+      '原来那天的握力也一条不少',
+      todayGripAfter?.values.left === todayGripBefore?.values.left &&
+        todayGripAfter?.values.right === todayGripBefore?.values.right,
+      `之前 ${JSON.stringify(todayGripBefore?.values)}，之后 ${JSON.stringify(todayGripAfter?.values)}`,
+    );
+
+    // ── ⑥ 单项弹层改日期同理：换一天 = 换一个编辑对象 ──
+    await showAllBodyRows();
+    await clickAria('修改 2026-08-24 的身体数据');
+    check('打开 08-24 那条', dialogValue('体重') === '74.4', `实际 ${String(dialogValue('体重'))}`);
+    await typeInto('日期', '2026-08-25');
+    check(
+      '换到空白日后框已清空',
+      await waitFor(() => dialogValue('体重') === ''),
+      `实际 ${String(dialogValue('体重'))}`,
+    );
+    await typeInto('体重', '75.1');
+    await clickDialogButton('保存');
+    check(
+      '新日期拿到了 75.1',
+      await waitForAsync(async () => (await bodyOn('2026-08-25'))?.weightKg === 75.1),
+      `实际 ${String((await bodyOn('2026-08-25'))?.weightKg)}`,
+    );
+    check(
+      '原来那天（08-24）那条原封不动',
+      (await bodyOn('2026-08-24'))?.weightKg === 74.4,
+      `实际 ${String((await bodyOn('2026-08-24'))?.weightKg)}`,
+    );
+
+    // ── ⑦ 已归档的指标也要能改历史 ──
+    // 归档只是「不再每天记」，不是「以前的记录不能改」。而默认那档查询会把归档的排除掉，
+    // 换单项弹层之前，这条路径靠一个 focusTypeId 硬塞进来才走得通
+    await click('指标库');
+    await clickAria('查看 静息心率');
+    check('进入静息心率详情', headerTitle() === '静息心率', `实际落在「${headerTitle()}」`);
+    await clickExactButton('归档这个指标');
+    check('归档后详情页标出已归档', has('已归档'), `实际：${text().slice(0, 200)}`);
+    await click('‹');
+    await clickExactButton('查看已归档（1）');
+    await clickAria('查看 静息心率');
+    await clickAria('修改 2026-08-15 的记录');
+    check('归档指标的历史行也能打开弹层', dialogOpen());
+    check(
+      '弹层里是静息心率那个框，也没有体重',
+      dialogInputs().includes('静息心率') && !dialogInputs().includes('体重'),
+      dialogInputs().join(' | '),
+    );
+    check(
+      '回填了那天的 58',
+      dialogValue('静息心率') === '58',
+      `实际 ${String(dialogValue('静息心率'))}`,
+    );
+    await clickDialogButton('关闭');
+    // 归档是全局状态，用完必须还原 —— 后面每一节都在同一份库上接着跑
+    await clickExactButton('取消归档');
+    check('取消归档后又能归档了', has('归档这个指标'), `实际：${text().slice(0, 200)}`);
+    await click('‹');
+    await click('‹');
+    check('退回身体页', headerTitle() === '身体', `实际落在「${headerTitle()}」`);
   });
 
   console.log('\n▸ 进步页');

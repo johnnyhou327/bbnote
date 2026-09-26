@@ -10,6 +10,7 @@ import {
   MAX_COMPONENTS,
   MEASURE_CATEGORY_LABEL,
   componentValue,
+  type DateStr,
   type ID,
   type MeasureCategory,
   type MeasureType,
@@ -18,7 +19,8 @@ import { ChipGroup, ConfirmSheet, Empty, Header, Sheet, Stat, StatRow } from '..
 import { AppIcon } from '../components/icons';
 import { Legend, LineChart, type LineSeries } from '../components/charts/LineChart';
 import { seriesColor } from '../components/charts/chartUtils';
-import { BodyDaySheet, componentLabel } from '../components/BodyDaySheet';
+import { componentLabel } from '../components/BodyDaySheet';
+import { DayItemSheet } from '../components/DayItemSheet';
 import { useLatestMeasureByType, useMeasureTypes, useMeasuresOfType } from '../hooks/useData';
 import { useNav } from '../nav';
 import { fromDateStr, humanDay, todayStr } from '../lib/date';
@@ -196,7 +198,21 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
   const nav = useNav();
   const types = useMeasureTypes(true);
   const measures = useMeasuresOfType(typeId);
-  const [recording, setRecording] = useState(false);
+  /**
+   * 弹层按「哪一天」打开，null = 关着。
+   *
+   * 原来是 `recording: boolean` + `initialDate={latest?.date ?? todayStr()}`，
+   * 于是两个入口都落到**最新那条记录的日期**上：
+   *
+   * - 点「记录」想记今天，实际打开的是上次那天，保存后把上次的值改掉 ——
+   *   历史永远加不出新的一天，用户看到的就是「每次只刷新最新值」；
+   * - 点历史里的某一行（aria-label 写着「修改 6月26日 的记录」），打开的
+   *   还是最新那天，那一行的日期根本没被用上 —— 改历史记录这件事做不到。
+   *
+   * 日期是这份数据的主键之一（唯一索引 [typeId+date]），弹层开在哪一天必须是
+   * 调用方明确传进来的，不能由「最新一条」猜。
+   */
+  const [sheetDate, setSheetDate] = useState<DateStr | null>(null);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -251,7 +267,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
             <button
               className="btn btn--primary"
               style={{ minHeight: 36 }}
-              onClick={() => setRecording(true)}
+              onClick={() => setSheetDate(todayStr())}
             >
               记录
             </button>
@@ -286,7 +302,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
                 className="btn btn--primary"
                 onClick={() =>
                   type.isTracked
-                    ? setRecording(true)
+                    ? setSheetDate(todayStr())
                     : void setMeasureTypeTracked(type.id, true)
                 }
               >
@@ -401,33 +417,27 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
             </div>
 
             <div className="section-label">历史记录</div>
+            {/* 每一行都可点，不卡 isTracked：改一条历史记录只需要「那一天的那一项」，
+                和它有没有加入每日记录无关（那个限制是整日弹层时代的遗留 ——
+                那时候弹层里只列已追踪的指标，没加入的进去也找不到输入框） */}
             <div className="card card--flush">
-              {rowsByNewest.map((m) =>
-                type.isTracked ? (
-                  <button
-                    key={m.id}
-                    className="row row--tap"
-                    style={{ width: '100%', textAlign: 'left' }}
-                    aria-label={`修改 ${m.date} 的记录`}
-                    onClick={() => setRecording(true)}
-                  >
-                    <div className="row__main">
-                      <div className="row__value" style={{ textAlign: 'left' }}>
-                        {formatValues(type, m.values) ?? '—'}
-                      </div>
-                      <div className="row__sub">{humanDay(m.date)}</div>
+              {rowsByNewest.map((m) => (
+                <button
+                  key={m.id}
+                  className="row row--tap"
+                  style={{ width: '100%', textAlign: 'left' }}
+                  aria-label={`修改 ${m.date} 的记录`}
+                  onClick={() => setSheetDate(m.date)}
+                >
+                  <div className="row__main">
+                    <div className="row__value" style={{ textAlign: 'left' }}>
+                      {formatValues(type, m.values) ?? '—'}
                     </div>
-                    <span className="row__chevron">›</span>
-                  </button>
-                ) : (
-                  <div className="row" key={m.id}>
-                    <div className="row__main">
-                      <div className="row__value">{formatValues(type, m.values) ?? '—'}</div>
-                      <div className="row__sub">{humanDay(m.date)}</div>
-                    </div>
+                    <div className="row__sub">{humanDay(m.date)}</div>
                   </div>
-                ),
-              )}
+                  <span className="row__chevron">›</span>
+                </button>
+              ))}
             </div>
             {!type.isTracked && (
               <div
@@ -438,7 +448,7 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
                   lineHeight: 1.6,
                 }}
               >
-                加入每日记录之后，点某一行就能改那天的数据。
+                点某一行就能改那天的数据。想每天都能记它，先加入每日记录。
               </div>
             )}
           </>
@@ -475,11 +485,15 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
         )}
       </div>
 
-      {recording && (
-        <BodyDaySheet
-          initialDate={latest?.date ?? todayStr()}
-          focusTypeId={type.id}
-          onClose={() => setRecording(false)}
+      {/* 只编辑这一个指标：改历史记录时，用户要改的就是这一项，不该被当天的
+          体重体脂挡在门外。key={date} 的理由见 BodyDaySheet 的注释 */}
+      {sheetDate && (
+        <DayItemSheet
+          key={sheetDate}
+          initialDate={sheetDate}
+          onDateChange={setSheetDate}
+          target={{ kind: 'measure', typeId: type.id }}
+          onClose={() => setSheetDate(null)}
         />
       )}
 

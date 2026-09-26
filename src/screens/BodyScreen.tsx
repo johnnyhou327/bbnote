@@ -5,6 +5,7 @@ import { Empty, Header, Sheet, Stat, StatGrid, StatRow } from '../components/ui'
 import { Legend, LineChart, type LineSeries } from '../components/charts/LineChart';
 import { CHART } from '../components/charts/chartUtils';
 import { BodyDaySheet, componentLabel } from '../components/BodyDaySheet';
+import { DayItemSheet } from '../components/DayItemSheet';
 import {
   useBodyMetrics,
   useLatestMeasureByType,
@@ -61,8 +62,18 @@ export function BodyScreen() {
   const settings = useSettings();
   const measureTypes = useMeasureTypes();
   const latestMeasures = useLatestMeasureByType();
-  // 弹层按「哪一天」打开。null = 关着
-  const [sheetDate, setSheetDate] = useState<DateStr | null>(null);
+  /**
+   * 打开的是哪一张弹层、开在哪一天。null = 关着。
+   *
+   * 两个入口各弹一张：右上角「记录」弹**整日**表单（一次记完今天的一整套），
+   * 点体重记录里的某一行弹**单项**表单（那一行是体重体脂，就只改体重体脂）。
+   * 点哪一行就改哪一行，是从「用户想改一条历史握力，却被要求先填当天的体重体脂」
+   * 这件事上学的。
+   *
+   * 日期存在这里、而不是弹层内部，是为了能用 key 让弹层在换日期时整个重建 ——
+   * 理由见 BodyDaySheet 的注释，写错了会读到上一天的旧值。
+   */
+  const [sheet, setSheet] = useState<{ kind: 'day' | 'body'; date: DateStr } | null>(null);
   const [showTable, setShowTable] = useState(false);
   const [askHeight, setAskHeight] = useState(false);
   const [showAllRecords, setShowAllRecords] = useState(false);
@@ -144,7 +155,7 @@ export function BodyScreen() {
           <button
             className="btn btn--primary"
             style={{ minHeight: 36 }}
-            onClick={() => setSheetDate(todayStr())}
+            onClick={() => setSheet({ kind: 'day', date: todayStr() })}
           >
             记录
           </button>
@@ -158,7 +169,7 @@ export function BodyScreen() {
             title="还没有身体数据"
             body="每天固定时间称一次体重（建议早上空腹、上完厕所后），连续记录两周以上才看得出趋势"
             action={
-              <button className="btn btn--primary" onClick={() => setSheetDate(todayStr())}>
+              <button className="btn btn--primary" onClick={() => setSheet({ kind: 'day', date: todayStr() })}>
                 记录一条
               </button>
             }
@@ -404,7 +415,7 @@ export function BodyScreen() {
                   className="row row--tap"
                   style={{ width: '100%', textAlign: 'left' }}
                   aria-label={`修改 ${m.date} 的身体数据`}
-                  onClick={() => setSheetDate(m.date)}
+                  onClick={() => setSheet({ kind: 'body', date: m.date })}
                 >
                   <div className="row__main">
                     <div className="row__title num">
@@ -425,7 +436,26 @@ export function BodyScreen() {
         )}
       </div>
 
-      {sheetDate && <BodyDaySheet initialDate={sheetDate} onClose={() => setSheetDate(null)} />}
+      {/* key={date}：换日期时整个重建，让新实例自己去查新那天的数据。
+          不加 key 的话 useLiveQuery 会带着上一天的结果接着渲染，表单就拿着
+          上一天的体重当自己的初值 —— 用户报过的「改日期把体重搬过去」就是这么来的 */}
+      {sheet?.kind === 'day' && (
+        <BodyDaySheet
+          key={sheet.date}
+          initialDate={sheet.date}
+          onDateChange={(date) => setSheet({ kind: 'day', date })}
+          onClose={() => setSheet(null)}
+        />
+      )}
+      {sheet?.kind === 'body' && (
+        <DayItemSheet
+          key={sheet.date}
+          initialDate={sheet.date}
+          onDateChange={(date) => setSheet({ kind: 'body', date })}
+          target={{ kind: 'body' }}
+          onClose={() => setSheet(null)}
+        />
+      )}
 
       {askHeight && (
         <HeightPrompt

@@ -41,6 +41,7 @@ import {
   getActiveSession,
   getAIContextSnapshot,
   getAIThread,
+  getBodyMetricByDate,
   getExerciseHistory,
   getLastSessionTemplate,
   getMeasureType,
@@ -1073,6 +1074,30 @@ async function main() {
 
   await deleteSession(session2.id);
   eq('删除训练后其记录消失', (await listSessions()).length, 1);
+
+  console.log('\n▸ 按天取身体数据 / 单项写入');
+  // 「改某一天的体重」这条路上的第一个查询就是 getBodyMetricByDate。
+  // 它以前零覆盖，而它返回 undefined 的两种含义（那天没记 / 被软删了）只在这里分得开
+  eq('取到当天的记录', (await getBodyMetricByDate('2026-09-08'))?.weightKg, 69);
+  eq('从来没记过的那天是 undefined', await getBodyMetricByDate('2026-05-01'), undefined);
+  const sep8 = (await listBodyMetrics()).find((m) => m.date === '2026-09-08')!;
+  await deleteBodyMetric(sep8.id);
+  eq('软删除的那天也是 undefined', await getBodyMetricByDate('2026-09-08'), undefined);
+  await upsertBodyMetric('2026-09-08', { weightKg: 69, bodyFatPct: null });
+  eq('复活后取回的是原来那条', (await getBodyMetricByDate('2026-09-08'))?.id, sep8.id);
+
+  // 界面上的单项编辑靠的就是这套 ...patch 语义：只提交这一项，同一天的另一项保持原值。
+  // 它要是退化成整行覆盖，用户「只改历史握力」或者「只改体重」就会把当天的另一项清掉
+  await upsertBodyMetric('2026-06-15', { weightKg: 72.4, bodyFatPct: 19.1 });
+  await upsertBodyMetric('2026-06-15', { weightKg: 72.9 });
+  eq('只传体重时体重被更新', (await getBodyMetricByDate('2026-06-15'))?.weightKg, 72.9);
+  eq('没传的体脂率保持原值', (await getBodyMetricByDate('2026-06-15'))?.bodyFatPct, 19.1);
+  await upsertBodyMetric('2026-06-15', { bodyFatPct: 18.4 });
+  eq('只传体脂时体脂被更新', (await getBodyMetricByDate('2026-06-15'))?.bodyFatPct, 18.4);
+  eq('没传的体重保持原值', (await getBodyMetricByDate('2026-06-15'))?.weightKg, 72.9);
+  await upsertBodyMetric('2026-06-15', { bodyFatPct: null });
+  eq('显式传 null 才是清掉那一项', (await getBodyMetricByDate('2026-06-15'))?.bodyFatPct, null);
+  eq('清一项不会连另一项一起清', (await getBodyMetricByDate('2026-06-15'))?.weightKg, 72.9);
 
   console.log('\n▸ 日期工具');
   eq('日期格式化不带时区偏移', toDateStr(new Date(2026, 8, 22)), '2026-09-22');

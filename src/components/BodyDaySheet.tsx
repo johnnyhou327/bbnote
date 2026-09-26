@@ -9,33 +9,41 @@ import {
   upsertMeasure,
 } from '../db/repo';
 import { SINGLE_COMPONENT_KEY, componentValue } from '../db/types';
-import type { BodyMetric, DateStr, ID, Measure, MeasureType } from '../db/types';
+import type { BodyMetric, DateStr, Measure, MeasureType } from '../db/types';
 import { ConfirmSheet, Sheet } from './ui';
 import { useMeasureTypes, useMeasuresByDate, useSettings } from '../hooks/useData';
 import { todayStr } from '../lib/date';
 
 /**
- * 「记录这一天的身体数据」弹层。
+ * 「记录这一天的身体数据」弹层：体重、体脂率、身高，以及所有已加入每日记录的指标。
+ * 身体页右上角的「记录」用它 —— 一次把今天的一整套记完。
  *
- * 它管一天的**全部**身体数据：体重、体脂率、身高，以及所有已加入每日记录的指标。
- * 按日期做身份，而不是按某一条记录 —— 所以指标详情页和历史列表点某一天进来，
- * 用的是同一个弹层，改数据只有这一个入口。
+ * **只管一整天，不管单项**。点某条历史记录（「最大握力 8月25日」）要改单独一项时
+ * 走 `DayItemSheet`，那边不会顺手把体重体脂也写一遍。
+ *
+ * **日期由调用方持有**（`initialDate` + `onDateChange`），弹层自己不含日期 state。
+ * 调用方要用 `key={日期}` 让弹层在换日期时整个重建，原因见下面那段注释 —— 这不是风格
+ * 问题，写错了就会把用户报过的「体重被搬到别的日期」换个症状带回来。
  *
  * 数据全部加载完才挂载里面的表单，表单的初始值就从 props 同步读出来，
  * 于是完全没有「弹层先渲染、异步数据后到、于是输入框停在空值」这类竞态。
  */
 export function BodyDaySheet({
   initialDate,
-  focusTypeId,
+  onDateChange,
   onClose,
 }: {
   initialDate: DateStr;
   /**
-   * 强制把这个指标放进来，即使它没有加入每日记录。
-   * 从某个指标自己的详情页进来时用 —— 那边点「记录」的意图很明确，
-   * 要是弹层里压根没有它的输入框，这一下就等于什么都没发生
+   * 用户把日期改成另一天。**调用方必须换 key 重建本组件**，不要只是改 initialDate。
+   *
+   * useLiveQuery 在 deps 变化时不把结果重置为 undefined（内部 hasResult 跨 deps 保留），
+   * 所以「改日期后同一个实例继续渲染」的那一帧里，dayBody / measures 还是**上一天**的，
+   * 下面那道 `if (!dayBody …) return null` 拦不住，带新 key 的表单会拿上一天的体重当
+   * 自己的初值，然后写进新日期。换 key 重建之后，新实例的 deps 从出生到销毁都不变，
+   * 陈旧值窗口根本不存在。
    */
-  focusTypeId?: ID;
+  onDateChange: (date: DateStr) => void;
   onClose: () => void;
 }) {
   // 包一层对象：useLiveQuery 加载中返回 undefined，而「那天没有记录」也返回 undefined，
@@ -51,10 +59,11 @@ export function BodyDaySheet({
 
   return (
     <DayForm
-      initialDate={initialDate}
+      date={initialDate}
+      onDateChange={onDateChange}
       body={dayBody.row}
       measures={measures}
-      types={types.filter((t) => t.isTracked || t.id === focusTypeId)}
+      types={types.filter((t) => t.isTracked)}
       settingsHeight={settings.heightCm ?? null}
       onClose={onClose}
     />
@@ -69,21 +78,22 @@ const toNum = (s: string): number | null => (isBlank(s) || isBad(s) ? null : Num
 const cellKey = (typeId: string, componentKey: string) => `${typeId}:${componentKey}`;
 
 function DayForm({
-  initialDate,
+  date,
+  onDateChange,
   body,
   measures,
   types,
   settingsHeight,
   onClose,
 }: {
-  initialDate: DateStr;
+  date: DateStr;
+  onDateChange: (date: DateStr) => void;
   body: BodyMetric | undefined;
   measures: Measure[];
   types: MeasureType[];
   settingsHeight: number | null;
   onClose: () => void;
 }) {
-  const [date, setDate] = useState(initialDate);
   const [weight, setWeight] = useState(body?.weightKg ? String(body.weightKg) : '');
   const [fat, setFat] = useState(body?.bodyFatPct ? String(body.bodyFatPct) : '');
   const [height, setHeight] = useState(
@@ -106,23 +116,28 @@ function DayForm({
   const bodyCells = [weight, fat];
   const allCells = [...bodyCells, ...types.flatMap((t) => t.components.map((c) => cells[cellKey(t.id, c.key)] ?? ''))];
   const anythingFilled = allCells.some((s) => !isBlank(s));
-  // 有东西可清空也算「可保存」：把某天记错的值全删掉是正当操作
   const hasExisting = Boolean(body) || measures.length > 0;
-  const valid = !allCells.some(isBad) && (anythingFilled || hasExisting);
+  // 全空时不给保存。整屏都空着按下保存，本来就是「这一天什么都没有」的意思 ——
+  // 那件事归「删除」按钮管，两条路径各有各的名字，用户不用猜按下哪个会发生什么。
+  // （以前允许全空保存，看起来无害，但它正是「点错了就悄悄删掉一天」的入口）
+  const valid = !allCells.some(isBad) && anythingFilled;
+  // 将来那一天不给存：日期框的 max 只是 UI 提示，不是校验
+  const futureDate = date > todayStr();
 
   const save = () => {
     const weightKg = toNum(weight);
     const bodyFatPct = toNum(fat);
     const nextHeight = toNum(height);
-    const moved = date !== initialDate;
 
     void (async () => {
       // 1. 体重那一行。两个字段都空、而且原本也没有 —— 不写。
-      //    否则「只记了握力」的那天会凭空多出一条空体重记录
+      //    否则「只记了握力」的那天会凭空多出一条空体重记录。
+      //    原本有、现在两项都留空 = 这天没量体重，把那一条去掉 —— 和下面指标「留空
+      //    就是没测」是同一套语义，不搞两套。
+      //    （「整屏全空」这种情况到不了这里：全空时保存按钮是禁用的，那种意图归「删除」）
       if (weightKg !== null || bodyFatPct !== null) {
         await upsertBodyMetric(date, { weightKg, bodyFatPct });
       } else if (body) {
-        // 原本有、现在清空了：留一条空记录会让「那天到底记没记」说不清
         await deleteBodyMetric(body.id);
       }
 
@@ -136,17 +151,20 @@ function DayForm({
         await upsertMeasure(date, type.id, values);
       }
 
-      // 3. 改了日期 = 把这条记录搬过去。旧日期上不能原样再留一份
-      if (moved) {
-        if (body) await deleteBodyMetric(body.id);
-        for (const m of measures) await deleteMeasure(m.id);
-      }
-
-      // 身高一年也不变一次，所以存在设置里，不作为每日观测的指标。
-      // BMI 由它和体重实时算出来
+      // 3. 身高一年也不变一次，所以存在设置里，不作为每日观测的指标。
+      //    BMI 由它和体重实时算出来
       if (nextHeight !== null && nextHeight !== settingsHeight) {
         await updateSettings({ heightCm: nextHeight });
       }
+      onClose();
+    })();
+  };
+
+  /** 删除这天的全部数据。原来躺在 save() 的一条分支里，现在只有这一个入口 */
+  const removeDay = () => {
+    void (async () => {
+      if (body) await deleteBodyMetric(body.id);
+      for (const m of measures) await deleteMeasure(m.id);
       onClose();
     })();
   };
@@ -169,13 +187,17 @@ function DayForm({
               删除
             </button>
           )}
-          <button className="btn btn--primary btn--block" disabled={!valid} onClick={save}>
+          <button
+            className="btn btn--primary btn--block"
+            disabled={!valid || futureDate}
+            onClick={save}
+          >
             保存
           </button>
         </div>
       }
     >
-      <div className="field" style={{ padding: '0 0 12px' }}>
+      <div className="field" style={{ padding: '0 0 4px' }}>
         <div className="field__label">日期</div>
         <input
           className="input"
@@ -183,9 +205,17 @@ function DayForm({
           value={date}
           max={todayStr()}
           aria-label="日期"
-          onChange={(e) => setDate(e.target.value)}
+          onChange={(e) => {
+            // 日期框在部分状态下会先给出空串（用户正在改），那不是一次「换一天」
+            if (e.target.value) onDateChange(e.target.value);
+          }}
           style={{ width: 160 }}
         />
+      </div>
+      {/* 换日期不是「把这些数搬过去」，是「换一个编辑对象」：表单会重新载入新那天的数据，
+          原来那天一条都不会少。不写清楚的话，用户会以为自己在搬数据 */}
+      <div style={{ marginBottom: 14, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+        改日期只是换一天来编辑，原来那天的记录不会动。
       </div>
 
       <div className="field" style={{ padding: '0 0 12px' }}>
@@ -300,16 +330,10 @@ function DayForm({
     {confirmDelete && (
       <ConfirmSheet
         title="删除这天的记录"
-        message={`将删除 ${initialDate} 的体重、体脂和当天记录的全部指标。`}
+        message={`将删除 ${date} 的体重、体脂和当天记录的全部指标。`}
         confirmLabel="删除"
         danger
-        onConfirm={() => {
-          void (async () => {
-            if (body) await deleteBodyMetric(body.id);
-            for (const m of measures) await deleteMeasure(m.id);
-            onClose();
-          })();
-        }}
+        onConfirm={removeDay}
         onClose={() => setConfirmDelete(false)}
       />
     )}
