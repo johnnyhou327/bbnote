@@ -1,0 +1,2335 @@
+import {
+  EQUIPMENT_LABEL,
+  EQUIPMENTS,
+  GOAL_METRICS,
+  GOAL_METRIC_LABEL,
+  GOAL_METRIC_UNIT,
+  GOAL_STATUS_LABEL,
+  GOAL_STATUSES,
+  METRIC_TYPES,
+  METRIC_TYPE_LABEL,
+  MUSCLE_GROUPS,
+  MUSCLE_GROUP_LABEL,
+  type BodyMetric,
+  type DateStr,
+  type Exercise,
+  type Goal,
+  type GoalMetric,
+  type ID,
+  type MeasureType,
+  type MetricType,
+  type MuscleGroup,
+} from '../db/types';
+import {
+  createExercise,
+  createGoal,
+  getAIContextSnapshot,
+  getBodyMetricByDate,
+  getExerciseHistory,
+  getGoal,
+  getTrainingStatsInRange,
+  getWorkoutLogInRange,
+  listBodyMetrics,
+  listExercises,
+  listGoals,
+  listMeasureTypes,
+  listMeasures,
+  listMeasuresByType,
+  listSessions,
+  logWorkout,
+  type LogWorkoutSetInput,
+  updateExercise,
+  updateGoal,
+  upsertBodyMetric,
+  upsertMeasure,
+} from '../db/repo';
+import { computeRecord, goalAchieved, roundTo, weightTrend } from './calc';
+import { addDays, fromDateStr, toDateStr, todayStr } from './date';
+import type { ToolDef } from './llm';
+
+/**
+ * AI 助手能调用的工具 —— 只读。
+ *
+ * ## 权限边界（**改动前务必读**）
+ *
+ * 用户的原话是「除了大模型配置的 apikey 等信息，都可以放权让大模型读到」。
+ * 所以这里读动作、训练、组、身体、指标、目标六张表是**许可内的**，
+ * 而 `db.aiProviders` **一行都不许碰**：API Key、baseUrl、模型名绝不进工具结果，
+ * 也不进任何发给模型的内容。要加新工具时先问一句「它读的表里有没有 aiProviders」。
+ *
+ * 写操作一律不做。将来要加，必须先有「每次写都在聊天里弹确认卡」那一层。
+ *
+ * ## 为什么要有工具，而不是把数据都塞进摘要
+ *
+ * 摘要有硬上限（`MAX_CONTEXT_CHARS`），每个动作每场训练只能留一个代表值。
+ * 2026-10-13 用户练了 8 组重量次数各不相同的硬拉，模型从「最重一组 140kg×3」
+ * 读成了「8 组 140kg×3」。工具是唯一的解法：**要精确数字就现查**，
+ * 而摘要退化成「该去查什么」的索引。
+ *
+ * 因此 `get_workouts` **逐组**返回，任何「取一组代表」的优化都会重新造出那个 bug。
+ */
+
+/** 工具结果给模型的字符上限。超了要显式写 `truncated`，不许静默截断 */
+export const TOOL_RESULT_MAX_CHARS = 6000;
+
+/** 每次工具调用的产出。`label` 是给界面看的一行中文，`json` 是给模型看的 */
+export interface ToolCallResult {
+  name: string;
+  ok: boolean;
+  json: string;
+  label: string;
+  /**
+   * 用户在确认卡上点了取消。
+   *
+   * 界面靠它把活动行画成淡色的「（已取消）」；模型那边也靠正文里那句
+   * 「不要重试同一个写」知道这不是失败，而是用户不想这么做。
+   */
+  denied?: boolean;
+}
+
+// ─────────────────────────────────────────────────────────
+// 参数表
+// ─────────────────────────────────────────────────────────
+
+const DATE_DESC = '本地日期，格式 YYYY-MM-DD，例如 2026-10-13';
+/** 两个区间工具共用的一句：模型张口就编日期，得明说可以省 */
+const DEFAULT_RANGE_DESC = '省略则默认最近 28 天。不要自己编日期，拿不准就不传。';
+
+/**
+ * 工具表。名字和参数是**模型看的 API**，措辞直接决定它会不会调对 ——
+ * 描述里刻意写死「必须用这个查」和「不要用摘要」，因为摘要就在同一个上下文里，
+ * 不明确说模型会图省事直接念摘要。
+ *
+ * 读、写分成两张表、再合成一张发给模型：分表只为了能精确断言那条边界
+ * （每个写工具都必须走确认卡），对模型那边是同一份 `AI_TOOLS`。
+ */
+export const AI_READ_TOOLS: ToolDef[] = [
+  {
+    name: 'search_exercises',
+    description:
+      '按名字或肌群搜索动作库，拿到动作的 id、标准名和当前是否归档。名字不确定、或者不确定用户说的具体是哪个动作时，先用它。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: '动作名关键词，中英文都行，例如「硬拉」「bench」。省略则列出全部',
+        },
+        muscleGroup: { type: 'string', enum: MUSCLE_GROUPS, description: '只看某一块肌群' },
+        includeArchived: { type: 'boolean', description: '是否包含已归档的动作，默认 false' },
+      },
+    },
+  },
+  {
+    name: 'get_workouts',
+    description:
+      '查某段时间里的训练记录，**逐组**返回每一组的重量、次数、RIR、是否热身。用户问「某天/某段时间做了哪几组」「那天怎么练的」「深蹲做了几组」时必须用这个，不要用摘要里的数字 —— 摘要每个动作只给了最重的那一组。',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: {
+          type: 'string',
+          description: `起始日期（含）。${DATE_DESC}。${DEFAULT_RANGE_DESC}`,
+        },
+        to: { type: 'string', description: `结束日期（含）。${DATE_DESC}` },
+        exercise: {
+          type: 'string',
+          description: '只看某个动作，填动作名或动作 id。省略则返回窗口内的全部动作',
+        },
+        includeWarmup: {
+          type: 'boolean',
+          description: '是否包含热身组，默认 true。用户只关心正式组时可以传 false',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_exercise_history',
+    description:
+      '某个动作的完整历史：逐组记录 + 个人纪录（最重的一组、估算 1RM、按次数细分的最佳重量）。用户问「我的硬拉 PR 多少」「这个动作最近怎么样」时用它，别用摘要里那句概览。',
+    parameters: {
+      type: 'object',
+      properties: {
+        exercise: { type: 'string', description: '动作名或动作 id，必填' },
+        from: { type: 'string', description: `起始日期（含）。省略则查全部历史。${DATE_DESC}` },
+        to: { type: 'string', description: `结束日期（含）。省略则到今天就结束。${DATE_DESC}` },
+      },
+      required: ['exercise'],
+    },
+  },
+  {
+    name: 'get_training_stats',
+    description:
+      '某段时间的训练量汇总：训练次数、总组数、总容量、各肌群组数与占比、周均。用户问「最近练得够不够」「这个月练了几次」「哪个部位练少了」时用它。',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: {
+          type: 'string',
+          description: `起始日期（含）。${DATE_DESC}。${DEFAULT_RANGE_DESC}`,
+        },
+        to: { type: 'string', description: `结束日期（含）。${DATE_DESC}` },
+      },
+    },
+  },
+  {
+    name: 'get_body_metrics',
+    description: '体重、体脂、身高的历史记录与趋势（7 天/28 天变化、周均速率）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: `起始日期（含）。${DATE_DESC}` },
+        to: { type: 'string', description: `结束日期（含）。${DATE_DESC}` },
+        limit: { type: 'number', description: '返回最近多少条，默认 30，上限 120' },
+      },
+    },
+  },
+  {
+    name: 'get_measurements',
+    description:
+      '其他身体指标（围度、血压、握力这类自定义指标）。**不给 metric 时只返回指标清单**，要具体数值时再带 metric 调一次。',
+    parameters: {
+      type: 'object',
+      properties: {
+        metric: {
+          type: 'string',
+          description: '指标名或指标 id，例如「腰围」。省略则只返回指标清单',
+        },
+        from: { type: 'string', description: `起始日期（含）。${DATE_DESC}` },
+        to: { type: 'string', description: `结束日期（含）。${DATE_DESC}` },
+        limit: { type: 'number', description: '返回最近多少条，默认 30，上限 200' },
+      },
+    },
+  },
+  {
+    name: 'get_goals',
+    description:
+      '当前进行中的目标以及各自的进度（当前值、目标值、还差多少、是否已达成）。',
+    parameters: { type: 'object', properties: {} },
+  },
+];
+
+/** 每个写工具的 description 都以此开头 —— 模型必须先知道「这不会立刻生效」 */
+const WRITE_PREFIX = '写入工具：调用后会在用户面前弹一张确认卡，用户点了确认才会真的写入。';
+
+/**
+ * 写工具表。**这张表里的每一个都必须走确认卡**，一行都不许从 `runTool` 直接执行
+ * （`runTool` 里有专门的防御分支）。
+ *
+ * 刻意没有的东西：任何 delete / remove / 清空类工具，以及改历史组的 set 工具。
+ * 动作只归档，历史记录一条都不动。
+ */
+export const AI_WRITE_TOOLS: ToolDef[] = [
+  {
+    name: 'create_exercise',
+    description: `${WRITE_PREFIX}往动作库里加一个新动作。**先调 search_exercises 查重**，已经有同名的就改用 update_exercise。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '动作名，例如「保加利亚分腿蹲」' },
+        nameEn: { type: 'string', description: '英文名，可不填' },
+        muscleGroup: { type: 'string', enum: MUSCLE_GROUPS, description: '主要练的肌群' },
+        equipment: { type: 'string', enum: EQUIPMENTS, description: '器材' },
+        metricType: {
+          type: 'string',
+          enum: METRIC_TYPES,
+          description: '怎么记这一组。默认 weight_reps（重量 × 次数）',
+        },
+        secondaryMuscles: {
+          type: 'array',
+          items: { type: 'string', enum: MUSCLE_GROUPS },
+          description: '兼练的肌群，最多 3 个',
+        },
+        notes: { type: 'string', description: '动作要领、注意事项' },
+      },
+      required: ['name', 'muscleGroup', 'equipment'],
+    },
+  },
+  {
+    name: 'update_exercise',
+    description: `${WRITE_PREFIX}改动作库里的一个已有动作：改名、改肌群、改器材、改备注，或者归档 / 取消归档。**归档不是删除**，历史记录照旧在。记录方式（metricType）改不了。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        exercise: { type: 'string', description: '动作名或动作 id' },
+        name: { type: 'string', description: '新的动作名' },
+        nameEn: { type: 'string', description: '新的英文名' },
+        muscleGroup: { type: 'string', enum: MUSCLE_GROUPS, description: '新的主要肌群' },
+        equipment: { type: 'string', enum: EQUIPMENTS, description: '新的器材' },
+        secondaryMuscles: {
+          type: 'array',
+          items: { type: 'string', enum: MUSCLE_GROUPS },
+          description: '新的兼练肌群',
+        },
+        notes: { type: 'string', description: '新的备注' },
+        archived: {
+          type: 'boolean',
+          description: 'true 归档（新建训练时不再出现在列表里），false 取消归档',
+        },
+      },
+      required: ['exercise'],
+    },
+  },
+  {
+    name: 'log_workout',
+    description: `${WRITE_PREFIX}补录一次已经练完的训练，可以指定过去的日期。**每一组都要逐组给出来**：用户说「昨天硬拉 100 做了 5 次、120 做了 3 次」就写两组，不要压成一组。用户没说的重量次数必须先问，不要替他编。动作名不确定时先调 search_exercises。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: `这次训练是哪一天。${DATE_DESC}。不能是将来` },
+        title: { type: 'string', description: '这次训练的名字，例如「拉日」' },
+        notes: { type: 'string', description: '训练备注' },
+        exercises: {
+          type: 'array',
+          description: '这次练的动作，按实际顺序',
+          items: {
+            type: 'object',
+            properties: {
+              exercise: { type: 'string', description: '动作名或动作 id' },
+              sets: {
+                type: 'array',
+                description: '逐组。顺序就是实际练的顺序',
+                items: {
+                  type: 'object',
+                  properties: {
+                    weightKg: { type: 'number', description: '重量（kg）。自重动作为 0' },
+                    reps: { type: 'number', description: '次数。计时类动作用 durationSec 代替' },
+                    durationSec: { type: 'number', description: '持续秒数。计时类动作必填' },
+                    rir: { type: 'number', description: '还剩几次力竭，0 表示力竭' },
+                    isWarmup: { type: 'boolean', description: '是不是热身组' },
+                  },
+                },
+              },
+            },
+            required: ['exercise', 'sets'],
+          },
+        },
+      },
+      required: ['date', 'exercises'],
+    },
+  },
+  {
+    name: 'upsert_body_metric',
+    description: `${WRITE_PREFIX}补录某一天的体重 / 体脂率。一天只留一条记录，同一天再写就是改那一条；没给的项保持原值。身高在设置里改，这里写不了。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: `哪一天。${DATE_DESC}。不能是将来` },
+        weightKg: { type: 'number', description: '体重（kg），20–400' },
+        bodyFatPct: { type: 'number', description: '体脂率（%），1–75' },
+        note: { type: 'string', description: '备注' },
+      },
+      required: ['date'],
+    },
+  },
+  {
+    name: 'upsert_measure',
+    description: `${WRITE_PREFIX}补录某项身体指标某一天的值（血压、腰围、最大握力之类）。**只写列出来的分项**，该指标那天的其他分项保持原值。指标本身要先在指标页建好，这里建不了。分项名用 get_measurements 里看到的那个名字。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: `哪一天。${DATE_DESC}。不能是将来` },
+        metric: { type: 'string', description: '指标名或指标 id，例如「血压」' },
+        values: {
+          type: 'array',
+          description: '要写的分项。没列出来的分项不改',
+          items: {
+            type: 'object',
+            properties: {
+              component: { type: 'string', description: '分项名，例如「收缩压」。单值指标填 value' },
+              value: { type: 'number', description: '数值' },
+            },
+            required: ['component', 'value'],
+          },
+        },
+      },
+      required: ['date', 'metric', 'values'],
+    },
+  },
+  {
+    name: 'create_goal',
+    description: `${WRITE_PREFIX}建一个新目标。起点值可以省略，省略时按库里的当前记录推算。动作相关的指标必须给 exercise。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '目标的名字，例如「卧推上 100kg」' },
+        metric: { type: 'string', enum: GOAL_METRICS, description: '盯的是哪个指标' },
+        exercise: {
+          type: 'string',
+          description: 'metric 是动作相关时必填：动作名或动作 id',
+        },
+        startValue: { type: 'number', description: '起点值。省略则按当前记录推算' },
+        targetValue: { type: 'number', description: '目标值' },
+        direction: {
+          type: 'string',
+          enum: ['increase', 'decrease'],
+          description: '往哪个方向走。省略则按目标值与起点值的大小关系判断',
+        },
+        startDate: { type: 'string', description: `开始日期。${DATE_DESC}。默认今天` },
+        targetDate: { type: 'string', description: `目标日期。${DATE_DESC}。不能早于开始日期` },
+      },
+      required: ['title', 'metric', 'targetValue', 'targetDate'],
+    },
+  },
+  {
+    name: 'update_goal_status',
+    description: `${WRITE_PREFIX}把目标标成已达成或已放弃，也可以改回进行中。没有「删除目标」这回事。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: '目标的名字或 id' },
+        status: { type: 'string', enum: GOAL_STATUSES, description: '改成什么状态' },
+      },
+      required: ['goal', 'status'],
+    },
+  },
+];
+
+/**
+ * 发给模型的完整工具表。写工具也在里面 —— 但它们**只可能**经 `prepareWrite`
+ * 交出一个 `apply` 闭包，而调用方（hook）只在用户点过确认之后才调它。
+ */
+export const AI_TOOLS: ToolDef[] = [...AI_READ_TOOLS, ...AI_WRITE_TOOLS];
+
+/** 上面那张表的全部工具名，用于未知工具时回一条有用的错 */
+export const AI_TOOL_NAMES: string[] = AI_TOOLS.map((t) => t.name);
+
+/** 写工具的名单。判定走它，不要用命名前缀猜 */
+const WRITE_TOOL_NAMES = new Set(AI_WRITE_TOOLS.map((t) => t.name));
+
+export function isWriteTool(name: string): boolean {
+  return WRITE_TOOL_NAMES.has(name);
+}
+
+// ─────────────────────────────────────────────────────────
+// 参数读取
+// ─────────────────────────────────────────────────────────
+
+type Args = Record<string, unknown>;
+
+function readString(args: Args, key: string): string | null {
+  const v = args[key];
+  return typeof v === 'string' && v.trim() !== '' ? v.trim() : null;
+}
+
+function readBool(args: Args, key: string, fallback: boolean): boolean {
+  const v = args[key];
+  return typeof v === 'boolean' ? v : fallback;
+}
+
+/** 日期参数。非法日期**必须报错**，不能悄悄变成 1970 或者被 Date 自动进位 */
+function readDate(args: Args, key: string): Date | null | 'bad' {
+  const raw = readString(args, key);
+  if (raw === null) return null;
+  const m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(raw);
+  if (!m) return 'bad';
+  const s: DateStr = `${m[1]}-${m[2]?.padStart(2, '0')}-${m[3]?.padStart(2, '0')}`;
+  const d = fromDateStr(s);
+  // 2026-02-31 这种会被 Date 悄悄进位成 3 月 3 日，回头对不上就查不出原因
+  return toDateStr(d) === s ? d : 'bad';
+}
+
+interface Window {
+  from: Date;
+  to: Date;
+  fromStr: DateStr;
+  toStr: DateStr;
+  /** 默认窗口，模型没给日期 */
+  isDefault: boolean;
+}
+
+/**
+ * 解出半开区间 `[from, to)`。
+ *
+ * `to` 传进来是「含当天」的，所以加一天变成开区间端点 —— 与 `recentDayRange`
+ * 同一条规矩：取整到天，今天刚记的那组不会因为调用发生在几分几秒而漏掉。
+ */
+function readWindow(args: Args, defaultDays = 28): Window | { error: string } {
+  const fromRaw = readDate(args, 'from');
+  const toRaw = readDate(args, 'to');
+  if (fromRaw === 'bad' || toRaw === 'bad') {
+    return { error: `日期格式不对，要 ${DATE_DESC}` };
+  }
+
+  const to = addDays(toRaw ?? new Date(), 1);
+  const from = fromRaw ?? addDays(to, -defaultDays);
+  if (from.getTime() >= to.getTime()) return { error: '起始日期必须早于结束日期' };
+
+  return {
+    from,
+    to,
+    fromStr: toDateStr(from),
+    // 回显给模型的是「含当天」的那一天，不是开区间端点 —— 否则模型会以为少算了一天
+    toStr: toDateStr(addDays(to, -1)),
+    isDefault: fromRaw === null && toRaw === null,
+  };
+}
+
+// ─────────────────────────────────────────────────────────
+// 动作名 → 动作
+// ─────────────────────────────────────────────────────────
+
+export interface ExerciseCandidate {
+  id: ID;
+  name: string;
+  muscleGroup: string;
+}
+
+export type ExerciseMatch =
+  | { ok: true; exercise: Exercise }
+  | { ok: false; error: string; candidates: ExerciseCandidate[] };
+
+function toCandidate(e: Exercise): ExerciseCandidate {
+  return { id: e.id, name: e.name, muscleGroup: MUSCLE_GROUP_LABEL[e.muscleGroup] };
+}
+
+/**
+ * 把用户/模型写的「硬拉」换成一个确切的动作。
+ *
+ * **顺序是刻意的**：先精确匹配，再子串匹配。仓库里查动作只有 `seed:<key>`
+ * 这一条路，没有任何按名字查的机制，所以这里是新写的 —— 而按名字子串匹配
+ * 正是最初那个 bug 的来源：「硬拉」会同时命中「罗马尼亚硬拉」(seed:romanian-dl)
+ * 和「硬拉」(seed:deadlift)，模型于是可能拿着罗马尼亚硬拉的组去回答硬拉的问题。
+ *
+ * 命中多个时**不猜**，把候选交回给模型让它带 id 再调一次 —— 猜错就是编数据。
+ * 纯函数，入参是动作列表，便于脱离 Dexie 单测。
+ */
+export function resolveExercise(query: string, exercises: Exercise[]): ExerciseMatch {
+  const q = query.trim();
+  if (q === '') return { ok: false, error: '动作名不能为空', candidates: [] };
+
+  const byId = exercises.find((e) => e.id === q);
+  if (byId) return { ok: true, exercise: byId };
+
+  const ql = q.toLowerCase();
+  const eqName = exercises.filter(
+    (e) => e.name.trim().toLowerCase() === ql || (e.nameEn ?? '').trim().toLowerCase() === ql,
+  );
+  if (eqName.length === 1 && eqName[0]) return { ok: true, exercise: eqName[0] };
+  if (eqName.length > 1) {
+    return {
+      ok: false,
+      error: `「${q}」精确匹配到 ${eqName.length} 个动作，请挑一个用它的 id 重试`,
+      candidates: eqName.map(toCandidate),
+    };
+  }
+
+  const hits = exercises.filter(
+    (e) => e.name.toLowerCase().includes(ql) || (e.nameEn ?? '').toLowerCase().includes(ql),
+  );
+  // 归档的动作只在没别的可选时才拿出来 —— 用户说「硬拉」时想查的是现在练的那个
+  const live = hits.filter((e) => !e.isArchived);
+  const pool = live.length > 0 ? live : hits;
+
+  if (pool.length === 1 && pool[0]) return { ok: true, exercise: pool[0] };
+  if (pool.length === 0) {
+    return {
+      ok: false,
+      error: `库里没有叫做「${q}」的动作。先用 search_exercises 查一下确切的名字或 id`,
+      candidates: [],
+    };
+  }
+  return {
+    ok: false,
+    error: `「${q}」匹配到 ${pool.length} 个动作，不要猜，挑一个用它的 id 重试`,
+    candidates: pool.slice(0, 20).map(toCandidate),
+  };
+}
+
+async function matchExercise(query: string): Promise<ExerciseMatch> {
+  return resolveExercise(query, await listExercises(true));
+}
+
+// ─────────────────────────────────────────────────────────
+// 结果编码
+// ─────────────────────────────────────────────────────────
+
+/** 找出任意深度下元素最多的那个数组 —— 裁的时候从它开始 */
+function biggestArray(value: unknown, best: unknown[] | null = null): unknown[] | null {
+  if (Array.isArray(value)) {
+    let b: unknown[] | null = best;
+    if (b === null || value.length > b.length) b = value;
+    for (const item of value) b = biggestArray(item, b);
+    return b;
+  }
+  if (value !== null && typeof value === 'object') {
+    let b = best;
+    for (const item of Object.values(value)) b = biggestArray(item, b);
+    return b;
+  }
+  return best;
+}
+
+/**
+ * 编码成给模型看的 JSON，**保证是完整合法的一段**。
+ *
+ * 超长时从最大的数组里逐条丢，并显式写上 `truncated` 与一句中文说明 ——
+ * 对齐 `formatAIContext` 「绝不静默截断」的做法。**不截字符串**：
+ * 那会把 JSON 切一半，模型收到的是解不动的一段文本，比少给几条更糟。
+ */
+export function encodeToolResult(payload: Record<string, unknown>): string {
+  const text = JSON.stringify(payload);
+  if (text.length <= TOOL_RESULT_MAX_CHARS) return text;
+
+  // 深拷贝一份再裁：裁的是数组本身，不能把调用方的对象改掉
+  const trimmed: Record<string, unknown> = JSON.parse(
+    JSON.stringify({
+      ...payload,
+      truncated: true,
+      note: '结果过长，只返回了一部分。缩小日期范围、指定具体动作，或调小 limit 再查一次',
+    }),
+  ) as Record<string, unknown>;
+
+  for (let i = 0; i < 500; i += 1) {
+    const s = JSON.stringify(trimmed);
+    if (s.length <= TOOL_RESULT_MAX_CHARS) return s;
+    const arr = biggestArray(trimmed);
+    if (!arr || arr.length === 0) break;
+    arr.pop();
+  }
+
+  // 兜底：某个字段本身就是一段巨长的字符串，数组丢光了还是超。这时只能只留说明
+  return JSON.stringify({
+    truncated: true,
+    note: '结果过长，无法完整返回。请缩小日期范围或指定具体动作再查一次',
+  });
+}
+
+// ─────────────────────────────────────────────────────────
+// 各个工具
+// ─────────────────────────────────────────────────────────
+
+const MAX_SEARCH_RESULTS = 40;
+const MAX_SESSIONS = 30;
+const MAX_HISTORY_SETS = 200;
+const MAX_METRICS = 120;
+const MAX_MEASURE_ROWS = 200;
+
+/**
+ * 工具的一次产出。
+ *
+ * `ok:false` + 正文里带 `error`/`candidates` 是**正常的一步**，不是崩溃：
+ * 「动作名对不上」这种事交给模型带着候选重试就好。但 `ok` 要如实反映
+ * 「这次没办成」—— 界面靠它决定用不用红字，说成成功就是在骗用户。
+ */
+interface ToolOutcome {
+  payload: Args;
+  label: string;
+  ok?: boolean;
+}
+
+/** '2026-10-13' → '10-13'。上下文里全是同年日期，年份是噪声 */
+function md(date: DateStr): string {
+  return date.length >= 10 ? date.slice(5) : date;
+}
+
+/** 「最近 28 天」这种默认窗口，标签里不写死日期更好读 */
+function rangeLabel(w: Window): string {
+  return w.isDefault ? `最近 ${Math.round((w.to.getTime() - w.from.getTime()) / 86_400_000)} 天` : `${md(w.fromStr)}~${md(w.toStr)}`;
+}
+
+async function toolSearchExercises(args: Args): Promise<ToolOutcome> {
+  const query = readString(args, 'query');
+  const muscle = readString(args, 'muscleGroup');
+  const includeArchived = readBool(args, 'includeArchived', false);
+
+  if (muscle !== null && !(MUSCLE_GROUPS as string[]).includes(muscle)) {
+    throw new Error(`肌群「${muscle}」不存在。可选：${MUSCLE_GROUPS.join('、')}`);
+  }
+
+  let list = await listExercises(includeArchived);
+  if (muscle !== null) list = list.filter((e) => e.muscleGroup === muscle);
+  if (query !== null) {
+    const ql = query.toLowerCase();
+    list = list.filter(
+      (e) => e.name.toLowerCase().includes(ql) || (e.nameEn ?? '').toLowerCase().includes(ql),
+    );
+  }
+
+  const shown = list.slice(0, MAX_SEARCH_RESULTS);
+  return {
+    payload: {
+      query,
+      muscleGroup: muscle,
+      count: list.length,
+      ...(list.length > shown.length ? { omitted: list.length - shown.length } : {}),
+      exercises: shown.map((e) => ({
+        id: e.id,
+        name: e.name,
+        nameEn: e.nameEn ?? null,
+        muscleGroup: MUSCLE_GROUP_LABEL[e.muscleGroup],
+        secondaryMuscles: (e.secondaryMuscles ?? []).map((m) => MUSCLE_GROUP_LABEL[m]),
+        equipment: EQUIPMENT_LABEL[e.equipment],
+        metricType: METRIC_TYPE_LABEL[e.metricType],
+        isArchived: e.isArchived,
+        // 用户给动作写的定义就存在这里，问「这个动作怎么做」时只有它答得了
+        notes: e.notes ?? null,
+      })),
+    },
+    label: query ? `搜索动作「${query}」` : '浏览动作库',
+  };
+}
+
+async function toolGetWorkouts(args: Args): Promise<ToolOutcome> {
+  const w = readWindow(args);
+  if ('error' in w) throw new Error(w.error);
+  const includeWarmup = readBool(args, 'includeWarmup', true);
+
+  const nameArg = readString(args, 'exercise');
+  let exercise: Exercise | null = null;
+  if (nameArg !== null) {
+    const m = await matchExercise(nameArg);
+    if (!m.ok) return refMatchFailure(m);
+    exercise = m.exercise;
+  }
+
+  const log = await getWorkoutLogInRange(w.from.getTime(), w.to.getTime(), exercise?.id);
+  const shown = log.slice(0, MAX_SESSIONS);
+
+  return {
+    payload: {
+      from: w.fromStr,
+      to: w.toStr,
+      // 回显解析后的动作，免得模型自己又推一遍名字
+      exercise: exercise ? { id: exercise.id, name: exercise.name } : null,
+      includeWarmup,
+      sessionCount: log.length,
+      totalSetCount: shown.reduce(
+        (n, s) => n + s.exercises.reduce((k, e) => k + e.sets.length, 0),
+        0,
+      ),
+      ...(log.length > shown.length ? { omittedSessions: log.length - shown.length } : {}),
+      sessions: shown.map((s) => ({
+        date: s.date,
+        title: s.title,
+        // 逐组。**不要在这里做任何「取代表」的合并** —— 见文件头
+        exercises: s.exercises.map((e) => ({
+          id: e.exerciseId,
+          name: e.name,
+          sets: e.sets
+            .filter((x) => includeWarmup || !x.isWarmup)
+            .map((x) => ({
+              no: x.setIndex,
+              weightKg: x.weightKg,
+              reps: x.reps,
+              rir: x.rir,
+              isWarmup: x.isWarmup,
+              ...(x.durationSec !== null ? { durationSec: x.durationSec } : {}),
+            })),
+        })),
+      })),
+    },
+    label: `${exercise ? exercise.name : '训练'} ${rangeLabel(w)}`,
+  };
+}
+
+/** 动作名没解析出来时，把候选原样交给模型 —— 这是它的下一步输入，不是错误 */
+function refMatchFailure(m: ExerciseMatch & { ok: false }): ToolOutcome {
+  return {
+    payload: {
+      error: m.error,
+      ...(m.candidates.length > 0 ? { candidates: m.candidates } : {}),
+    },
+    label: '动作名对不上',
+    ok: false,
+  };
+}
+
+async function toolGetExerciseHistory(args: Args): Promise<ToolOutcome> {
+  const nameArg = readString(args, 'exercise');
+  if (nameArg === null) throw new Error('必须给 exercise（动作名或动作 id）');
+
+  const m = await matchExercise(nameArg);
+  if (!m.ok) return refMatchFailure(m);
+  const ex = m.exercise;
+
+  const all = await getExerciseHistory(ex.id);
+  // PR 一律按**全部历史**算，不受查询窗口影响 —— 问「我的 PR 多少」时
+  // 用户要的是历史最好成绩，不是这段时间里的最好成绩
+  const pr = computeRecord(all);
+
+  const fromRaw = readDate(args, 'from');
+  const toRaw = readDate(args, 'to');
+  if (fromRaw === 'bad' || toRaw === 'bad') throw new Error(`日期格式不对，要 ${DATE_DESC}`);
+  const fromMs = fromRaw ? fromRaw.getTime() : Number.NEGATIVE_INFINITY;
+  const toMs = toRaw ? addDays(toRaw, 1).getTime() : Number.POSITIVE_INFINITY;
+  if (fromMs >= toMs) throw new Error('起始日期必须早于结束日期');
+
+  const inRange = all.filter((s) => s.completedAt >= fromMs && s.completedAt < toMs);
+  const shown = inRange.slice(0, MAX_HISTORY_SETS);
+
+  return {
+    payload: {
+      exercise: { id: ex.id, name: ex.name, muscleGroup: MUSCLE_GROUP_LABEL[ex.muscleGroup] },
+      from: fromRaw ? toDateStr(fromRaw) : null,
+      to: toRaw ? toDateStr(toRaw) : null,
+      totalSets: all.length,
+      setsInRange: inRange.length,
+      ...(inRange.length > shown.length ? { omittedSets: inRange.length - shown.length } : {}),
+      // 按时间升序，方便模型看进展
+      sets: shown.map((s) => ({
+        date: toDateStr(new Date(s.completedAt)),
+        weightKg: s.weightKg,
+        reps: s.reps,
+        rir: s.rir ?? null,
+        isWarmup: s.isWarmup,
+      })),
+      record: {
+        maxWeightKg: pr.maxWeight > 0 ? pr.maxWeight : null,
+        maxWeightReps: pr.maxWeightSet?.reps ?? null,
+        maxWeightDate: pr.maxWeightSet ? toDateStr(new Date(pr.maxWeightSet.completedAt)) : null,
+        bestE1RM: pr.bestE1RM === null ? null : roundTo(pr.bestE1RM),
+        bestByReps: pr.bestByReps,
+      },
+    },
+    label: `${ex.name} 历史`,
+  };
+}
+
+async function toolGetTrainingStats(args: Args): Promise<ToolOutcome> {
+  const w = readWindow(args);
+  if ('error' in w) throw new Error(w.error);
+
+  const st = await getTrainingStatsInRange(w.from, w.to);
+
+  return {
+    payload: {
+      from: w.fromStr,
+      to: w.toStr,
+      days: st.days,
+      sessionCount: st.time.sessionCount,
+      avgSessionMinutes: st.time.avgMs === null ? null : Math.round(st.time.avgMs / 60_000),
+      totalSets: st.load.setCount,
+      /** 原始容量 Σ 重量×次数，不含兼练加权。和记录页的「总容量」同一个口径 */
+      tonnageKg: Math.round(st.load.tonnage),
+      byMuscle: st.load.byMuscle
+        .filter((m) => m.sets > 0)
+        .map((m) => ({
+          muscle: MUSCLE_GROUP_LABEL[m.muscle],
+          /** 把它当主肌群练的组数，整数。答「这个部位练了几组」用这个 */
+          primarySets: m.primarySets,
+          /**
+           * 加权组数：主肌群 1、兼练 0.5，所以会带小数。
+           * 它**大于** primarySets（硬拉会把腿带上），答「练到了哪些部位」用这个
+           */
+          sets: roundTo(m.sets, 1),
+          weeklySets: st.load.weeks > 0 ? roundTo(m.sets / st.load.weeks, 1) : null,
+          share: st.load.totalSets > 0 ? Math.round((m.sets / st.load.totalSets) * 100) : 0,
+        })),
+      // 各肌群「每周多少组」是判断练得够不够的主要依据，参考区间一并给出
+      weeklySetBand: { low: 10, high: 20, note: '这是常见的每肌群每周组数参考区间' },
+      weeks: st.weeks.map((b) => ({
+        weekStart: toDateStr(b.weekStart),
+        sessionCount: st.sessionsByWeek[b.weekKey] ?? 0,
+        setCount: b.setCount,
+        volumeKg: Math.round(b.volume),
+      })),
+      unattributedSets: st.load.unattributedSets,
+    },
+    label: `训练量 ${rangeLabel(w)}`,
+  };
+}
+
+async function toolGetBodyMetrics(args: Args): Promise<ToolOutcome> {
+  const fromRaw = readDate(args, 'from');
+  const toRaw = readDate(args, 'to');
+  if (fromRaw === 'bad' || toRaw === 'bad') throw new Error(`日期格式不对，要 ${DATE_DESC}`);
+  const limitArg = args['limit'];
+  const limit =
+    typeof limitArg === 'number' && Number.isFinite(limitArg)
+      ? Math.min(Math.max(Math.floor(limitArg), 1), MAX_METRICS)
+      : 30;
+
+  const all = await listBodyMetrics();
+  const fromStr = fromRaw ? toDateStr(fromRaw) : null;
+  const toStr = toRaw ? toDateStr(toRaw) : null;
+  const filtered = all.filter(
+    (m) => (fromStr === null || m.date >= fromStr) && (toStr === null || m.date <= toStr),
+  );
+  const shown = filtered.slice(-limit);
+  const trend = weightTrend(all);
+
+  return {
+    payload: {
+      from: fromStr,
+      to: toStr,
+      count: filtered.length,
+      ...(filtered.length > shown.length ? { omitted: filtered.length - shown.length } : {}),
+      trend: {
+        latestWeightKg: trend.latest?.weightKg ?? null,
+        latestDate: trend.latest?.date ?? null,
+        delta7Kg: trend.delta7 === undefined ? null : roundTo(trend.delta7),
+        delta28Kg: trend.delta28 === undefined ? null : roundTo(trend.delta28),
+        perWeekKg: trend.perWeek === undefined ? null : roundTo(trend.perWeek, 2),
+      },
+      records: shown.map((m) => ({
+        date: m.date,
+        weightKg: m.weightKg ?? null,
+        bodyFatPct: m.bodyFatPct ?? null,
+        heightCm: m.heightCm ?? null,
+        note: m.note ?? null,
+      })),
+    },
+    label: '体重与体脂',
+  };
+}
+
+function measureTypeBrief(t: MeasureType, lastDate: DateStr | null): Args {
+  return {
+    id: t.id,
+    label: t.label,
+    unit: t.unit,
+    decimals: t.decimals,
+    category: t.category,
+    isTracked: t.isTracked,
+    isArchived: t.isArchived,
+    // 分项：血压的收缩压/舒张压、握力的左右手。单值指标只有一个分项
+    components: t.components.map((c) => ({ key: c.key, label: c.label })),
+    lastDate,
+  };
+}
+
+/**
+ * 指标名（或 id）→ MeasureType。
+ *
+ * 抽成函数是为了让 `upsert_measure` 和 `get_measurements` 用**同一套口径** ——
+ * 读得到的那一个，写也必须写得到；两处各写一遍迟早在「同名两个指标」上分叉。
+ *
+ * 「多个命中」返回 undefined 而不是随手挑一个：写错指标的后果不可逆，
+ * 宁可让模型带着候选再问一次。
+ */
+function pickMeasureType(query: string, types: MeasureType[]): MeasureType | undefined {
+  const byId = types.find((t) => t.id === query);
+  if (byId) return byId;
+  const ql = query.toLowerCase();
+  const eq = types.filter((t) => t.label.trim().toLowerCase() === ql);
+  if (eq.length === 1) return eq[0];
+  const hits = types.filter((t) => t.label.toLowerCase().includes(ql));
+  return eq.length > 1 || hits.length !== 1 ? undefined : hits[0];
+}
+
+async function toolGetMeasurements(args: Args): Promise<ToolOutcome> {
+  const metricArg = readString(args, 'metric');
+  const [types, all] = await Promise.all([listMeasureTypes(true), listMeasures()]);
+
+  const lastDateOf = new Map<ID, DateStr>();
+  for (const m of all) lastDateOf.set(m.typeId, m.date);
+
+  // 没指名指标时先给清单：清单短、够模型挑一个，再带着 id 回来要数值
+  if (metricArg === null) {
+    return {
+      payload: {
+        count: types.length,
+        note: '要具体数值时，带 metric 参数再调一次（可以填 id 或名字）',
+        types: types.map((t) => measureTypeBrief(t, lastDateOf.get(t.id) ?? null)),
+      },
+      label: '指标清单',
+    };
+  }
+
+  const ql = metricArg.toLowerCase();
+  const eq = types.filter((t) => t.label.trim().toLowerCase() === ql);
+  const hits = types.filter((t) => t.label.toLowerCase().includes(ql));
+  const picked = pickMeasureType(metricArg, types);
+
+  if (!picked) {
+    return {
+      payload: {
+        error:
+          (eq.length > 1 || hits.length > 1
+            ? `「${metricArg}」匹配到多个指标，挑一个用它的 id 重试`
+            : `库里没有叫做「${metricArg}」的指标`) + '。不带 metric 参数可以看完整清单',
+        candidates: (eq.length > 1 ? eq : hits).slice(0, 20).map((t) => ({ id: t.id, label: t.label })),
+      },
+      label: '指标对不上',
+      ok: false,
+    };
+  }
+
+  const fromRaw = readDate(args, 'from');
+  const toRaw = readDate(args, 'to');
+  if (fromRaw === 'bad' || toRaw === 'bad') throw new Error(`日期格式不对，要 ${DATE_DESC}`);
+  const limitArg = args['limit'];
+  const limit =
+    typeof limitArg === 'number' && Number.isFinite(limitArg)
+      ? Math.min(Math.max(Math.floor(limitArg), 1), MAX_MEASURE_ROWS)
+      : 30;
+
+  const fromStr = fromRaw ? toDateStr(fromRaw) : null;
+  const toStr = toRaw ? toDateStr(toRaw) : null;
+  const rows = all
+    .filter(
+      (m) =>
+        m.typeId === picked.id &&
+        (fromStr === null || m.date >= fromStr) &&
+        (toStr === null || m.date <= toStr),
+    )
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const shown = rows.slice(-limit);
+
+  return {
+    payload: {
+      type: measureTypeBrief(picked, lastDateOf.get(picked.id) ?? null),
+      from: fromStr,
+      to: toStr,
+      count: rows.length,
+      ...(rows.length > shown.length ? { omitted: rows.length - shown.length } : {}),
+      records: shown.map((m) => ({
+        date: m.date,
+        // 按分项打平成 { 收缩压: 120, 舒张压: 80 }，别给模型一串没有名字的数字
+        values: Object.fromEntries(
+          picked.components.map((c) => [c.label, m.values[c.key] ?? null]),
+        ),
+      })),
+    },
+    label: `指标 ${picked.label}`,
+  };
+}
+
+async function toolGetGoals(): Promise<ToolOutcome> {
+  // 复用 getAIContextSnapshot：`current` 的算法只该有一处，
+  // 各写一遍必然出现「摘要说还差 5kg、工具说还差 3kg」
+  const snap = await getAIContextSnapshot();
+
+  return {
+    payload: {
+      today: todayStr(),
+      count: snap.goals.length,
+      goals: snap.goals.map((g) => ({
+        title: g.title,
+        metric: g.metric,
+        metricLabel: GOAL_METRIC_LABEL[g.metric],
+        unit: GOAL_METRIC_UNIT[g.metric],
+        current: g.current === null ? null : roundTo(g.current),
+        target: g.target,
+        direction: g.direction === 'increase' ? '往上' : '往下',
+        targetDate: g.targetDate,
+        achieved: g.current === null ? null : goalAchieved(g.direction, g.target, g.current),
+        gap:
+          g.current === null
+            ? null
+            : roundTo(Math.abs(g.target - g.current)),
+      })),
+    },
+    label: '当前目标',
+  };
+}
+
+// ─────────────────────────────────────────────────────────
+// 写工具：先 plan，用户确认之后才 apply
+// ─────────────────────────────────────────────────────────
+
+/** 确认卡上的一行。有 `from` 就渲染成「旧 → 新」 */
+export interface WriteRow {
+  label: string;
+  value: string;
+  from?: string;
+}
+
+/**
+ * 一次待确认的写入。
+ *
+ * `apply` 是 **plan 跑完之后留下的闭包**，捕获了那次解析出来的 id 与规范化后的值。
+ * 这一点是刻意的：卡上显示的东西和真正写进去的东西出自同一次解析，
+ * 结构上不可能对不上。也正因为没有第二个入口，一次写入只可能来自
+ * `prepareWrite` 交出来的这个闭包 —— 而调用方只在用户点过确认之后才调它。
+ */
+export interface WriteIntent {
+  tool: string;
+  /** 确认卡标题 */
+  title: string;
+  /** 活动行 + 落库记录里的那一行中文 */
+  label: string;
+  rows: WriteRow[];
+  /** 需要额外提醒的后果，比如「这一天已有一次训练」 */
+  warning?: string;
+  note?: string;
+  apply: () => Promise<ToolOutcome>;
+}
+
+/**
+ * `prepareWrite` 的两种产出。
+ *
+ * `plain` = **不需要打扰用户**，这条结果直接回给模型：要么是参数不合法
+ * （模型自己能改），要么是「本来就已经是这样了」这种无事发生的回答。
+ * 只有 `confirm` 才会在界面上弹卡。
+ */
+export type PrepareResult =
+  | { kind: 'plain'; result: ToolCallResult }
+  | { kind: 'confirm'; intent: WriteIntent };
+
+/** 参数不合法 / 无事可做：不弹卡，直接交给模型 */
+function plain(name: string, label: string, payload: Args, ok = false): PrepareResult {
+  return { kind: 'plain', result: { name, ok, label, json: encodeToolResult(payload) } };
+}
+
+/** 把一次动作解析的失败原样交给模型 —— 和读工具的 refMatchFailure 同一套话 */
+function matchReject(name: string, label: string, m: ExerciseMatch & { ok: false }): PrepareResult {
+  return plain(name, label, {
+    error: m.error,
+    ...(m.candidates.length > 0 ? { candidates: m.candidates } : {}),
+  });
+}
+
+/** 表里没写的字段**忽略但不静默**：静默忽略正是「说改了其实没改」的来源 */
+function extraFields(args: Args, allowed: string[]): string[] {
+  return Object.keys(args).filter((k) => !allowed.includes(k));
+}
+
+function ignoredNote(fields: string[]): string {
+  return `已忽略不支持的字段：${fields.join('、')}`;
+}
+
+function briefExercise(e: Exercise): Args {
+  return {
+    id: e.id,
+    name: e.name,
+    nameEn: e.nameEn ?? null,
+    muscleGroup: MUSCLE_GROUP_LABEL[e.muscleGroup],
+    muscleGroupKey: e.muscleGroup,
+    secondaryMuscles: (e.secondaryMuscles ?? []).map((m) => MUSCLE_GROUP_LABEL[m]),
+    equipment: EQUIPMENT_LABEL[e.equipment],
+    metricType: METRIC_TYPE_LABEL[e.metricType],
+    isArchived: e.isArchived,
+    notes: e.notes ?? null,
+  };
+}
+
+// —— 参数读取（写工具专用） ——
+
+/** 枚举参数：没给 → null；给了但不认识 → 'bad' */
+function readEnum<T extends string>(args: Args, key: string, allowed: readonly T[]): T | null | 'bad' {
+  const raw = readString(args, key);
+  if (raw === null) return null;
+  return (allowed as readonly string[]).includes(raw) ? (raw as T) : 'bad';
+}
+
+/** 数值参数：没给 → null；给了但不是有限数 → 'bad' */
+function readNumber(args: Args, key: string): number | null | 'bad' {
+  const v = args[key];
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 'bad';
+  return v;
+}
+
+/**
+ * 文本参数：没给 → `{given:false}`；给了空串 → `{given:true, value:null}`（清空）；
+ * 给了内容 → 去掉两头的空格。
+ */
+function readText(args: Args, key: string): { given: boolean; value: string | null } {
+  const v = args[key];
+  if (v === undefined || v === null || typeof v !== 'string') return { given: false, value: null };
+  const t = v.trim();
+  return { given: true, value: t === '' ? null : t };
+}
+
+/** 必填日期。合法时返回 Date，不合法时返回一句给模型看的中文 */
+function readDateOrError(args: Args, key: string): Date | string {
+  if (readString(args, key) === null) return `必须给 ${key}（${DATE_DESC}）`;
+  const d = readDate(args, key);
+  if (d === 'bad' || d === null) return `日期格式不对，要 ${DATE_DESC}`;
+  return d;
+}
+
+/** 补录不能往将来写 —— 那是记录，不是计划 */
+function futureError(d: Date, what: string): string | null {
+  const s = toDateStr(d);
+  const today = todayStr();
+  return s > today ? `${what}不能是将来（今天是 ${today}）` : null;
+}
+
+function rangeError(v: number, lo: number, hi: number, what: string): string | null {
+  return v < lo || v > hi ? `${what}要在 ${lo}–${hi} 之间，收到的是 ${v}` : null;
+}
+
+/** 肌群数组：去重、去掉主肌群、上限 3 个。返回一句中文表示出错 */
+function readMuscleList(args: Args, key: string, primary: MuscleGroup | null): MuscleGroup[] | string {
+  const v = args[key];
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) return `${key} 要是一个数组`;
+  const out: MuscleGroup[] = [];
+  for (const item of v) {
+    if (typeof item !== 'string' || !(MUSCLE_GROUPS as readonly string[]).includes(item)) {
+      return `${key} 里有不认识的值「${String(item)}」。可选：${MUSCLE_GROUPS.join('、')}`;
+    }
+    const g = item as MuscleGroup;
+    if (g === primary || out.includes(g)) continue;
+    out.push(g);
+  }
+  if (out.length > 3) return `${key} 最多 3 个`;
+  return out;
+}
+
+/**
+ * 一组的文字形式：`60kg × 10 次`、`8 次`、`20kg × 60 秒`。
+ * 0 的重量不写出来 —— 引体向上写成「0kg × 8 次」会让人以为记错了。
+ */
+function setText(s: {
+  weightKg: number;
+  reps: number;
+  durationSec: number | null;
+  isWarmup: boolean;
+}): string {
+  const parts: string[] = [];
+  if (s.durationSec !== null && s.durationSec > 0) {
+    if (s.weightKg > 0) parts.push(`${s.weightKg}kg`);
+    parts.push(`${s.durationSec} 秒`);
+  } else {
+    if (s.weightKg > 0) parts.push(`${s.weightKg}kg`);
+    parts.push(`${s.reps} 次`);
+  }
+  return `${parts.join(' × ')}${s.isWarmup ? '（热身）' : ''}`;
+}
+
+// —— 动作库 ——
+
+const CREATE_EXERCISE_FIELDS = [
+  'name',
+  'nameEn',
+  'muscleGroup',
+  'equipment',
+  'metricType',
+  'secondaryMuscles',
+  'notes',
+];
+
+async function planCreateExercise(args: Args): Promise<PrepareResult> {
+  const NAME = 'create_exercise';
+  const LABEL = '新增动作';
+  const name = readString(args, 'name');
+  if (name === null) return plain(NAME, LABEL, { error: '必须给 name（动作名）' });
+  if (name.length > 30) return plain(NAME, LABEL, { error: `动作名太长（${name.length} 字），最多 30 字` });
+
+  const muscleGroup = readEnum(args, 'muscleGroup', MUSCLE_GROUPS);
+  if (muscleGroup === null) return plain(NAME, LABEL, { error: '必须给 muscleGroup' });
+  if (muscleGroup === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的肌群。可选：${MUSCLE_GROUPS.join('、')}` });
+  }
+  const equipment = readEnum(args, 'equipment', EQUIPMENTS);
+  if (equipment === null) return plain(NAME, LABEL, { error: '必须给 equipment' });
+  if (equipment === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的器材。可选：${EQUIPMENTS.join('、')}` });
+  }
+  const metricType = readEnum(args, 'metricType', METRIC_TYPES);
+  if (metricType === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的记录方式。可选：${METRIC_TYPES.join('、')}` });
+  }
+  const secondary = readMuscleList(args, 'secondaryMuscles', muscleGroup);
+  if (typeof secondary === 'string') return plain(NAME, LABEL, { error: secondary });
+
+  const nameEn = readString(args, 'nameEn');
+  const notes = readString(args, 'notes');
+  // 记录方式按「怎么记这一组」定：器材是自重的默认只记次数，不用模型操心
+  const mt: MetricType =
+    metricType ?? (equipment === 'bodyweight' ? 'reps_only' : 'weight_reps');
+
+  const all = await listExercises(true);
+  const dup = all.find((e) => e.name.trim().toLowerCase() === name.toLowerCase());
+  if (dup) {
+    return plain(NAME, LABEL, {
+      error: `已经有一个叫「${dup.name}」的动作${dup.isArchived ? '（已归档）' : ''}`,
+      existing: { id: dup.id, name: dup.name, isArchived: dup.isArchived },
+      hint: '要用 update_exercise 改它，或者换一个名字',
+    });
+  }
+
+  const ignored = extraFields(args, CREATE_EXERCISE_FIELDS);
+  const rows: WriteRow[] = [
+    { label: '名称', value: name },
+    ...(nameEn !== null ? [{ label: '英文名', value: nameEn }] : []),
+    { label: '主要肌群', value: MUSCLE_GROUP_LABEL[muscleGroup] },
+    { label: '器材', value: EQUIPMENT_LABEL[equipment] },
+    { label: '记录方式', value: METRIC_TYPE_LABEL[mt] },
+    ...(secondary.length > 0
+      ? [{ label: '兼练', value: secondary.map((m) => MUSCLE_GROUP_LABEL[m]).join('、') }]
+      : []),
+    ...(notes !== null ? [{ label: '备注', value: notes }] : []),
+  ];
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '新增动作',
+      label: `新增动作 ${name}`,
+      rows,
+      ...(ignored.length > 0 ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        // 卡出现到用户点确认之间，同名动作可能刚被建出来。再查一次，
+        // 命中就如实说没写 —— 重复的动作比没写上更麻烦
+        const again = (await listExercises(true)).find(
+          (e) => e.name.trim().toLowerCase() === name.toLowerCase(),
+        );
+        if (again) {
+          return {
+            ok: false,
+            label: `新增动作 ${name}`,
+            payload: {
+              error: `同名动作「${again.name}」已经存在，没有再建一个`,
+              existing: { id: again.id, name: again.name },
+            },
+          };
+        }
+        const created = await createExercise({
+          name,
+          muscleGroup,
+          equipment,
+          metricType: mt,
+          ...(nameEn !== null ? { nameEn } : {}),
+          ...(secondary.length > 0 ? { secondaryMuscles: secondary } : {}),
+          ...(notes !== null ? { notes } : {}),
+        });
+        return {
+          label: `新增动作 ${created.name}`,
+          payload: {
+            created: briefExercise(created),
+            ...(ignored.length > 0 ? { ignored } : {}),
+            note_msg: '已经写进动作库',
+          },
+        };
+      },
+    },
+  };
+}
+
+const UPDATE_EXERCISE_FIELDS = [
+  'exercise',
+  'name',
+  'nameEn',
+  'muscleGroup',
+  'equipment',
+  'secondaryMuscles',
+  'notes',
+  'archived',
+];
+
+async function planUpdateExercise(args: Args): Promise<PrepareResult> {
+  const NAME = 'update_exercise';
+  const LABEL = '改动作';
+  const q = readString(args, 'exercise');
+  if (q === null) return plain(NAME, LABEL, { error: '必须给 exercise（动作名或动作 id）' });
+  const m = await matchExercise(q);
+  if (!m.ok) return matchReject(NAME, LABEL, m);
+  const ex = m.exercise;
+
+  const nameText = readText(args, 'name');
+  if (nameText.given && (nameText.value === null || nameText.value.length > 30)) {
+    return plain(NAME, LABEL, { error: '动作名不能为空，也不能超过 30 字' });
+  }
+  const muscleGroup = readEnum(args, 'muscleGroup', MUSCLE_GROUPS);
+  if (muscleGroup === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的肌群。可选：${MUSCLE_GROUPS.join('、')}` });
+  }
+  const equipment = readEnum(args, 'equipment', EQUIPMENTS);
+  if (equipment === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的器材。可选：${EQUIPMENTS.join('、')}` });
+  }
+  const archived = args['archived'];
+  if (archived !== undefined && typeof archived !== 'boolean') {
+    return plain(NAME, LABEL, { error: 'archived 要填 true 或 false' });
+  }
+
+  // 只有模型**明确给了**这几个字段才算要改；没给的一律不动。
+  // 这一层白名单是必须的：repo 的 updateExercise 会把 patch 原样写进去，
+  // 透传 args 就等于把 metricType / isSeed / deletedAt 也交给了模型
+  const patch: Partial<Exercise> = {};
+  const rows: WriteRow[] = [];
+
+  if (nameText.given && nameText.value !== null) {
+    const clash = (await listExercises(true)).find(
+      (e) => e.id !== ex.id && e.name.trim().toLowerCase() === nameText.value!.toLowerCase(),
+    );
+    if (clash) {
+      return plain(NAME, LABEL, {
+        error: `已经有一个别的动作叫「${clash.name}」`,
+        existing: { id: clash.id, name: clash.name },
+        hint: '换一个名字，或者用 update_exercise 去改那一个',
+      });
+    }
+    patch.name = nameText.value;
+    rows.push({ label: '名称', from: ex.name, value: nameText.value });
+  }
+
+  const nameEnText = readText(args, 'nameEn');
+  if (nameEnText.given) {
+    patch.nameEn = nameEnText.value ?? undefined;
+    rows.push({
+      label: '英文名',
+      ...(ex.nameEn ? { from: ex.nameEn } : {}),
+      value: nameEnText.value ?? '清空',
+    });
+  }
+
+  if (muscleGroup !== null && muscleGroup !== ex.muscleGroup) {
+    patch.muscleGroup = muscleGroup;
+    rows.push({
+      label: '主要肌群',
+      from: MUSCLE_GROUP_LABEL[ex.muscleGroup],
+      value: MUSCLE_GROUP_LABEL[muscleGroup],
+    });
+  }
+
+  if (equipment !== null && equipment !== ex.equipment) {
+    patch.equipment = equipment;
+    rows.push({ label: '器材', from: EQUIPMENT_LABEL[ex.equipment], value: EQUIPMENT_LABEL[equipment] });
+  }
+
+  const secondaryGiven = args['secondaryMuscles'] !== undefined && args['secondaryMuscles'] !== null;
+  if (secondaryGiven) {
+    const secondary = readMuscleList(args, 'secondaryMuscles', muscleGroup ?? ex.muscleGroup);
+    if (typeof secondary === 'string') return plain(NAME, LABEL, { error: secondary });
+    patch.secondaryMuscles = secondary;
+    const label = secondary.map((x) => MUSCLE_GROUP_LABEL[x]).join('、');
+    rows.push({
+      label: '兼练',
+      ...(ex.secondaryMuscles && ex.secondaryMuscles.length > 0
+        ? { from: ex.secondaryMuscles.map((x) => MUSCLE_GROUP_LABEL[x]).join('、') }
+        : {}),
+      value: label === '' ? '清空' : label,
+    });
+  }
+
+  const notesText = readText(args, 'notes');
+  if (notesText.given) {
+    patch.notes = notesText.value ?? undefined;
+    rows.push({
+      label: '备注',
+      ...(ex.notes ? { from: ex.notes } : {}),
+      value: notesText.value ?? '清空',
+    });
+  }
+
+  if (typeof archived === 'boolean' && archived !== ex.isArchived) {
+    patch.isArchived = archived;
+    rows.push({
+      label: '归档',
+      from: ex.isArchived ? '已归档' : '在用',
+      value: archived ? '归档（历史记录保留，可随时取消）' : '取消归档',
+    });
+  }
+
+  if (rows.length === 0) {
+    return plain(NAME, LABEL, {
+      error: '没有要改的字段。要归档就传 archived:true / false',
+      current: briefExercise(ex),
+    });
+  }
+
+  const ignored = extraFields(args, UPDATE_EXERCISE_FIELDS);
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '修改动作',
+      label: `修改动作 ${ex.name}`,
+      rows,
+      ...(ignored.length > 0 ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        const cur = await getExerciseById(ex.id);
+        if (!cur) {
+          return { ok: false, label: `修改动作 ${ex.name}`, payload: { error: '这个动作已经不在了' } };
+        }
+        await updateExercise(ex.id, patch);
+        const after = await getExerciseById(ex.id);
+        return {
+          label: `修改动作 ${after?.name ?? ex.name}`,
+          payload: {
+            updated: after ? briefExercise(after) : null,
+            changed: Object.keys(patch),
+            // 被忽略的字段也要出现在**工具结果**里，而不只是卡片上：
+            // 模型看到「我说要改 metricType，结果 changed 里没有它」，才会去解释
+            ...(ignored.length > 0 ? { ignored } : {}),
+            note_msg: '已经写进动作库',
+          },
+        };
+      },
+    },
+  };
+}
+
+/** 按 id 重新读一次动作（含归档、排除已删）。写完之后回读用它 */
+async function getExerciseById(id: ID): Promise<Exercise | undefined> {
+  return (await listExercises(true)).find((e) => e.id === id);
+}
+
+// —— 训练 ——
+
+const LOG_WORKOUT_FIELDS = ['date', 'title', 'notes', 'exercises'];
+
+async function planLogWorkout(args: Args): Promise<PrepareResult> {
+  const NAME = 'log_workout';
+  const LABEL = '补录训练';
+  const d = readDateOrError(args, 'date');
+  if (typeof d === 'string') return plain(NAME, LABEL, { error: d });
+  const fut = futureError(d, '训练的日期');
+  if (fut !== null) return plain(NAME, LABEL, { error: fut });
+  const date = toDateStr(d);
+
+  const rawExercises = args['exercises'];
+  if (!Array.isArray(rawExercises) || rawExercises.length === 0) {
+    return plain(NAME, LABEL, { error: '必须给 exercises，至少一个动作' });
+  }
+  if (rawExercises.length > 20) return plain(NAME, LABEL, { error: '一次最多 20 个动作' });
+
+  const all = await listExercises(true);
+  const planned: { exercise: Exercise; sets: LogWorkoutSetInput[]; texts: string[] }[] = [];
+  let total = 0;
+
+  for (const raw of rawExercises) {
+    if (raw === null || typeof raw !== 'object') {
+      return plain(NAME, LABEL, { error: 'exercises 的每一项都要是一个对象：{exercise, sets}' });
+    }
+    const item = raw as Args;
+    const q = readString(item, 'exercise');
+    if (q === null) return plain(NAME, LABEL, { error: '每个动作都要给 exercise（动作名或 id）' });
+
+    const m = resolveExercise(q, all);
+    if (!m.ok) return matchReject(NAME, `${LABEL}：动作名对不上`, m);
+    const ex = m.exercise;
+
+    const rawSets = item['sets'];
+    if (!Array.isArray(rawSets) || rawSets.length === 0) {
+      return plain(NAME, LABEL, { error: `「${ex.name}」一组都没有，sets 至少给一组` });
+    }
+    if (rawSets.length > 30) return plain(NAME, LABEL, { error: `「${ex.name}」最多 30 组` });
+
+    const sets: LogWorkoutSetInput[] = [];
+    const texts: string[] = [];
+    for (const [i, rs] of rawSets.entries()) {
+      if (rs === null || typeof rs !== 'object') {
+        return plain(NAME, LABEL, { error: `「${ex.name}」第 ${i + 1} 组要是一个对象` });
+      }
+      const s = rs as Args;
+      const v = validateSet(ex, s, i + 1);
+      if (typeof v === 'string') return plain(NAME, LABEL, { error: v });
+      sets.push(v.entry);
+      texts.push(setText({
+        weightKg: v.entry.weightKg,
+        reps: v.entry.reps,
+        durationSec: v.entry.durationSec ?? null,
+        isWarmup: v.entry.isWarmup ?? false,
+      }));
+    }
+    total += sets.length;
+    planned.push({ exercise: ex, sets, texts });
+  }
+
+  if (total > 200) return plain(NAME, LABEL, { error: `一次最多 200 组，这次有 ${total} 组` });
+
+  // 那天已经练过：不拦，但要在卡上说清楚这会**多出一次**训练而不是并进去
+  const sameDay = (await listSessions()).filter(
+    (s) => toDateStr(new Date(s.endedAt ?? s.startedAt)) === date,
+  );
+
+  const title = readString(args, 'title');
+  const notes = readString(args, 'notes');
+  const ignored = extraFields(args, LOG_WORKOUT_FIELDS);
+  const rows: WriteRow[] = [
+    { label: '日期', value: date },
+    ...(title !== null ? [{ label: '标题', value: title }] : []),
+    ...planned.map((p) => ({ label: p.exercise.name, value: p.texts.join('、') })),
+    { label: '合计', value: `${planned.length} 个动作 · ${total} 组` },
+  ];
+  const warning =
+    sameDay.length > 0
+      ? `这一天已经有 ${sameDay.length} 次训练了。这条会作为**新的一次**记录，不会并进去`
+      : ignored.length > 0
+        ? ignoredNote(ignored)
+        : undefined;
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: `补录 ${md(date)} 的训练`,
+      label: `补录 ${md(date)} 的训练 · ${planned.length} 个动作 ${total} 组`,
+      rows,
+      ...(warning !== undefined ? { warning } : {}),
+      apply: async () => {
+        const r = await logWorkout({
+          date,
+          ...(title !== null ? { title } : {}),
+          ...(notes !== null ? { notes } : {}),
+          exercises: planned.map((p) => ({ exerciseId: p.exercise.id, sets: p.sets })),
+        });
+        // 回读一遍：卡上说的是「要写什么」，这里说的是「真写进去了什么」
+        const log = await getWorkoutLogInRange(d.getTime(), addDays(d, 1).getTime(), undefined);
+        const written = log.find((x) => x.sessionId === r.sessionId);
+        return {
+          label: `补录 ${md(date)} 的训练`,
+          payload: {
+            sessionId: r.sessionId,
+            date,
+            exerciseCount: r.exerciseCount,
+            setCount: r.setCount,
+            written: (written?.exercises ?? []).map((e) => ({
+              name: e.name,
+              sets: e.sets.map((x) => ({ no: x.setIndex, weightKg: x.weightKg, reps: x.reps })),
+            })),
+            note: '已经写进训练记录',
+          },
+        };
+      },
+    },
+  };
+}
+
+/** 一组训练记录按动作的记录方式校验。返回一条中文错误，或规范化后的那一组 */
+function validateSet(
+  ex: Exercise,
+  s: Args,
+  no: number,
+): string | { entry: LogWorkoutSetInput } {
+  const weight = readNumber(s, 'weightKg');
+  const reps = readNumber(s, 'reps');
+  const duration = readNumber(s, 'durationSec');
+  const rir = readNumber(s, 'rir');
+  const warm = s['isWarmup'];
+  const where = `「${ex.name}」第 ${no} 组`;
+  if (weight === 'bad' || reps === 'bad' || duration === 'bad' || rir === 'bad') {
+    return `${where}里的数值不是数字`;
+  }
+  if (warm !== undefined && typeof warm !== 'boolean') return `${where}的 isWarmup 要填 true 或 false`;
+  if (rir !== null) {
+    const e = rangeError(rir, 0, 10, `${where}的 rir`);
+    if (e !== null) return e;
+  }
+
+  /**
+   * 给了这个动作**记不了**的字段时报错，不「悄悄按 0 写下去」。
+   *
+   * 这是本轮的核心风险在写方向上的翻版：用户说「引体向上，负重 20kg 做了 8 个」，
+   * 而库里这个动作的记录方式是「仅次数」—— 静默存成 0kg 的话，卡上写着 20kg、
+   * 库里是 0，而且没有任何痕迹。宁可拒绝并说清怎么改。
+   */
+  const cannot = (field: string, v: number | null, hint: string): string | null =>
+    v !== null && v !== 0 ? `${where}给了 ${field}，但「${ex.name}」按「${METRIC_TYPE_LABEL[ex.metricType]}」记，${hint}` : null;
+
+  const body = (): Omit<LogWorkoutSetInput, 'weightKg' | 'reps'> => ({
+    ...(rir !== null ? { rir } : {}),
+    ...(warm === true ? { isWarmup: true } : {}),
+  });
+
+  switch (ex.metricType) {
+    case 'weight_reps': {
+      const bad = cannot('durationSec', duration, '不能记时间。要记时间请先在动作库里改它的记录方式');
+      if (bad !== null) return bad;
+      if (reps === null) return `${where}要记次数（reps）`;
+      if (weight === null) return `${where}要记重量（weightKg），自重的动作请传 0`;
+      const err = setRange(where, reps, weight);
+      if (err !== null) return err;
+      return { entry: { weightKg: weight, reps, ...body() } };
+    }
+    case 'reps_only': {
+      const bad = cannot('weightKg', weight, '不能记重量。要记负重请先在动作库里把它改成「重量 × 次数」');
+      if (bad !== null) return bad;
+      const bad2 = cannot('durationSec', duration, '不能记时间');
+      if (bad2 !== null) return bad2;
+      if (reps === null) return `${where}要记次数（reps）`;
+      const err = setRange(where, reps, 0);
+      if (err !== null) return err;
+      return { entry: { weightKg: 0, reps, ...body() } };
+    }
+    case 'weight_time': {
+      const bad = cannot('reps', reps, '不能记次数。要记次数请先在动作库里改它的记录方式');
+      if (bad !== null) return bad;
+      if (duration === null) return `${where}要记时间（durationSec）`;
+      if (weight === null) return `${where}要记重量（weightKg），自重的动作请传 0`;
+      const err = rangeError(weight, 0, 1000, `${where}的重量`);
+      if (err !== null) return err;
+      const de = rangeError(duration, 1, 7200, `${where}的时间（秒）`);
+      if (de !== null) return de;
+      return { entry: { weightKg: weight, reps: 0, durationSec: duration, ...body() } };
+    }
+    case 'time': {
+      const bad = cannot('weightKg', weight, '不能记重量');
+      if (bad !== null) return bad;
+      const bad2 = cannot('reps', reps, '不能记次数');
+      if (bad2 !== null) return bad2;
+      if (duration === null) return `${where}要记时间（durationSec）`;
+      const de = rangeError(duration, 1, 7200, `${where}的时间（秒）`);
+      if (de !== null) return de;
+      return { entry: { weightKg: 0, reps: 0, durationSec: duration, ...body() } };
+    }
+  }
+}
+
+function setRange(where: string, reps: number, weight: number): string | null {
+  const re = rangeError(reps, 1, 500, `${where}的次数`);
+  if (re !== null) return re;
+  return rangeError(weight, 0, 1000, `${where}的重量`);
+}
+
+// —— 身体数据 ——
+
+const BODY_METRIC_FIELDS = ['date', 'weightKg', 'bodyFatPct', 'note'];
+
+async function planUpsertBodyMetric(args: Args): Promise<PrepareResult> {
+  const NAME = 'upsert_body_metric';
+  const LABEL = '补录身体数据';
+  const d = readDateOrError(args, 'date');
+  if (typeof d === 'string') return plain(NAME, LABEL, { error: d });
+  const fut = futureError(d, '记录的日期');
+  if (fut !== null) return plain(NAME, LABEL, { error: fut });
+  const date = toDateStr(d);
+
+  const weight = readNumber(args, 'weightKg');
+  const fat = readNumber(args, 'bodyFatPct');
+  if (weight === 'bad' || fat === 'bad') return plain(NAME, LABEL, { error: '体重和体脂率要是数字' });
+  const noteText = readText(args, 'note');
+  if (weight === null && fat === null && !noteText.given) {
+    return plain(NAME, LABEL, { error: '至少要给 weightKg、bodyFatPct、note 里的一个' });
+  }
+  if (weight !== null) {
+    const e = rangeError(weight, 20, 400, '体重（kg）');
+    if (e !== null) return plain(NAME, LABEL, { error: e });
+  }
+  if (fat !== null) {
+    const e = rangeError(fat, 1, 75, '体脂率（%）');
+    if (e !== null) return plain(NAME, LABEL, { error: e });
+  }
+
+  const existing = await getBodyMetricByDate(date);
+  const rows: WriteRow[] = [];
+  if (weight !== null) {
+    rows.push({
+      label: '体重',
+      ...(typeof existing?.weightKg === 'number' ? { from: `${existing.weightKg} kg` } : {}),
+      value: `${weight} kg`,
+    });
+  }
+  if (fat !== null) {
+    rows.push({
+      label: '体脂率',
+      ...(typeof existing?.bodyFatPct === 'number' ? { from: `${existing.bodyFatPct} %` } : {}),
+      value: `${fat} %`,
+    });
+  }
+  if (noteText.given) {
+    rows.push({
+      label: '备注',
+      ...(existing?.note ? { from: existing.note } : {}),
+      value: noteText.value ?? '清空',
+    });
+  }
+  // 没提到的项会原样保留。这一句是必须的：用户看到「体重 → 70.8」时，
+  // 得知道体脂率那一条不会被顺手抹掉
+  const kept = existing
+    ? [
+        typeof existing.weightKg === 'number' && weight === null ? `体重 ${existing.weightKg}kg` : null,
+        typeof existing.bodyFatPct === 'number' && fat === null ? `体脂率 ${existing.bodyFatPct}%` : null,
+        existing.note && !noteText.given ? '备注' : null,
+      ].filter((x): x is string => x !== null)
+    : [];
+
+  const ignored = extraFields(args, BODY_METRIC_FIELDS);
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: `记录 ${md(date)} 的身体数据`,
+      label: `补录 ${md(date)} 的身体数据`,
+      rows,
+      ...(existing ? { warning: `这一天已经有一条记录了，会改那一条（一天只留一条）` } : {}),
+      ...(kept.length > 0 ? { note: `保持原值：${kept.join('、')}` } : {}),
+      apply: async () => {
+        const cur = await getBodyMetricByDate(date);
+        // 条件展开是必须的：patch 里显式带 `bodyFatPct: undefined` 会把已有的体脂抹掉。
+        // 没给的项在这里回填成「当前值」，等于什么都不改
+        const patch: Pick<BodyMetric, 'weightKg' | 'bodyFatPct'> & { note?: string } = {
+          weightKg: weight ?? cur?.weightKg ?? null,
+          bodyFatPct: fat ?? cur?.bodyFatPct ?? null,
+          ...(noteText.given ? { note: noteText.value ?? undefined } : {}),
+        };
+        const saved = await upsertBodyMetric(date, patch);
+        return {
+          label: `记录 ${md(date)} 的身体数据`,
+          payload: {
+            date,
+            weightKg: typeof saved.weightKg === 'number' ? saved.weightKg : null,
+            bodyFatPct: typeof saved.bodyFatPct === 'number' ? saved.bodyFatPct : null,
+            note: saved.note ?? null,
+            ...(ignored.length > 0 ? { ignored } : {}),
+            note_msg: '已经写进身体数据',
+          },
+        };
+      },
+    },
+  };
+}
+
+const MEASURE_FIELDS = ['date', 'metric', 'values'];
+
+async function planUpsertMeasure(args: Args): Promise<PrepareResult> {
+  const NAME = 'upsert_measure';
+  const LABEL = '补录身体指标';
+  const d = readDateOrError(args, 'date');
+  if (typeof d === 'string') return plain(NAME, LABEL, { error: d });
+  const fut = futureError(d, '记录的日期');
+  if (fut !== null) return plain(NAME, LABEL, { error: fut });
+  const date = toDateStr(d);
+
+  const metricArg = readString(args, 'metric');
+  if (metricArg === null) return plain(NAME, LABEL, { error: '必须给 metric（指标名或 id）' });
+  const types = await listMeasureTypes(true);
+  const picked = pickMeasureType(metricArg, types);
+  if (!picked) {
+    const ql = metricArg.toLowerCase();
+    const hits = types.filter((t) => t.label.toLowerCase().includes(ql));
+    return plain(NAME, LABEL, {
+      error:
+        (hits.length > 1
+          ? `「${metricArg}」匹配到多个指标，挑一个用它的 id 重试`
+          : `库里没有叫做「${metricArg}」的指标`) + '。指标要先在指标页建好',
+      candidates: hits.slice(0, 20).map((t) => ({ id: t.id, label: t.label })),
+    });
+  }
+
+  const rawValues = args['values'];
+  if (!Array.isArray(rawValues) || rawValues.length === 0) {
+    return plain(NAME, LABEL, { error: '必须给 values，至少一项' });
+  }
+
+  const single = picked.components.length === 1;
+  const changes: { key: string; label: string; value: number | null }[] = [];
+  for (const raw of rawValues) {
+    if (raw === null || typeof raw !== 'object') {
+      return plain(NAME, LABEL, { error: 'values 的每一项都要是 {component, value}' });
+    }
+    const item = raw as Args;
+    const comp = readString(item, 'component');
+    if (comp === null) return plain(NAME, LABEL, { error: '每一项都要给 component（分项名）' });
+    const key = matchComponent(comp, picked, single);
+    if (key === null) {
+      return plain(NAME, LABEL, {
+        error: `「${picked.label}」没有叫做「${comp}」的分项`,
+        components: picked.components.map((c) => ({ key: c.key, label: c.label === '' ? 'value' : c.label })),
+      });
+    }
+    if (changes.some((c) => c.key === key)) {
+      return plain(NAME, LABEL, { error: `分项「${comp}」给了两次，说不清要哪一个` });
+    }
+    const raw2 = item['value'];
+    if (raw2 !== null && (typeof raw2 !== 'number' || !Number.isFinite(raw2))) {
+      return plain(NAME, LABEL, { error: `分项「${comp}」的 value 要是数字` });
+    }
+    changes.push({
+      key,
+      label: picked.components.find((c) => c.key === key)?.label || picked.label,
+      value: raw2 === null ? null : (raw2 as number),
+    });
+  }
+
+  const rowsExisting = (await listMeasuresByType(picked.id)).find((m) => m.date === date);
+  const merged: Record<string, number | null> = { ...(rowsExisting?.values ?? {}) };
+  for (const c of changes) {
+    if (c.value === null) delete merged[c.key];
+    else merged[c.key] = c.value;
+  }
+  if (Object.keys(merged).length === 0) {
+    // repo 的 upsertMeasure 在「一项都没填」时会把那天的记录**软删除**。
+    // 这里永远不该走到那条路
+    return plain(NAME, LABEL, {
+      error: '这样写等于把那天的记录清空。要清空请在指标页操作',
+    });
+  }
+
+  const rows: WriteRow[] = picked.components.map((c) => {
+    const label = c.label === '' ? picked.label : c.label;
+    const before = rowsExisting?.values[c.key];
+    const change = changes.find((x) => x.key === c.key);
+    if (change === undefined) {
+      return {
+        label,
+        ...(typeof before === 'number' ? { value: `${before}${picked.unit}` } : { value: '（没记）' }),
+        ...(typeof before === 'number' ? { from: `${before}${picked.unit}` } : {}),
+      };
+    }
+    if (change.value === null) {
+      return {
+        label,
+        ...(typeof before === 'number' ? { from: `${before}${picked.unit}` } : {}),
+        value: '清空',
+      };
+    }
+    return {
+      label,
+      ...(typeof before === 'number' ? { from: `${before}${picked.unit}` } : {}),
+      value: `${change.value}${picked.unit}`,
+    };
+  });
+
+  const ignored = extraFields(args, MEASURE_FIELDS);
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: `记录 ${md(date)} 的${picked.label}`,
+      label: `补录 ${md(date)} ${picked.label}`,
+      rows,
+      ...(ignored.length > 0 ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        const saved = await upsertMeasure(date, picked.id, merged);
+        if (!saved) {
+          return { ok: false, label: LABEL, payload: { error: '没能写入（那天的记录被清空了）' } };
+        }
+        return {
+          label: `补录 ${md(date)} ${picked.label}`,
+          payload: {
+            date,
+            metric: { id: picked.id, label: picked.label, unit: picked.unit },
+            values: Object.fromEntries(
+              picked.components.map((c) => [
+                c.label === '' ? picked.label : c.label,
+                saved.values[c.key] ?? null,
+              ]),
+            ),
+            note_msg: '已经写进身体指标',
+          },
+        };
+      },
+    },
+  };
+}
+
+/**
+ * 分项名 → 分项 key。先按 key 精确匹配，再按 label（不分大小写）。
+ *
+ * 两条路都要：key 创建后不可变（types.ts 明说），而 label 随时能改；
+ * 但模型在 get_measurements 里看到的**只有 label**，只认 key 会大面积失手。
+ */
+function matchComponent(query: string, type: MeasureType, single: boolean): string | null {
+  const q = query.trim();
+  if (q === '') return null;
+  const byKey = type.components.find((c) => c.key === q);
+  if (byKey) return byKey.key;
+  const ql = q.toLowerCase();
+  const byLabel = type.components.find((c) => c.label.trim().toLowerCase() === ql);
+  if (byLabel) return byLabel.key;
+  // 单值指标：它的 label 本来就是空串，模型只会叫它「value」或者指标自己的名字
+  if (single) {
+    const c = type.components[0];
+    if (c && (ql === 'value' || ql === type.label.trim().toLowerCase())) return c.key;
+  }
+  return null;
+}
+
+// —— 目标 ——
+
+const GOAL_FIELDS = [
+  'title',
+  'metric',
+  'exercise',
+  'startValue',
+  'targetValue',
+  'direction',
+  'startDate',
+  'targetDate',
+];
+
+export interface GoalCandidate {
+  id: ID;
+  title: string;
+  status: string;
+}
+
+export type GoalMatch = { ok: true; goal: Goal } | { ok: false; error: string; candidates: GoalCandidate[] };
+
+/**
+ * 把「卧推上 100kg」这样的说法换成一个确切的目标。
+ * 顺序对齐 `resolveExercise`：id → 标题精确 → 标题子串；多个命中不猜。
+ */
+export function resolveGoal(query: string, goals: Goal[]): GoalMatch {
+  const q = query.trim();
+  if (q === '') return { ok: false, error: '目标名不能为空', candidates: [] };
+
+  const byId = goals.find((g) => g.id === q);
+  if (byId) return { ok: true, goal: byId };
+
+  const ql = q.toLowerCase();
+  const exact = goals.filter((g) => g.title.trim().toLowerCase() === ql);
+  if (exact.length === 1 && exact[0]) return { ok: true, goal: exact[0] };
+  const pool = exact.length > 1 ? exact : goals.filter((g) => g.title.toLowerCase().includes(ql));
+  if (pool.length === 1 && pool[0]) return { ok: true, goal: pool[0] };
+  if (pool.length === 0) {
+    return { ok: false, error: `没有叫做「${q}」的目标`, candidates: [] };
+  }
+  return {
+    ok: false,
+    error: `「${q}」匹配到 ${pool.length} 个目标，挑一个用它的 id 重试`,
+    candidates: pool.slice(0, 20).map((g) => ({ id: g.id, title: g.title, status: GOAL_STATUS_LABEL[g.status] })),
+  };
+}
+
+/** 起点值的取值区间。越界的输入基本都是手滑 */
+const GOAL_VALUE_RANGE: Record<GoalMetric, [number, number]> = {
+  weight: [20, 400],
+  body_fat: [1, 75],
+  exercise_1rm: [0, 1000],
+  exercise_max_weight: [0, 1000],
+  weekly_volume: [0, 10_000_000],
+};
+
+async function planCreateGoal(args: Args): Promise<PrepareResult> {
+  const NAME = 'create_goal';
+  const LABEL = '建目标';
+  const title = readString(args, 'title');
+  if (title === null) return plain(NAME, LABEL, { error: '必须给 title（目标的名字）' });
+  const metric = readEnum(args, 'metric', GOAL_METRICS);
+  if (metric === null) return plain(NAME, LABEL, { error: '必须给 metric' });
+  if (metric === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的指标。可选：${GOAL_METRICS.join('、')}` });
+  }
+
+  const needsExercise = metric === 'exercise_1rm' || metric === 'exercise_max_weight';
+  const exerciseArg = readString(args, 'exercise');
+  let exercise: Exercise | null = null;
+  if (needsExercise) {
+    if (exerciseArg === null) {
+      return plain(NAME, LABEL, { error: `${GOAL_METRIC_LABEL[metric]}目标必须给 exercise（动作名或 id）` });
+    }
+    const m = await matchExercise(exerciseArg);
+    if (!m.ok) return matchReject(NAME, LABEL, m);
+    exercise = m.exercise;
+  } else if (exerciseArg !== null) {
+    return plain(NAME, LABEL, {
+      error: `${GOAL_METRIC_LABEL[metric]}目标不该带 exercise`,
+    });
+  }
+
+  const target = readNumber(args, 'targetValue');
+  if (target === null) return plain(NAME, LABEL, { error: '必须给 targetValue（目标值）' });
+  if (target === 'bad') return plain(NAME, LABEL, { error: 'targetValue 要是数字' });
+  const tErr = rangeError(target, GOAL_VALUE_RANGE[metric][0], GOAL_VALUE_RANGE[metric][1], '目标值');
+  if (tErr !== null) return plain(NAME, LABEL, { error: tErr });
+
+  const startRaw = readNumber(args, 'startValue');
+  if (startRaw === 'bad') return plain(NAME, LABEL, { error: 'startValue 要是数字' });
+
+  const unit = GOAL_METRIC_UNIT[metric];
+  let start = startRaw;
+  let derived = false;
+  if (start === null) {
+    const got = await deriveStartValue(metric, exercise);
+    if ('error' in got) return plain(NAME, LABEL, { error: got.error });
+    start = got.value;
+    derived = true;
+  }
+  const sErr = rangeError(start, GOAL_VALUE_RANGE[metric][0], GOAL_VALUE_RANGE[metric][1], '起点值');
+  if (sErr !== null) return plain(NAME, LABEL, { error: sErr });
+
+  const directionArg = readEnum(args, 'direction', ['increase', 'decrease'] as const);
+  if (directionArg === 'bad') {
+    return plain(NAME, LABEL, { error: 'direction 只能是 increase 或 decrease' });
+  }
+  const direction: 'increase' | 'decrease' =
+    directionArg ?? (target >= start ? 'increase' : 'decrease');
+  // 方向与两个值对不上时，多半是模型把 startValue 和 targetValue 填反了
+  if (direction === 'increase' && target < start) {
+    return plain(NAME, LABEL, {
+      error: `方向是 increase，但目标值 ${target} 低于起点值 ${start}`,
+    });
+  }
+  if (direction === 'decrease' && target > start) {
+    return plain(NAME, LABEL, {
+      error: `方向是 decrease，但目标值 ${target} 高于起点值 ${start}`,
+    });
+  }
+
+  const startDateArg = args['startDate'];
+  const startD = startDateArg === undefined || startDateArg === null
+    ? new Date()
+    : readDateOrError(args, 'startDate');
+  if (typeof startD === 'string') return plain(NAME, LABEL, { error: startD });
+  // 开始日期**允许是将来**（「下个月开始减脂」是正常的目标），所以这里不查未来
+  const startDate = toDateStr(startD);
+
+  const targetD = readDateOrError(args, 'targetDate');
+  if (typeof targetD === 'string') return plain(NAME, LABEL, { error: targetD });
+  const targetDate = toDateStr(targetD);
+  // 先报「已经过去」再说「早于开始」：开始日期默认是今天，所以一个过去的
+  // 目标日期两条都占 —— 说它「已经过去了」比说它「早于今天」有用得多
+  if (targetDate < todayStr()) {
+    return plain(NAME, LABEL, { error: `目标日期 ${targetDate} 已经过去了` });
+  }
+  if (targetDate < startDate) {
+    return plain(NAME, LABEL, { error: `目标日期 ${targetDate} 早于开始日期 ${startDate}` });
+  }
+
+  // 同指标同动作已经挂着一个进行中的目标：不拦，但要在卡上提醒一句
+  const existingGoals = await listGoals();
+  const dup = existingGoals.find(
+    (g) => g.metric === metric && (g.exerciseId ?? null) === (exercise?.id ?? null),
+  );
+
+  const ignored = extraFields(args, GOAL_FIELDS);
+  const rows: WriteRow[] = [
+    { label: '目标', value: title },
+    { label: '指标', value: GOAL_METRIC_LABEL[metric] },
+    ...(exercise !== null ? [{ label: '动作', value: exercise.name }] : []),
+    { label: '起点', value: `${roundTo(start)}${unit}${derived ? '（按当前记录推算）' : ''}` },
+    { label: '目标', value: `${target}${unit}` },
+    { label: '方向', value: direction === 'increase' ? '往上' : '往下' },
+    { label: '起止', value: `${startDate} ~ ${targetDate}` },
+  ];
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '新建目标',
+      label: `新建目标 ${title}`,
+      rows,
+      ...(dup ? { warning: `已经有一个同指标的进行中目标「${dup.title}」` } : {}),
+      ...(ignored.length > 0 && !dup ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        const created = await createGoal({
+          title,
+          metric,
+          exerciseId: exercise?.id ?? null,
+          startValue: roundTo(start),
+          targetValue: target,
+          startDate,
+          targetDate,
+          direction,
+          status: 'active',
+        });
+        return {
+          label: `新建目标 ${created.title}`,
+          payload: {
+            id: created.id,
+            title: created.title,
+            metric: GOAL_METRIC_LABEL[created.metric],
+            startValue: created.startValue,
+            targetValue: created.targetValue,
+            startDate: created.startDate,
+            targetDate: created.targetDate,
+            direction: created.direction,
+            status: GOAL_STATUS_LABEL[created.status],
+            note_msg: '已经写进目标',
+          },
+        };
+      },
+    },
+  };
+}
+
+/**
+ * 起点值没给时按库里的当前记录推算。
+ *
+ * 复用的是**已经存在的权威口径**：体重/体脂/周容量取 `getAIContextSnapshot()`
+ * （和工具 `get_goals` 的 `current` 同一个来源），动作类的取
+ * `computeRecord(getExerciseHistory(...))`（和 `goalCurrent` 里那一支等价）。
+ * 不新写一套「当前值」，否则摘要说 71.2、目标说 70.8。
+ */
+async function deriveStartValue(
+  metric: GoalMetric,
+  exercise: Exercise | null,
+): Promise<{ value: number } | { error: string }> {
+  if (metric === 'exercise_1rm' || metric === 'exercise_max_weight') {
+    if (!exercise) return { error: '动作类目标要先给 exercise' };
+    const rec = computeRecord(await getExerciseHistory(exercise.id));
+    const v = metric === 'exercise_max_weight' ? rec.maxWeight : rec.bestE1RM;
+    if (v === null || v <= 0) {
+      return { error: `「${exercise.name}」还没有可用的重量记录，先把起点值明确给出来` };
+    }
+    return { value: roundTo(v) };
+  }
+
+  const snap = await getAIContextSnapshot();
+  if (metric === 'weight') {
+    return snap.weight ? { value: snap.weight.value } : { error: '库里还没有体重记录，先把起点值明确给出来' };
+  }
+  if (metric === 'body_fat') {
+    return snap.bodyFat ? { value: snap.bodyFat.value } : { error: '库里还没有体脂记录，先把起点值明确给出来' };
+  }
+  const last = snap.weeks[snap.weeks.length - 1];
+  return last
+    ? { value: Math.round(last.volumeKg) }
+    : { error: '还没有训练记录，算不出周容量，先把起点值明确给出来' };
+}
+
+async function planUpdateGoalStatus(args: Args): Promise<PrepareResult> {
+  const NAME = 'update_goal_status';
+  const LABEL = '改目标状态';
+  const q = readString(args, 'goal');
+  if (q === null) return plain(NAME, LABEL, { error: '必须给 goal（目标名或 id）' });
+  const status = readEnum(args, 'status', GOAL_STATUSES);
+  if (status === null) return plain(NAME, LABEL, { error: '必须给 status' });
+  if (status === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的状态。可选：${GOAL_STATUSES.join('、')}` });
+  }
+
+  const m = resolveGoal(q, await listGoals(true));
+  if (!m.ok) return plain(NAME, LABEL, { error: m.error, ...(m.candidates.length > 0 ? { candidates: m.candidates } : {}) });
+  const goal = m.goal;
+  if (goal.status === status) {
+    // 无事可做时不要弹卡 —— 一次没有必要的确认会训练用户闭眼点确认
+    return plain(
+      NAME,
+      LABEL,
+      { note: `「${goal.title}」已经是${GOAL_STATUS_LABEL[status]}了，没有改动` },
+      true,
+    );
+  }
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '改目标状态',
+      label: `目标「${goal.title}」${GOAL_STATUS_LABEL[status]}`,
+      rows: [
+        { label: '目标', value: goal.title },
+        { label: '指标', value: GOAL_METRIC_LABEL[goal.metric] },
+        { label: '状态', from: GOAL_STATUS_LABEL[goal.status], value: GOAL_STATUS_LABEL[status] },
+      ],
+      apply: async () => {
+        // 只改 status 一个字段
+        await updateGoal(goal.id, { status });
+        const after = await getGoal(goal.id);
+        return {
+          label: `目标「${goal.title}」${GOAL_STATUS_LABEL[status]}`,
+          payload: {
+            id: goal.id,
+            title: goal.title,
+            status: after ? GOAL_STATUS_LABEL[after.status] : GOAL_STATUS_LABEL[status],
+            note_msg: '已经写进目标',
+          },
+        };
+      },
+    },
+  };
+}
+
+/** 写工具的 plan 名单。`prepareWrite` 只认这张表 */
+const WRITE_PLANS: Record<string, (args: Args) => Promise<PrepareResult>> = {
+  create_exercise: planCreateExercise,
+  update_exercise: planUpdateExercise,
+  log_workout: planLogWorkout,
+  upsert_body_metric: planUpsertBodyMetric,
+  upsert_measure: planUpsertMeasure,
+  create_goal: planCreateGoal,
+  update_goal_status: planUpdateGoalStatus,
+};
+
+const WRITE_LABELS: Record<string, string> = {
+  create_exercise: '新增动作',
+  update_exercise: '修改动作',
+  log_workout: '补录训练',
+  upsert_body_metric: '补录身体数据',
+  upsert_measure: '补录身体指标',
+  create_goal: '新建目标',
+  update_goal_status: '修改目标状态',
+};
+
+/**
+ * 把一次写调用解析成一个待确认的意图。**永远不抛**（同 `runTool` 的理由）。
+ *
+ * 只解析，不写。真正写下去的是返回的 `intent.apply`，而调用方要先拿到用户的确认。
+ */
+export async function prepareWrite(name: string, args: Args | null): Promise<PrepareResult> {
+  const label = WRITE_LABELS[name] ?? '写操作';
+  const plan = WRITE_PLANS[name];
+  if (!plan) return plain(name, label, { error: `没有名为「${name}」的写工具` });
+  if (args === null) {
+    return plain(name, label, {
+      error: '参数不是完整的 JSON（响应可能被截断了），请重新发起这次写入',
+    });
+  }
+  try {
+    return await plan(args);
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : '处理这次写入时出错';
+    return plain(name, label, { error: message });
+  }
+}
+
+
+
+type Handler = (args: Args) => Promise<ToolOutcome>;
+
+const HANDLERS: Record<string, { handler: Handler; label: string }> = {
+  search_exercises: { handler: toolSearchExercises, label: '搜索动作' },
+  get_workouts: { handler: toolGetWorkouts, label: '查训练记录' },
+  get_exercise_history: { handler: toolGetExerciseHistory, label: '查动作历史' },
+  get_training_stats: { handler: toolGetTrainingStats, label: '查训练量' },
+  get_body_metrics: { handler: toolGetBodyMetrics, label: '查身体数据' },
+  get_measurements: { handler: toolGetMeasurements, label: '查身体指标' },
+  get_goals: { handler: toolGetGoals, label: '查目标' },
+};
+
+/**
+ * 工具的中文名。给界面用 —— 调用还没返回时也要先上屏一行「正在查训练记录」，
+ * 而那时候 `runTool` 的结果（带更具体的一行摘要）还没有。
+ */
+export function toolLabel(name: string): string {
+  return HANDLERS[name]?.label ?? WRITE_LABELS[name] ?? '调用工具';
+}
+
+/**
+ * 执行一次工具调用。**永远不抛**：任何失败都变成一条 `ok:false` 的结果回到模型，
+ * 让它有机会改参数重试。抛出去的话整轮对话就断了，用户看到的是「请求失败」，
+ * 而模型其实只差一个日期格式。
+ *
+ * `args` 为 null 表示流里的参数 JSON 被截断了 —— 这种情况不能瞎猜参数，
+ * 直接告诉模型重来一次。
+ */
+export async function runTool(name: string, args: Args | null): Promise<ToolCallResult> {
+  const fallbackLabel = toolLabel(name);
+
+  // 防御，不是主路径：写工具由 `prepareWrite` 走。少了这一条，下面那句
+  // 「没有名为 X 的工具」会附上一份**包含 X** 的可用工具清单，自相矛盾
+  if (isWriteTool(name)) {
+    return {
+      name,
+      ok: false,
+      label: fallbackLabel,
+      json: JSON.stringify({
+        error: '写操作不能直接执行，必须先把改动提给用户确认',
+      }),
+    };
+  }
+
+  if (args === null) {
+    return {
+      name,
+      ok: false,
+      label: fallbackLabel,
+      json: JSON.stringify({
+        error: '参数不是完整的 JSON（响应可能被截断了），请重新发起这次查询',
+      }),
+    };
+  }
+
+  const entry = HANDLERS[name];
+  if (!entry) {
+    return {
+      name,
+      ok: false,
+      label: fallbackLabel,
+      json: JSON.stringify({
+        error: `没有名为「${name}」的工具`,
+        available: AI_TOOL_NAMES,
+      }),
+    };
+  }
+
+  try {
+    const outcome = await entry.handler(args);
+    return {
+      name,
+      ok: outcome.ok ?? true,
+      label: outcome.label,
+      json: encodeToolResult(outcome.payload),
+    };
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : '工具执行失败';
+    return {
+      name,
+      ok: false,
+      label: fallbackLabel,
+      json: JSON.stringify({ error: message }),
+    };
+  }
+}

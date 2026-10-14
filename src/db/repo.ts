@@ -9,6 +9,7 @@ import {
   muscleLoadWindow,
   muscleWeightsOf,
   sessionTimeTotals,
+  sessionsPerWeek,
   summarizeRecords,
   weeklyBuckets,
   weightTrend,
@@ -21,12 +22,12 @@ import {
 } from '../lib/calc';
 import {
   addDays,
+  fromDateStr,
   recentDayRange,
   recentWeekStarts,
   startOfWeek,
   toDateStr,
   todayStr,
-  weekKey,
 } from '../lib/date';
 import { normalizeBaseUrl } from '../lib/llm';
 import {
@@ -34,6 +35,7 @@ import {
   SCHEMA_VERSION,
   SINGLE_COMPONENT_KEY,
   type AIMessage,
+  type AIToolCallRecord,
   type AIMessageFinish,
   type AIMessageRole,
   type AIProvider,
@@ -325,6 +327,120 @@ function nextOrder(siblings: WorkoutExercise[]): number {
     if (we.order > max) max = we.order;
   }
   return max + 1;
+}
+
+export interface LogWorkoutSetInput {
+  weightKg: number;
+  reps: number;
+  rir?: number | null;
+  durationSec?: number | null;
+  isWarmup?: boolean;
+}
+
+export interface LogWorkoutExerciseInput {
+  exerciseId: ID;
+  sets: LogWorkoutSetInput[];
+}
+
+export interface LogWorkoutResult {
+  sessionId: ID;
+  exerciseCount: number;
+  setCount: number;
+}
+
+/**
+ * 补录一次已经练完的训练（AI 助手的写工具走这里）。
+ *
+ * 与 `startSession` / `startSessionWithExercises` 的**关键差别**：那两个会复用
+ * 正在进行的训练，而补录绝不能 —— 用户手机里可能正开着今天这一次，补录 10-13
+ * 的组要是挂到它上面，就把两天的训练混成了一次。所以这里不读 `getActiveSession`，
+ * 只 `add` 一条全新的 `completed` 行。
+ *
+ * 时间戳取那天的**本地中午**：`toDateStr(new Date(endedAt ?? startedAt))` 决定一场
+ * 训练算哪一天，钉在中午能避开时区/夏令时把它串到前后一天。
+ * `endedAt` 与 `startedAt` 相等（跨度为 0），`sessionTimeTotals` 会跳过跨度为 0
+ * 的会话（calc.ts），所以补录不会污染「平均时长」。
+ *
+ * 整个写入是一个事务：训练头、它的动作、全部组要么一起存在，要么都不存在。
+ */
+export async function logWorkout(input: {
+  date: DateStr;
+  title?: string;
+  notes?: string;
+  exercises: LogWorkoutExerciseInput[];
+}): Promise<LogWorkoutResult> {
+  const d = fromDateStr(input.date);
+  const at = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12, 0, 0, 0).getTime();
+
+  return db.transaction('rw', db.sessions, db.workoutExercises, db.sets, db.exercises, async () => {
+    // 在事务内重新解析：拿到 id 之后、写下去之前，动作可能已经被删了。
+    // 解析不到就抛，让整个事务回滚 —— 写半截训练比不写更糟
+    const resolved: { exercise: Exercise; sets: LogWorkoutSetInput[] }[] = [];
+    for (const item of input.exercises) {
+      const e = await getExercise(item.exerciseId);
+      if (!e) throw new Error(`动作不存在：${item.exerciseId}`);
+      resolved.push({ exercise: e, sets: item.sets });
+    }
+
+    const session: WorkoutSession = {
+      id: newId(),
+      startedAt: at,
+      endedAt: at,
+      status: 'completed',
+      title: input.title,
+      notes: input.notes,
+      bodyweightKg: null,
+      createdAt: at,
+      updatedAt: at,
+      deletedAt: null,
+    };
+    await db.sessions.add(session);
+
+    const rows: WorkoutExercise[] = [];
+    const sets: SetEntry[] = [];
+    for (const [i, item] of resolved.entries()) {
+      const we: WorkoutExercise = {
+        id: newId(),
+        sessionId: session.id,
+        exerciseId: item.exercise.id,
+        order: i,
+        // 与开始训练时同一条规矩：存名字快照，动作改名后这次记录仍显示当时的名字。
+        // 补录没有「当时」，用动作库此刻的名字
+        exerciseNameSnapshot: item.exercise.name,
+        createdAt: at,
+        updatedAt: at,
+        deletedAt: null,
+      };
+      rows.push(we);
+
+      for (const [j, s] of item.sets.entries()) {
+        sets.push({
+          id: newId(),
+          workoutExerciseId: we.id,
+          sessionId: session.id,
+          exerciseId: item.exercise.id,
+          setIndex: j + 1,
+          weightKg: s.weightKg,
+          reps: s.reps,
+          durationSec: s.durationSec ?? null,
+          rir: s.rir ?? null,
+          restSec: null,
+          isWarmup: s.isWarmup ?? false,
+          isFailure: false,
+          completedAt: at,
+          createdAt: at,
+          updatedAt: at,
+          deletedAt: null,
+        });
+      }
+    }
+
+    // 逐组 add 会 N 次事务。这里已经在一个事务里，批量插
+    await db.workoutExercises.bulkAdd(rows);
+    await db.sets.bulkAdd(sets);
+
+    return { sessionId: session.id, exerciseCount: rows.length, setCount: sets.length };
+  });
 }
 
 /**
@@ -738,6 +854,11 @@ export async function listGoals(includeInactive = false): Promise<Goal[]> {
     : active.sort(sortByTargetDate);
 }
 
+export async function getGoal(id: ID): Promise<Goal | undefined> {
+  const g = await db.goals.get(id);
+  return g && !g.deletedAt ? g : undefined;
+}
+
 export async function createGoal(input: Omit<Goal, 'id' | 'createdAt' | 'updatedAt' | 'deletedAt'>): Promise<Goal> {
   const t = now();
   const goal: Goal = { ...input, id: newId(), createdAt: t, updatedAt: t, deletedAt: null };
@@ -773,6 +894,128 @@ export async function getSetsInRange(from: Millis, to: Millis): Promise<SetEntry
   return list.filter((s) => !s.deletedAt);
 }
 
+/**
+ * 逐组明细里的一组。刻意把 isWarmup / rir / durationSec 都带上 ——
+ * 回答「哪几组」要的是每一组本身，任何「取一组代表」都会重新造出下面那个 bug。
+ */
+export interface WorkoutLogSet {
+  setIndex: number;
+  weightKg: number;
+  reps: number;
+  rir: number | null;
+  isWarmup: boolean;
+  durationSec: number | null;
+}
+
+export interface WorkoutLogExercise {
+  exerciseId: ID;
+  name: string;
+  sets: WorkoutLogSet[];
+}
+
+export interface WorkoutLogSession {
+  sessionId: ID;
+  date: DateStr;
+  title: string;
+  startedAt: Millis;
+  endedAt: Millis | null;
+  exercises: WorkoutLogExercise[];
+}
+
+/**
+ * 指定时间范围内的**逐组**训练明细 —— AI 助手的 `get_workouts` 用它。
+ *
+ * 和 `getAIContextSnapshot` 里那段「每个动作只取最重的一组」是**两回事**：
+ * 摘要要短，这里要全。2026-10-13 那场 8 组重量次数各不相同的硬拉被读成
+ * 「8 组 140kg×3」，正是因为当时只能拿到代表值。
+ *
+ * 窗口按**组的完成时刻**切（同 `getSetsInRange`），所以跨零点的训练只有落在
+ * 窗口内的那几组会被返回。窗口内一组的都没有时直接返回空数组。
+ *
+ * 跨表 join 按仓库惯例留在 repo，一次读齐三张表 —— 别让工具层自己循环调
+ * `listSetsBySession` 变成 N+1。
+ */
+export async function getWorkoutLogInRange(
+  from: Millis,
+  to: Millis,
+  exerciseId?: ID,
+): Promise<WorkoutLogSession[]> {
+  const inRange = await getSetsInRange(from, to);
+  const wanted = exerciseId ? inRange.filter((s) => s.exerciseId === exerciseId) : inRange;
+  if (wanted.length === 0) return [];
+
+  const sessionIds = [...new Set(wanted.map((s) => s.sessionId))];
+
+  const [workoutExercises, exercises, sessions] = await Promise.all([
+    // 只捞窗口内的那几次会话，不整表拉
+    db.workoutExercises.where('sessionId').anyOf(sessionIds).toArray(),
+    // 含归档：历史记录引用着已归档的动作，名字还得查得到
+    listExercises(true),
+    listSessions(),
+  ]);
+
+  const idToName = new Map(exercises.map((e) => [e.id, e.name]));
+
+  const weById = new Map<ID, WorkoutExercise>();
+  const weBySession = new Map<ID, WorkoutExercise[]>();
+  for (const we of workoutExercises) {
+    if (we.deletedAt) continue;
+    weById.set(we.id, we);
+    const arr = weBySession.get(we.sessionId);
+    if (arr) arr.push(we);
+    else weBySession.set(we.sessionId, [we]);
+  }
+
+  const setsByWe = new Map<ID, WorkoutLogSet[]>();
+  for (const s of wanted) {
+    // 动作行被删掉时它的组不该再出现（理论上删动作行会连带删组，这里是兜底）
+    if (!weById.has(s.workoutExerciseId)) continue;
+    const row: WorkoutLogSet = {
+      setIndex: s.setIndex,
+      weightKg: s.weightKg,
+      reps: s.reps,
+      rir: s.rir ?? null,
+      isWarmup: s.isWarmup,
+      durationSec: s.durationSec ?? null,
+    };
+    const arr = setsByWe.get(s.workoutExerciseId);
+    if (arr) arr.push(row);
+    else setsByWe.set(s.workoutExerciseId, [row]);
+  }
+
+  const out: WorkoutLogSession[] = [];
+  // listSessions 已按开始时间倒序，顺手就是「新→旧」
+  for (const s of sessions) {
+    if (!sessionIds.includes(s.id)) continue;
+
+    const ordered = (weBySession.get(s.id) ?? []).sort((a, b) => a.order - b.order);
+    const exercisesOut: WorkoutLogExercise[] = [];
+    for (const we of ordered) {
+      const list = setsByWe.get(we.id);
+      if (!list || list.length === 0) continue;
+      // 按组序升序：组序就是用户实际做的顺序，比完成时刻可靠
+      list.sort((a, b) => a.setIndex - b.setIndex);
+      exercisesOut.push({
+        exerciseId: we.exerciseId,
+        name: we.exerciseNameSnapshot || (idToName.get(we.exerciseId) ?? '已归档的动作'),
+        sets: list,
+      });
+    }
+    if (exercisesOut.length === 0) continue;
+
+    out.push({
+      sessionId: s.id,
+      // 用结束时刻的那一天，与摘要里的「最近几次训练」同一口径
+      date: toDateStr(new Date(s.endedAt ?? s.startedAt)),
+      title: s.title ?? '',
+      startedAt: s.startedAt,
+      endedAt: s.endedAt ?? null,
+      exercises: exercisesOut,
+    });
+  }
+  return out;
+}
+
 // ─────────────────────────────────────────────────────────
 // 训练统计（历史页的「统计」标签）
 // ─────────────────────────────────────────────────────────
@@ -793,6 +1036,11 @@ export interface TrainingStats {
   weeks: WeeklyBucket[];
   /** `weeks` 被截断过（窗口太长，只画了最近 MAX_VOLUME_WEEKS 周） */
   weeksTruncated: boolean;
+  /**
+   * 每周的训练**次数**，键是 `WeeklyBucket.weekKey`。
+   * `weeklyBuckets` 只管组和容量，数不出「几次训练」，所以另给一份。
+   */
+  sessionsByWeek: Record<string, number>;
 }
 
 /**
@@ -855,7 +1103,39 @@ export async function getTrainingStats(range: StatsRange): Promise<TrainingStats
 
   const liveSets = allSets.filter((s) => !s.deletedAt);
   const { from, to } = range === 'all' ? allHistoryRange(liveSets) : recentDayRange(range);
+  return statsFor(exercises, sessions, liveSets, from, to);
+}
 
+/**
+ * 显式区间的同一套统计 —— AI 助手的 `get_training_stats` 用它。
+ *
+ * 「9 月 1 日到 10 月 1 日练了多少」按天数换算要凑整，窗口必然对不上；
+ * 更要紧的是**统计逻辑只有一份**：各写一遍必然算出两个数，
+ * 而「概况说练了 12 次、图表加起来 11 次」正是统计页最致命的错误。
+ */
+export async function getTrainingStatsInRange(from: Date, to: Date): Promise<TrainingStats> {
+  const [exercises, sessions, allSets] = await Promise.all([
+    listExercises(true),
+    listSessions(),
+    db.sets.toArray(),
+  ]);
+
+  return statsFor(
+    exercises,
+    sessions,
+    allSets.filter((s) => !s.deletedAt),
+    from,
+    to,
+  );
+}
+
+function statsFor(
+  exercises: Exercise[],
+  sessions: WorkoutSession[],
+  liveSets: SetEntry[],
+  from: Date,
+  to: Date,
+): TrainingStats {
   const load = muscleLoadWindow(liveSets, from, to, muscleWeightsOf(exercises));
 
   const allWeeks = weeklyBuckets(liveSets, weekStartsIn(from, to));
@@ -870,6 +1150,7 @@ export async function getTrainingStats(range: StatsRange): Promise<TrainingStats
     time: sessionTimeTotals(sessions, from, to),
     weeks: weeksTruncated ? allWeeks.slice(-MAX_VOLUME_WEEKS) : allWeeks,
     weeksTruncated,
+    sessionsByWeek: Object.fromEntries(sessionsPerWeek(sessions)),
   };
 }
 
@@ -1157,6 +1438,26 @@ function previewOf(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
+/** 一条消息最多记几次工具调用、每条记录最多留多少字 */
+const MAX_TOOL_CALLS_PER_MESSAGE = 20;
+const MAX_TOOL_PREVIEW_CHARS = 200;
+
+/**
+ * 把工具活动压进上限里。模型偶尔会连查十几次，不封顶的话一条消息能带上
+ * 几十 KB 的预览，`aiMessages` 会跟着备份一起越长越大 ——
+ * 而这些字段本来就只是「让用户看见查了什么」。
+ */
+function capToolCalls(calls: AIToolCallRecord[] | undefined): AIToolCallRecord[] | undefined {
+  if (!calls || calls.length === 0) return undefined;
+  return calls.slice(0, MAX_TOOL_CALLS_PER_MESSAGE).map((c) => ({
+    name: c.name,
+    label: previewOf(c.label, MAX_TOOL_PREVIEW_CHARS),
+    argsPreview: previewOf(c.argsPreview, MAX_TOOL_PREVIEW_CHARS),
+    status: c.status,
+    ...(c.resultPreview ? { resultPreview: previewOf(c.resultPreview, MAX_TOOL_PREVIEW_CHARS) } : {}),
+  }));
+}
+
 /**
  * 追加一条消息，并同步会话上的冗余字段。
  *
@@ -1171,7 +1472,13 @@ export async function appendAIMessage(
   threadId: ID,
   role: AIMessageRole,
   content: string,
-  opts?: { finish?: AIMessageFinish; errorText?: string; model?: string },
+  opts?: {
+    finish?: AIMessageFinish;
+    errorText?: string;
+    model?: string;
+    /** 这条回答查过哪些数据（界面元数据，不参与拼请求，见 types.ts） */
+    toolCalls?: AIToolCallRecord[];
+  },
 ): Promise<AIMessage | undefined> {
   return db.transaction('rw', db.aiMessages, db.aiThreads, async () => {
     const thread = await db.aiThreads.get(threadId);
@@ -1183,6 +1490,8 @@ export async function appendAIMessage(
     const siblings = await db.aiMessages.where('threadId').equals(threadId).toArray();
     const seq = siblings.reduce((max, m) => (m.seq > max ? m.seq : max), -1) + 1;
 
+    const toolCalls = capToolCalls(opts?.toolCalls);
+
     const message: AIMessage = {
       id: newId(),
       threadId,
@@ -1193,6 +1502,7 @@ export async function appendAIMessage(
       // 条件展开而不是赋 undefined：exactOptionalPropertyTypes 下两者不等价
       ...(opts?.errorText ? { errorText: opts.errorText } : {}),
       ...(opts?.model ? { model: opts.model } : {}),
+      ...(toolCalls ? { toolCalls } : {}),
       createdAt: t,
       updatedAt: t,
       deletedAt: null,
@@ -1301,15 +1611,11 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
   const buckets = weeklyBuckets(liveSets, weekStarts, (id) => idToMuscle.get(id));
 
   // 次数得另算：weeklyBuckets 只管组和容量，不知道「几次训练」
-  const sessionsPerWeek = new Map<string, number>();
-  for (const s of completed) {
-    const k = weekKey(new Date(s.startedAt));
-    sessionsPerWeek.set(k, (sessionsPerWeek.get(k) ?? 0) + 1);
-  }
+  const perWeek = sessionsPerWeek(completed);
 
   const weeks = buckets.map((b) => ({
     weekStart: toDateStr(b.weekStart),
-    sessionCount: sessionsPerWeek.get(b.weekKey) ?? 0,
+    sessionCount: perWeek.get(b.weekKey) ?? 0,
     setCount: b.setCount,
     volumeKg: b.volume,
     // byMuscle 记的是**组数**，不是容量（自重动作容量恒为 0），

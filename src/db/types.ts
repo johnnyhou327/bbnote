@@ -243,6 +243,29 @@ export type AIMessageRole = 'user' | 'assistant';
 /** ok 正常答完 ｜ stopped 用户点了停止 ｜ error 出错或超时 */
 export type AIMessageFinish = 'ok' | 'stopped' | 'error';
 
+/**
+ * 一次工具调用的**界面元数据**。只用来回看/展示「这条回答查了什么」，
+ * 那个工具的原始返回**不落库** —— 只读工具很便宜，下一轮要数据就重查，
+ * 把几千字的 JSON 存进库里只会让备份变大、让历史消息变得不可读。
+ *
+ * 字段是**预览**不是全文：预览长度在 `appendAIMessage` 里封顶，
+ * 免得话多的循环把 aiMessages 撑肿。
+ */
+export interface AIToolCallRecord {
+  name: string;
+  /** 给界面看的一行中文，如「训练 10-13」 */
+  label: string;
+  /** 参数的单行摘要，如 `{"from":"2026-10-13","to":"2026-10-13"}` */
+  argsPreview: string;
+  /**
+   * `denied` = 写工具的确认卡上被用户点了取消。它**不是失败**：
+   * 一次都没执行过，库里没有任何变化。回看历史时这一行要用淡色而不是红色。
+   */
+  status: 'ok' | 'error' | 'denied';
+  /** 结果开头的单行摘要，失败时是错误原因 */
+  resultPreview?: string;
+}
+
 export interface AIMessage extends BaseEntity {
   threadId: ID;
   role: AIMessageRole;
@@ -260,6 +283,16 @@ export interface AIMessage extends BaseEntity {
   errorText?: string;
   /** 答这条用的模型名快照，回看时知道是谁答的 */
   model?: string;
+  /**
+   * 答这条时查了哪些数据。**纯界面元数据**。
+   *
+   * 它**永远不参与拼请求**：`buildTurns` 只读 role/content，所以带工具调用的
+   * wire 形态在结构上就漏不进历史（漏进去会 400 —— OpenAI 兼容要求每个
+   * `tool_calls` 后面跟着配对的 `role:'tool'`，Anthropic 要求配对的
+   * `tool_result`，而历史里没有这些配对）。加字段而不是新建表，是为了不动
+   * `SCHEMA_VERSION`、不碰 `BackupFile` 那几处协同点，而且它自动跟着备份往返。
+   */
+  toolCalls?: AIToolCallRecord[];
 }
 
 /** 全局设置，单例 */
@@ -367,12 +400,25 @@ export const EQUIPMENT_LABEL: Record<Equipment, string> = {
   other: '其他',
 };
 
+/** 器材的全部取值。理由同 MUSCLE_GROUPS：取值该是显式的，不靠对象键 */
+export const EQUIPMENTS: Equipment[] = [
+  'barbell',
+  'dumbbell',
+  'machine',
+  'cable',
+  'bodyweight',
+  'other',
+];
+
 export const METRIC_TYPE_LABEL: Record<MetricType, string> = {
   weight_reps: '重量 × 次数',
   reps_only: '仅次数',
   weight_time: '负重 × 时间',
   time: '仅时间',
 };
+
+/** 记录方式的全部取值。理由同 MUSCLE_GROUPS */
+export const METRIC_TYPES: MetricType[] = ['weight_reps', 'reps_only', 'weight_time', 'time'];
 
 export const MEASURE_CATEGORY_LABEL: Record<MeasureCategory, string> = {
   training: '训练相关',
@@ -397,6 +443,24 @@ export const GOAL_METRIC_UNIT: Record<GoalMetric, string> = {
   exercise_max_weight: 'kg',
   weekly_volume: 'kg',
 };
+
+/** 目标的全部指标。理由同 MUSCLE_GROUPS */
+export const GOAL_METRICS: GoalMetric[] = [
+  'weight',
+  'body_fat',
+  'exercise_1rm',
+  'exercise_max_weight',
+  'weekly_volume',
+];
+
+export const GOAL_STATUS_LABEL: Record<GoalStatus, string> = {
+  active: '进行中',
+  achieved: '已达成',
+  abandoned: '已放弃',
+};
+
+/** 目标的全部状态。**少一个 'deleted' 是刻意的** —— 没有哪个入口能删掉目标 */
+export const GOAL_STATUSES: GoalStatus[] = ['active', 'achieved', 'abandoned'];
 
 export const LLM_PROTOCOL_LABEL: Record<LLMProtocol, string> = {
   openai: 'OpenAI 兼容',

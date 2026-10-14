@@ -685,6 +685,92 @@ select {
   color: var(--text-faint);
 }
 
+/* 工具活动：查了几次数据，一行一条。
+   刻意不做成卡片、不做药丸形、不给每行套圆角盒子 —— 它是回答的附注，
+   不是一条独立的信息。缩进两像素、字号与 .chat__meta 同一档就是它该有的体量 */
+.chat__tools {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 2px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-faint);
+}
+
+.chat__tool--bad {
+  color: var(--red);
+}
+
+/* 用户在确认卡上点过取消的那次写。刻意**不标红**：他按的是「取消」，
+   不是出了错 —— 红字会让人以为自己搞坏了什么 */
+.chat__tool--denied {
+  color: var(--text-faint);
+  opacity: 0.75;
+}
+
+/* 写入确认卡。正文是一行行的「字段 → 值」，不是一段话：
+   用户要核对的是**具体要写什么**，一行一个字段才扫得过来 */
+.chat__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat__confirm-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+
+.chat__confirm-label {
+  flex-shrink: 0;
+  min-width: 62px;
+  color: var(--text-faint);
+}
+
+.chat__confirm-value {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.chat__confirm-from {
+  color: var(--text-faint);
+  text-decoration: line-through;
+}
+
+.chat__confirm-arrow {
+  padding: 0 6px;
+  color: var(--text-faint);
+}
+
+.chat__confirm-warn {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--gold-dim);
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--gold);
+}
+
+.chat__confirm-err {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--red);
+}
+
+.chat__confirm-note {
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--text-faint);
+}
+
 .chat__intro {
   padding: 24px 8px;
   text-align: center;

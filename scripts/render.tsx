@@ -81,16 +81,21 @@ const {
   getActiveSession,
   upsertBodyMetric,
   createGoal,
+  getWorkoutLogInRange,
   listBodyMetrics,
   listExercises,
   listMeasureTypes,
+  listSessions,
   listMeasures,
   upsertMeasure,
   listSetsBySession,
+  updateSession,
+  updateSet,
   appendAIMessage,
   createAIProvider,
   createAIThread,
   deleteAIProvider,
+  discardSession,
   listAIMessages,
   setActiveProvider,
 } = await import('../src/db/repo');
@@ -1919,6 +1924,562 @@ async function main() {
     check('标签栏又回来了', rootEl.querySelector('.tabbar') !== null);
   });
   // 无论上面哪一步抛了异常，桩都必须拆掉
+  restoreFetch();
+
+  console.log('\n▸ AI 助手：工具调用');
+  await step('AI 助手：工具调用', async () => {
+    // 造一场 10-13 的硬拉：8 组重量次数各不相同。摘要里它只会显示成
+    // 「硬拉 8组（最重一组 140kg×3）」—— 那正是最初那个 bug 的现场。
+    // 这一段要证明的是：模型能自己把逐组数字查回来
+    const dl = (await listExercises()).find((e) => e.name === '硬拉')!;
+    const sess = await startSession('拉日');
+    const we = await addWorkoutExercise(sess.id, dl.id);
+    const plan: [number, number][] = [
+      [100, 5],
+      [120, 3],
+      [140, 3],
+      [140, 2],
+      [130, 4],
+      [125, 6],
+      [120, 8],
+      [110, 10],
+    ];
+    for (const [weightKg, reps] of plan) {
+      await addSet({ workoutExerciseId: we.id, sessionId: sess.id, exerciseId: dl.id, weightKg, reps });
+    }
+    // addSet 把 completedAt 写成「此刻」，日期得回头改。
+    // 会话和**每一组**都要改：范围查询走的是组的 completedAt 索引
+    const at1013 = (h: number, m: number) => new Date(2026, 9, 13, h, m).getTime();
+    await updateSession(sess.id, {
+      startedAt: at1013(19, 0),
+      endedAt: at1013(20, 30),
+      status: 'completed',
+    });
+    for (const s of await listSetsBySession(sess.id)) {
+      await updateSet(s.id, { completedAt: at1013(20, 0) });
+    }
+
+    const prov2 = await createAIProvider({
+      label: '工具冒烟',
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-ui-tools',
+      model: 'tool-model',
+      maxTokens: 0,
+    });
+    await setActiveProvider(prov2.id);
+    const thread2 = await createAIThread(prov2.id);
+    // 先塞一条提问，只为了在列表里给这条会话一个**唯一的**可点文字
+    await appendAIMessage(thread2.id, 'user', '我 10-13 硬拉做了哪几组？');
+    await settle();
+    await click('我 10-13 硬拉做了哪几组');
+    check('进入了这条会话', rootEl.querySelector('.tabbar') === null);
+
+    // ── 两轮的工具对话 ──
+    // 第一轮不回答，只调工具（参数还切成三帧送来）；第二轮才给最终答案
+    const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
+    const enc = new TextEncoder();
+    let hit = 0;
+    const callId = 'call_dl_1';
+    /** 一道 SSE 流由若干个 data: 帧拼成 */
+    const sseRes = (parts: string[]) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            for (const p of parts) c.enqueue(enc.encode(p));
+            c.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    const frame = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
+    const txt = (t: string) =>
+      frame({ choices: [{ delta: { content: t } }] });
+    const openCall = frame({
+      choices: [
+        {
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: callId,
+                type: 'function',
+                function: { name: 'get_workouts', arguments: '' },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const argChunk = (frag: string) =>
+      frame({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: frag } }] } }] });
+    const endCall = frame({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+    const toolArgs = '{"exercise":"硬拉","from":"2026-10-13","to":"2026-10-13"}';
+    const ANSWER = '那天 8 组：100×5、120×3、140×3、140×2、130×4、125×6、120×8、110×10。';
+
+    stubFetch(async (url, init) => {
+      calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      hit += 1;
+      if (hit === 1) {
+        return sseRes([
+          openCall,
+          argChunk(toolArgs.slice(0, 18)),
+          argChunk(toolArgs.slice(18, 34)),
+          argChunk(toolArgs.slice(34)),
+          endCall,
+          'data: [DONE]\n\n',
+        ]);
+      }
+      return sseRes([txt(ANSWER), 'data: [DONE]\n\n']);
+    });
+
+    await typeIntoTextarea('输入消息', '再说一遍每一组');
+    await click('发送');
+    const twoRoundsOk = await waitForAsync(async () => calls.length === 2);
+    check('模型要求查数据后，第二轮请求真的发出去了', twoRoundsOk, `实际发了 ${calls.length} 次`);
+
+    // 第一次出站：带上了工具表，但还没有任何结果
+    const tools = calls[0]?.body.tools as { type: string; function: { name: string } }[] | undefined;
+    eq('第一次出站就带上了工具表（7 读 + 7 写）', tools?.length, 14);
+    check('工具表里有 get_workouts', (tools ?? []).some((t) => t.function?.name === 'get_workouts'));
+    check('写工具也在里面', (tools ?? []).some((t) => t.function?.name === 'create_exercise'));
+    // 工具定义是每次请求都发出去的东西，Key 绝不能混进来
+    check(
+      '出站的工具定义里没有 Key 和模型配置',
+      !/apikey|baseurl|sk-/i.test(JSON.stringify(tools ?? [])),
+    );
+    eq('工具按 OpenAI 兼容的写法包了一层 function', tools?.[0]?.type, 'function');
+    check(
+      '第一次出站里还没有任何工具结果',
+      !JSON.stringify(calls[0]?.body.messages).includes('"role":"tool"'),
+    );
+
+    // 第二次出站：assistant 的 tool_calls，以及紧随其后配对的 tool 消息
+    const sent = calls[1]?.body.messages as {
+      role: string;
+      content: unknown;
+      tool_call_id?: string;
+      tool_calls?: { id: string; function: { name: string } }[];
+    }[];
+    const wire = sent.find((m) => m.role === 'assistant' && (m.tool_calls?.length ?? 0) > 0);
+    check('assistant 轮次带着 tool_calls 回传了', wire !== undefined);
+    eq('回传的调用 id 与收到的一致', wire?.tool_calls?.[0]?.id, callId);
+    eq('回传的工具名一致', wire?.tool_calls?.[0]?.function?.name, 'get_workouts');
+    const resultMsg = sent.find((m) => m.role === 'tool' && m.tool_call_id === callId);
+    check('配对了一条 role:"tool" 的消息', resultMsg !== undefined);
+
+    // 这一条是整个改动的目的：模型手里是逐组数字，
+    // 而不是摘要里那句「8组（最重一组 140kg×3）」
+    const payload = JSON.parse(String(resultMsg?.content ?? '{}')) as {
+      sessions?: { exercises?: { sets: { weightKg: number; reps: number }[] }[] }[];
+    };
+    eq(
+      '模型拿到的是 8 组各自的数字',
+      (payload.sessions?.[0]?.exercises?.[0]?.sets ?? [])
+        .map((s) => `${s.weightKg}×${s.reps}`)
+        .join(','),
+      '100×5,120×3,140×3,140×2,130×4,125×6,120×8,110×10',
+    );
+
+    const answerOk = await waitFor(() => has('100×5、120×3'));
+    check('最终答案上屏', answerOk, text().slice(-160));
+    check('界面上多了一行工具活动', has('硬拉 10-13'));
+
+    const msgs = await listAIMessages(thread2.id);
+    eq('两轮工具对话只落一条回复', msgs.filter((m) => m.role === 'assistant').length, 1);
+    const reply = msgs.at(-1);
+    eq('回复整体是成功的', reply?.finish, 'ok');
+    check('落库的回复是完整文本', (reply?.content ?? '').includes('110×10'));
+    eq('回复带上了工具活动记录', reply?.toolCalls?.length, 1);
+    eq('记录的这次调用', reply?.toolCalls?.[0]?.name, 'get_workouts');
+    eq('状态是成功', reply?.toolCalls?.[0]?.status, 'ok');
+    eq('那一行中文', reply?.toolCalls?.[0]?.label, '硬拉 10-13~10-13');
+
+    // ── 扁平化：带 tool_calls 的轮次绝不进历史 ──
+    await typeIntoTextarea('输入消息', '那我下次该练多少？');
+    await click('发送');
+    const thirdOk = await waitForAsync(async () => calls.length === 3);
+    check('第三次请求发出去了', thirdOk, `实际发了 ${calls.length} 次`);
+    const thirdRaw = JSON.stringify(calls[2]?.body);
+    // 这一条是「工具消息永不落库」的端到端证明，也是它 400 不掉的保证
+    check('出站消息里再没有 tool_calls', !thirdRaw.includes('tool_calls'));
+    check('也没有悬空的 role:"tool" 消息', !thirdRaw.includes('"role":"tool"'));
+    check('上一次的回答照常当历史发出去', thirdRaw.includes('110×10'));
+
+    // ── 重开界面后活动行还在 ──
+    await clickAria('返回');
+    await click('那天 8 组');
+    const backOk = await waitFor(() => has('硬拉 10-13'));
+    check('重新进入会话后工具活动仍然显示', backOk, text().slice(-160));
+    check('历史回答也在', has('100×5、120×3'));
+
+    // ── Anthropic 原生协议：结果收在 user 轮的 tool_result 块里 ──
+    const anth2 = await createAIProvider({
+      label: '工具冒烟（原生）',
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-tools',
+      model: 'claude-sonnet-4-5',
+      maxTokens: 1024,
+    });
+    await setActiveProvider(anth2.id);
+    await settle();
+
+    hit = 0;
+    const useId = 'toolu_1';
+    stubFetch(async (url, init) => {
+      calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      hit += 1;
+      if (hit === 1) {
+        // 无参工具：Args 只有 content_block_start 里那个 input:{}（那不是参数），
+        // 收口时按空串处理成 {}
+        return sseRes([
+          frame({ type: 'message_start', message: { id: 'msg_1', role: 'assistant' } }),
+          frame({
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'tool_use', id: useId, name: 'get_goals', input: {} },
+          }),
+          frame({ type: 'content_block_stop', index: 0 }),
+          frame({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+          frame({ type: 'message_stop' }),
+        ]);
+      }
+      return sseRes([
+        frame({
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: '你现在有 1 个目标。' },
+        }),
+        frame({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }),
+        frame({ type: 'message_stop' }),
+      ]);
+    });
+
+    await typeIntoTextarea('输入消息', '我现在有哪些目标？');
+    await click('发送');
+    const anthOk = await waitForAsync(async () => calls.length >= 5);
+    check('Anthropic 那边也走了两轮', anthOk, `实际 ${calls.length} 次请求`);
+    eq('Anthropic 打的是 /messages', calls[3]?.url, 'https://api.anthropic.com/v1/messages');
+    check(
+      'Anthropic 的工具用 input_schema',
+      ((calls[3]?.body.tools ?? []) as { input_schema?: unknown }[]).every(
+        (t) => t.input_schema !== undefined,
+      ),
+    );
+    const a2 = calls[4]?.body.messages as { role: string; content: unknown }[];
+    const aWire = a2.find((m) => m.role === 'assistant' && Array.isArray(m.content));
+    check('assistant 轮的 content 是内容块数组', aWire !== undefined);
+    check('里面有 tool_use 块', JSON.stringify(aWire?.content).includes('"type":"tool_use"'));
+    const aResult = a2.find(
+      (m) => m.role === 'user' && JSON.stringify(m.content).includes('tool_result'),
+    );
+    check('工具结果收在 user 轮的 tool_result 块里', aResult !== undefined);
+    check(
+      'tool_result 的 id 对得上',
+      JSON.stringify(aResult?.content).includes(`"tool_use_id":"${useId}"`),
+    );
+    check(
+      '结果里是库里的真实目标',
+      JSON.stringify(aResult?.content).includes('增重到 73kg'),
+    );
+    const anthAnswerOk = await waitFor(() => has('你现在有 1 个目标'));
+    check('Anthropic 那边的最终答案也上屏了', anthAnswerOk, text().slice(-160));
+
+    await clickAria('返回');
+    check('返回后回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
+  });
+  restoreFetch();
+
+  console.log('\n▸ AI 助手：写操作（先弹卡，点了才写）');
+  await step('AI 助手：写操作（先弹卡，点了才写）', async () => {
+    // 这一段钉的是那一层闸本身，四条路径各走一遍：
+    //   确认 → 才写 ／ 取消 → 不写 ／ 卡开着时按停止 → 不挂死 ／ 一轮两个写 → 两张卡
+    // 每一条都在「弹卡之后、点按钮之前」断言库里没变 —— 那才是这轮的承诺
+    const prov3 = await createAIProvider({
+      label: '写操作冒烟',
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-ui-write',
+      model: 'write-model',
+      maxTokens: 0,
+    });
+    await setActiveProvider(prov3.id);
+    const thread3 = await createAIThread(prov3.id);
+    await appendAIMessage(thread3.id, 'user', '帮我把保加利亚分腿蹲加进动作库');
+    await settle();
+    await click('帮我把保加利亚分腿蹲加进动作库');
+    check('进入了写操作这条会话', rootEl.querySelector('.tabbar') === null);
+
+    const enc = new TextEncoder();
+    const sse = (parts: string[]) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            for (const p of parts) c.enqueue(enc.encode(p));
+            c.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    const frame = (p: unknown) => `data: ${JSON.stringify(p)}\n\n`;
+    const answer = (t: string) => sse([frame({ choices: [{ delta: { content: t } }] }), 'data: [DONE]\n\n']);
+    /** 一次工具调用，参数照旧切成两帧送来 */
+    const calls$ = (list: { id: string; name: string; args: string }[]) =>
+      sse([
+        frame({
+          choices: [
+            {
+              delta: {
+                tool_calls: list.map((c, i) => ({
+                  index: i,
+                  id: c.id,
+                  type: 'function',
+                  function: { name: c.name, arguments: '' },
+                })),
+              },
+            },
+          ],
+        }),
+        ...list.map((c, i) =>
+          frame({ choices: [{ delta: { tool_calls: [{ index: i, function: { arguments: c.args } }] } }] }),
+        ),
+        frame({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }),
+        'data: [DONE]\n\n',
+      ]);
+
+    const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
+    /** 按顺序安排每次请求回什么。用完之后的请求走下面的兜底并记一笔 */
+    const queue: (() => Response)[] = [];
+    let unexpected = 0;
+    stubFetch(async (url, init) => {
+      calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      const next = queue.shift();
+      if (!next) {
+        unexpected += 1;
+        return answer('（测试没有安排这次请求的回复）');
+      }
+      return next();
+    });
+
+    const exCountBefore = (await listExercises(true)).length;
+    /**
+     * 当前确认卡正文的文字。
+     *
+     * 不能拿整页 `has()` 判断卡上有什么 —— 屏幕上还挂着用户那句
+     * 「帮我把相扑硬拉和泽奇深蹲都加上」，两个名字都在里面
+     */
+    const cardText = () =>
+      [...rootEl.querySelectorAll('.chat__confirm')].map((n) => n.textContent ?? '').join(' ');
+
+    // ── 确认路径 ──
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_new_ex',
+          name: 'create_exercise',
+          args: '{"name":"保加利亚分腿蹲","muscleGroup":"legs","equipment":"dumbbell","secondaryMuscles":["glutes"]}',
+        },
+      ]),
+    );
+    queue.push(() => answer('我整理好了，你确认一下卡片。'));
+
+    await typeIntoTextarea('输入消息', '帮我把保加利亚分腿蹲加进动作库');
+    await click('发送');
+    const cardOk = await waitFor(() => has('确认写入'));
+    check('确认卡弹出来了', cardOk, text().slice(-200));
+    check('卡标题写清了要干什么', has('新增动作'));
+    check('卡上列了要写的字段', has('保加利亚分腿蹲') && has('主要肌群') && has('哑铃'));
+    check('卡上说明了确认前不会写', has('没有点确认之前'));
+    check('两个按钮都在', has('取消') && has('确认写入'));
+    // 这一条是整段的中心：卡在屏幕上，而库里还没有它
+    check(
+      '弹卡之后、点确认之前，动作库里还没有它',
+      !(await listExercises(true)).some((e) => e.name === '保加利亚分腿蹲'),
+    );
+    eq('动作库行数也没变', (await listExercises(true)).length, exCountBefore);
+
+    await clickExactButton('确认写入');
+    const wroteOk = await waitForAsync(async () =>
+      (await listExercises(true)).some((e) => e.name === '保加利亚分腿蹲'),
+    );
+    check('点了确认之后才真的写进去', wroteOk);
+    check('卡收起来了', !has('确认写入'));
+
+    const afterConfirmOk = await waitForAsync(async () => calls.length >= 2);
+    check('确认之后循环继续，第二轮请求发出去了', afterConfirmOk, `实际 ${calls.length} 次`);
+    const sentAfter = JSON.stringify(calls[1]?.body.messages);
+    check('回给模型的是配对好的工具结果', sentAfter.includes('"role":"tool"'));
+    check('结果里带上了新动作的 id', sentAfter.includes('保加利亚分腿蹲'));
+    check('结果里没有 Key', !sentAfter.includes('sk-ui-write'));
+
+    const msgs1 = await listAIMessages(thread3.id);
+    const reply1 = msgs1.filter((m) => m.role === 'assistant').at(-1);
+    eq('这一轮落了一条回复', reply1?.finish, 'ok');
+    eq('回复挂了工具记录', reply1?.toolCalls?.length, 1);
+    eq('记录的是这次写', reply1?.toolCalls?.[0]?.name, 'create_exercise');
+    eq('状态是成功', reply1?.toolCalls?.[0]?.status, 'ok');
+    const activityOk = await waitFor(() => has('新增动作 保加利亚分腿蹲'));
+    check('活动行显示的是「写完了什么」而不是工具名', activityOk, text().slice(-160));
+
+    // ── 取消路径 ──
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_cancel',
+          name: 'create_exercise',
+          args: '{"name":"哈克深蹲","muscleGroup":"legs","equipment":"machine"}',
+        },
+      ]),
+    );
+    queue.push(() => answer('那你想改成什么？'));
+
+    const exCountBeforeCancel = (await listExercises(true)).length;
+    const reqBefore = calls.length;
+    await typeIntoTextarea('输入消息', '再加一个哈克深蹲');
+    await click('发送');
+    const card2 = await waitFor(() => has('确认写入'));
+    check('第二张卡也弹出来了', card2, text().slice(-200));
+    await clickExactButton('取消');
+    check('取消之后卡收起来了', !has('确认写入'));
+    check(
+      '取消之后动作库里没有它',
+      !(await listExercises(true)).some((e) => e.name === '哈克深蹲'),
+    );
+    eq('动作库行数一点没变', (await listExercises(true)).length, exCountBeforeCancel);
+
+    const cancelOk = await waitForAsync(async () => calls.length > reqBefore + 1);
+    check('取消不会打断这一轮，模型照常收到结果继续答', cancelOk, `实际 ${calls.length} 次`);
+    const canceledSent = JSON.stringify(calls[calls.length - 1]?.body.messages);
+    // 工具结果是 `content` 里的一**串** JSON，所以引号在整份 body 里是转义过的
+    check('回给模型的是「用户拒绝了」', canceledSent.includes('denied'));
+    check('并明说不要重试', canceledSent.includes('不要重试'));
+
+    const msgs2 = await listAIMessages(thread3.id);
+    const reply2 = msgs2.filter((m) => m.role === 'assistant').at(-1);
+    eq('落库记录标成 denied 而不是 error', reply2?.toolCalls?.[0]?.status, 'denied');
+    const deniedLineOk = await waitFor(() => has('（已取消）'));
+    check('活动行标成「已取消」', deniedLineOk, text().slice(-160));
+
+    // ── 卡开着时按停止 ──
+    // 不测这条的话，「等确认的 promise 必须能被 abort 解开」那个坑会在真机上
+    // 以「界面永远转圈、输入框再也回不来」的形式出现
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_stop',
+          name: 'create_exercise',
+          args: '{"name":"暂停测试动作","muscleGroup":"core","equipment":"bodyweight"}',
+        },
+      ]),
+    );
+    const exCountBeforeStop = (await listExercises(true)).length;
+    await typeIntoTextarea('输入消息', '再加一个暂停测试动作');
+    await click('发送');
+    const card3 = await waitFor(() => has('确认写入'));
+    check('第三张卡弹出来了', card3, text().slice(-200));
+    await clickExactButton('停止');
+    const composerBack = await waitFor(() => has('发送'));
+    check('按停止之后这一轮真的结束了（没有挂死）', composerBack, text().slice(-200));
+    check(
+      '停止也当成「没确认」，库里没有它',
+      !(await listExercises(true)).some((e) => e.name === '暂停测试动作'),
+    );
+    eq('动作库行数还是一样', (await listExercises(true)).length, exCountBeforeStop);
+    const msgs3 = await listAIMessages(thread3.id);
+    const reply3 = msgs3.filter((m) => m.role === 'assistant').at(-1);
+    eq('这条回复落库时是「被打断」', reply3?.finish, 'stopped');
+
+    // ── 一轮里两个写调用 ──
+    // 刻意串行两张卡：一次只让用户决定一件事，而且第二次 plan 读到的是
+    // 第一个写完之后的状态
+    queue.push(() =>
+      calls$([
+        { id: 'call_two_a', name: 'create_exercise', args: '{"name":"相扑硬拉","muscleGroup":"legs","equipment":"barbell"}' },
+        { id: 'call_two_b', name: 'create_exercise', args: '{"name":"泽奇深蹲","muscleGroup":"legs","equipment":"barbell"}' },
+      ]),
+    );
+    queue.push(() => answer('两个都加好了。'));
+
+    await typeIntoTextarea('输入消息', '帮我把相扑硬拉和泽奇深蹲都加上');
+    await click('发送');
+    const firstCardOk = await waitFor(() => has('确认写入') && cardText().includes('相扑硬拉'));
+    check('第一张卡先弹出来', firstCardOk, text().slice(-200));
+    check('第二张卡没有抢在前面', !cardText().includes('泽奇深蹲'), cardText());
+    await clickExactButton('确认写入');
+    const secondCardOk = await waitFor(() => has('确认写入') && cardText().includes('泽奇深蹲'));
+    check('第一个写完之后才弹第二张', secondCardOk, text().slice(-200));
+    await clickExactButton('确认写入');
+    const bothOk = await waitForAsync(async () => {
+      const names = (await listExercises(true)).map((e) => e.name);
+      return names.includes('相扑硬拉') && names.includes('泽奇深蹲');
+    });
+    check('两个都写进去了', bothOk);
+    const msgs4 = await listAIMessages(thread3.id);
+    const reply4 = msgs4.filter((m) => m.role === 'assistant').at(-1);
+    eq('一条回复挂两条工具记录', reply4?.toolCalls?.length, 2);
+
+    // ── 补录训练：卡上必须逐组 ──
+    const liveForLog = await startSession('正在练的');
+    const liveId = liveForLog.id;
+    const logDay = '2026-10-09';
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_log',
+          name: 'log_workout',
+          args: JSON.stringify({
+            date: logDay,
+            exercises: [
+              {
+                exercise: '杠铃深蹲',
+                sets: [
+                  { weightKg: 60, reps: 10, isWarmup: true },
+                  { weightKg: 100, reps: 5 },
+                  { weightKg: 100, reps: 5 },
+                ],
+              },
+              { exercise: '引体向上', sets: [{ reps: 8 }, { reps: 6 }] },
+            ],
+          }),
+        },
+      ]),
+    );
+    queue.push(() => answer('补录好了。'));
+
+    const logFrom = new Date(2026, 9, 9).getTime();
+    const logTo = new Date(2026, 9, 10).getTime();
+    await typeIntoTextarea('输入消息', '帮我补录昨天深蹲 60kg 热身 10 个，100kg 两组各 5 个，还有引体 8 个 6 个');
+    await click('发送');
+    const logCardOk = await waitFor(() => has('确认写入') && has('杠铃深蹲'));
+    check('补录卡弹出来了', logCardOk, text().slice(-300));
+    // 这一条直接对着最初那个 bug：几组重量次数不同的动作被打包成一行
+    check('每一组单独一行，重量次数都在', has('60kg × 10 次（热身）'), text().slice(-400));
+    check('第二组也在', has('100kg × 5 次'));
+    check('仅次数的动作不写 0kg', has('8 次、6 次'), text().slice(-400));
+    check('卡上给了合计', has('2 个动作 · 5 组'));
+    eq('弹卡时那天还是空的（确认前不写）', (await getWorkoutLogInRange(logFrom, logTo)).length, 0);
+
+    await clickExactButton('确认写入');
+    const loggedOk = await waitForAsync(async () => (await getWorkoutLogInRange(logFrom, logTo)).length === 1);
+    check('确认之后补录落库', loggedOk);
+    const backLog = await getWorkoutLogInRange(logFrom, logTo);
+    eq('两个动作', backLog[0]?.exercises.length, 2);
+    const backSets = backLog[0]?.exercises.find((e) => e.name === '杠铃深蹲')?.sets ?? [];
+    eq('逐组数字与模型给的一致', backSets.map((s) => `${s.weightKg}×${s.reps}`).join(','), '60×10,100×5,100×5');
+    eq('热身标记留着', backSets.filter((s) => s.isWarmup).length, 1);
+    // 补录绝不能挂到进行中那次训练上
+    const live = (await listSessions()).find((s) => s.id === liveId);
+    eq('进行中的训练还是进行中', live?.status, 'in_progress');
+
+    eq('没有任何一次请求是「计划外」的', unexpected, 0);
+
+    // 收尾：把进行中那次丢掉、退回列表。留着 in_progress 会让后面的步骤
+    // 一进训练页就看到「继续训练」，测的就成了别的东西
+    await discardSession(liveId);
+    await clickAria('返回');
+    check('看完写操作后回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
+  });
   restoreFetch();
 
   console.log('\n▸ 模型配置（原生）');

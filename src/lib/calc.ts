@@ -110,6 +110,25 @@ export function weeklyBuckets(
   return buckets;
 }
 
+/**
+ * 按周统计训练**次数**，键是 `weekKey`（那一周的周一日期）。
+ *
+ * `weeklyBuckets` 只管组和容量，不知道「几次训练」；训练量摘要和统计页都要
+ * 这个数，各写一遍就会出现「摘要说这周 3 次、图表那周 4 次」这种自相矛盾。
+ *
+ * 只算 `status === 'completed'`：正在练的那次还没结束，`discarded` 是用户自己
+ * 放弃的，都不该记成练过。
+ */
+export function sessionsPerWeek(sessions: WorkoutSession[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const s of sessions) {
+    if (s.status !== 'completed') continue;
+    const k = weekKey(new Date(s.startedAt));
+    out.set(k, (out.get(k) ?? 0) + 1);
+  }
+  return out;
+}
+
 // ─────────────────────────────────────────────────────────
 // 兼练肌群计权
 // ─────────────────────────────────────────────────────────

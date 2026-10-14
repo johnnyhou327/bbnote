@@ -43,8 +43,10 @@ import {
   getAIThread,
   getBodyMetricByDate,
   getExerciseHistory,
+  getGoal,
   getLastSessionTemplate,
   getMeasureType,
+  getSession,
   getSettings,
   getTrackedRecords,
   getTrainingStats,
@@ -54,12 +56,17 @@ import {
   listAIThreads,
   listBodyMetrics,
   listExercises,
+  listGoals,
   listMeasureTypes,
   listMeasures,
   listMeasuresByDate,
   listMeasuresByType,
   listSessions,
+  listSetsByWorkoutExercise,
   listWorkoutExercises,
+  logWorkout,
+  getTrainingStatsInRange,
+  getWorkoutLogInRange,
   MAX_VOLUME_WEEKS,
   newId,
   removeWorkoutExercise,
@@ -72,6 +79,7 @@ import {
   startSession,
   startSessionWithExercises,
   updateExercise,
+  updateGoal,
   updateMeasureType,
   updateSession,
   updateSet,
@@ -101,15 +109,22 @@ import {
 } from '../src/lib/aiContext';
 import {
   LLMError,
+  applyToolCallDelta,
   buildRequest,
+  createToolCallState,
   describeLLMError,
   extractDelta,
+  extractStopReason,
   extractStreamError,
+  extractToolCallDeltas,
   isStreamEnd,
   normalizeBaseUrl,
   readErrorBody,
+  readToolCalls,
   type ChatTurn,
   type LLMConfig,
+  type ToolDef,
+  type WireTurn,
 } from '../src/lib/llm';
 import { createSSEDecoder, type SSEFrame } from '../src/lib/sse';
 import {
@@ -141,9 +156,23 @@ import {
   recentDayRange,
   startOfWeek,
   toDateStr,
+  todayStr,
   weekKey,
 } from '../src/lib/date';
 import {
+  AI_READ_TOOLS,
+  AI_TOOLS,
+  AI_WRITE_TOOLS,
+  TOOL_RESULT_MAX_CHARS,
+  encodeToolResult,
+  isWriteTool,
+  prepareWrite,
+  resolveExercise,
+  resolveGoal,
+  runTool,
+} from '../src/lib/aiTools';
+import {
+  GOAL_STATUS_LABEL,
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
   type Exercise,
@@ -1462,6 +1491,96 @@ async function main() {
   // 当前 Claude 4.6+ 与部分推理模型收到 temperature 会直接 400
   check('两种协议都不发 temperature', !('temperature' in ab) && !('temperature' in ob));
 
+  console.log('\n▸ AI 助手：带工具的请求构造');
+  const toolDefs: ToolDef[] = [
+    {
+      name: 'get_workouts',
+      description: '查某段日期的训练明细',
+      parameters: { type: 'object', properties: { from: { type: 'string' } } },
+    },
+  ];
+  // 一轮真实的工具往返：assistant 说要调两个工具 → 两条结果 → 模型据此作答
+  const toolTurns: WireTurn[] = [
+    { role: 'user', content: '我昨天硬拉做了哪几组' },
+    { role: 'assistant', content: '', toolCalls: [] },
+    {
+      role: 'assistant',
+      content: '',
+      toolCalls: [
+        { id: 'call_a', name: 'get_workouts', arguments: '{"from":"2026-10-13"}', input: { from: '2026-10-13' } },
+        { id: 'call_b', name: 'get_workouts', arguments: '', input: {} },
+      ],
+    },
+    {
+      role: 'tool',
+      results: [
+        { toolCallId: 'call_a', content: '{"sets":8}' },
+        { toolCallId: 'call_b', content: '{"sets":0}' },
+      ],
+    },
+  ];
+
+  const ot = buildRequest(oai, 'SYS', toolTurns, true, toolDefs);
+  const otb = ot.body as Record<string, unknown>;
+  const otmsgs = otb.messages as Record<string, unknown>[];
+  const otTools = otb.tools as { type: string; function: { name: string; parameters: unknown } }[];
+  eq('OpenAI 兼容的 tools 是 type:function 形态', otTools[0]?.type, 'function');
+  eq('OpenAI 兼容的工具名', otTools[0]?.function.name, 'get_workouts');
+  // parameters 必须是完整的 JSON Schema 对象，被拍平了模型就不知道要填什么
+  check('OpenAI 兼容把 parameters 原样嵌套进去', 'properties' in (otTools[0]?.function.parameters as object ?? {}));
+  // 4 个轮次里那个「空文本 + 空工具调用」的退化轮次整个不发，
+  // 于是是 system + user + 带调用的 assistant + 摊开的 2 条结果
+  eq('OpenAI 兼容：退化的空轮次不发，结果摊开成 2 条', otmsgs.length, 1 + 2 + 2);
+  const toolMsgs = otmsgs.filter((m) => m.role === 'tool');
+  eq('每条工具结果是一独立消息', toolMsgs.length, 2);
+  eq('结果带回配对的 tool_call_id（顺序不乱）', toolMsgs.map((m) => m.tool_call_id).join(','), 'call_a,call_b');
+  const asstTool = otmsgs.find((m) => m.role === 'assistant' && 'tool_calls' in m) as
+    | { content: unknown; tool_calls: { id: string; function: { arguments: string } }[] }
+    | undefined;
+  // 带工具调用的轮次按规范把空文本写成 null，不是空串
+  eq('OpenAI 兼容：带工具调用的 assistant 空文本写成 null', asstTool?.content, null);
+  eq('OpenAI 兼容：两个调用都带上了', asstTool?.tool_calls.length, 2);
+  // 空串不是合法 JSON。严格网关（DeepSeek 新版）会拿这一条把整个请求 400 掉
+  eq('无参工具的空 arguments 补成 {}', asstTool?.tool_calls[1]?.function.arguments, '{}');
+  // 空数组会被严格网关 400；「这一轮没调工具」本来就该是字段缺席
+  const emptyCalls = otmsgs.find((m) => Array.isArray(m.tool_calls) && m.tool_calls.length === 0);
+  check('空的 tool_calls 数组不出现在请求里', emptyCalls === undefined);
+
+  const anthReq = buildRequest(anth, 'SYS', toolTurns, true, toolDefs);
+  const anthBody = anthReq.body as Record<string, unknown>;
+  const anthMsgs = anthBody.messages as Record<string, unknown>[];
+  const anthTools = anthBody.tools as { name: string; input_schema: unknown }[];
+  check('Anthropic 的 tools 用 input_schema', 'input_schema' in (anthTools[0] ?? {}));
+  check('Anthropic 的 tools 不带 type:function 那层', !('type' in (anthTools[0] ?? {})));
+  // 退化轮次不发；剩下的 user / assistant / 装结果的 user 三轮
+  eq('Anthropic：退化的空轮次不发', anthMsgs.length, 3);
+  check(
+    'Anthropic 不出现空的 content 数组',
+    !anthMsgs.some((m) => Array.isArray(m.content) && m.content.length === 0),
+  );
+  const anthResult = anthMsgs.find((m) => m.role === 'user' && Array.isArray(m.content)) as
+    | { content: { type: string; tool_use_id: string; content: string }[] }
+    | undefined;
+  check('Anthropic 把工具结果收成一条 user 消息', anthResult !== undefined);
+  eq('Anthropic：一条消息里装两个 tool_result 块', anthResult?.content.length, 2);
+  eq('Anthropic 的 tool_result 带 tool_use_id', anthResult?.content[0]?.tool_use_id, 'call_a');
+  const anthAsst = anthMsgs.find((m) => m.role === 'assistant' && Array.isArray(m.content)) as
+    | { content: { type: string; input?: unknown; text?: string }[] }
+    | undefined;
+  // Anthropic 要的是**解析好的对象**，不是字符串。给了字符串会被 400
+  const anthUse = anthAsst?.content.find((b) => b.type === 'tool_use');
+  check('Anthropic 的 tool_use.input 是对象', typeof anthUse?.input === 'object' && anthUse?.input !== null);
+  // 空文本块是非法内容
+  check(
+    'Anthropic 不给空文本塞 text 块',
+    !anthAsst?.content.some((b) => b.type === 'text' && b.text === ''),
+  );
+
+  // 不带 tools 时字段整个不出现 —— 旧行为一字不改
+  const noTools = buildRequest(oai, 'SYS', turns, true).body as Record<string, unknown>;
+  check('不传 tools 时请求里没有 tools 字段', !('tools' in noTools));
+
+
   console.log('\n▸ AI 助手：SSE 解码');
   const dec = createSSEDecoder();
   const enc = new TextEncoder();
@@ -1528,6 +1647,169 @@ async function main() {
   );
   eq('正常帧不算错误', extractStreamError('openai', fr('{"choices":[]}')), null);
 
+  console.log('\n▸ AI 助手：工具调用的帧解析');
+
+  // ── 累积器：喂碎片 → 收口 ──
+  // 直接用纯状态喂，不搭流。参数是切成好几帧送来的，这里就是那个形状
+  const st = createToolCallState();
+  eq('没有帧时收口是空数组', readToolCalls(st).length, 0);
+
+  // OpenAI 首片：带 index/id/name，arguments 是空串
+  const d1 = extractToolCallDeltas(
+    'openai',
+    fr('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"get_workouts","arguments":""}}]}}]}'),
+  );
+  eq('OpenAI 首片解出一个碎片', d1.length, 1);
+  eq('首片带 index', d1[0]?.index, 0);
+  eq('首片带 id', d1[0]?.id, 'call_a');
+  eq('首片带 name', d1[0]?.name, 'get_workouts');
+  eq('首片空 arguments 解成空串片段', d1[0]?.argsFragment, '');
+  for (const d of d1) applyToolCallDelta(st, d);
+
+  // 续传片：只带 index 和 arguments，身份却是空串 —— 直接赋值就会把 id/name 抹掉
+  for (const frag of ['{"from":"2026-10-13",', '"to":"2026-10-13",', '"exercise":"硬拉"}']) {
+    const ds = extractToolCallDeltas(
+      'openai',
+      fr(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":${JSON.stringify(frag)}}}]}}]}`),
+    );
+    eq(`续传片「${frag.slice(0, 12)}…」身份为空串也解出参数`, ds[0]?.argsFragment, frag);
+    for (const d of ds) applyToolCallDelta(st, d);
+  }
+
+  const callA = readToolCalls(st);
+  eq('碎片刻成三帧也只有一个调用', callA.length, 1);
+  eq('续传帧的空 id 没有抹掉已累积的 id', callA[0]?.id, 'call_a');
+  eq('续传帧的空 name 没有抹掉已累积的 name', callA[0]?.name, 'get_workouts');
+  eq('原始 arguments 串被完整拼回', callA[0]?.arguments, '{"from":"2026-10-13","to":"2026-10-13","exercise":"硬拉"}');
+  eq('参数在收口时才解析成对象', callA[0]?.input?.['exercise'], '硬拉');
+  eq('参数里的日期原样保留', callA[0]?.input?.['from'], '2026-10-13');
+
+  // 两个调用交错到达：按 index 收口，不能串成一段参数
+  const st2 = createToolCallState();
+  const feed2 = (index: number, id: string, name: string, args: string) => {
+    for (const d of extractToolCallDeltas(
+      'openai',
+      fr(`{"choices":[{"delta":{"tool_calls":[{"index":${index},"id":"${id}","function":{"name":"${name}","arguments":${JSON.stringify(args)}}}]}}]}`),
+    )) {
+      applyToolCallDelta(st2, d);
+    }
+  };
+  feed2(0, 'call_1', 'get_workouts', '{"from":"2026-10-13"');
+  feed2(1, 'call_2', 'get_goals', '{}');
+  feed2(0, '', '', ',"to":"2026-10-13"}');
+  const two = readToolCalls(st2);
+  eq('两个交错的调用都收下来了', two.length, 2);
+  eq('两个调用按 index 排序', two.map((c) => c.name).join(','), 'get_workouts,get_goals');
+  eq('交错的参数没有串到另一个调用上', two[0]?.arguments, '{"from":"2026-10-13","to":"2026-10-13"}');
+  eq('无参调用的参数收成空对象，不是 null', JSON.stringify(two[1]?.input), '{}');
+
+  // 缺 index / 缺 id / 截断 / 坏帧
+  const noIdx = extractToolCallDeltas(
+    'openai',
+    fr('{"choices":[{"delta":{"tool_calls":[{"function":{"name":"get_goals","arguments":"{}"}}]}}]}'),
+  );
+  eq('网关不发 index 时按 0 算，而不是得到 undefined 键', noIdx[0]?.index, 0);
+  eq('网关不发 id 时碎片照收', noIdx[0]?.name, 'get_goals');
+
+  const stTrunc = createToolCallState();
+  for (const d of extractToolCallDeltas(
+    'openai',
+    fr('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"get_workouts","arguments":"{\\"from\\":"}}]}}]}'),
+  )) {
+    applyToolCallDelta(stTrunc, d);
+  }
+  const truncated = readToolCalls(stTrunc);
+  eq('流被截断时参数解不出来', truncated[0]?.input, null);
+  eq('但原始串仍然留着，好排查', truncated[0]?.arguments, '{"from":');
+
+  const stBad = createToolCallState();
+  for (const d of extractToolCallDeltas(
+    'openai',
+    fr('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"x","arguments":"[]"}}]}}]}'),
+  )) {
+    applyToolCallDelta(stBad, d);
+  }
+  eq('参数是数组而不是对象时也给 null', readToolCalls(stBad)[0]?.input, null);
+
+  eq(
+    '没有 tool_calls 的普通文本帧解不出碎片',
+    extractToolCallDeltas('openai', fr('{"choices":[{"delta":{"content":"好"}}]}')).length,
+    0,
+  );
+  eq(
+    '夹在中间的坏帧被吞掉，不抛错',
+    extractToolCallDeltas('openai', fr('{"choices":[{"delta":{"tool_calls":')).length,
+    0,
+  );
+  eq('残留的 tool_calls 不是数组时也吞掉', extractToolCallDeltas('openai', fr('{"choices":[{"delta":{"tool_calls":{}}}]}')).length, 0);
+  eq('choices 为空时没有碎片', extractToolCallDeltas('openai', fr('{"choices":[]}')).length, 0);
+  eq('[DONE] 帧没有碎片', extractToolCallDeltas('openai', fr('[DONE]')).length, 0);
+
+  // ── Anthropic ──
+  const aStart = extractToolCallDeltas(
+    'anthropic',
+    fr('{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_workouts","input":{}}}'),
+  );
+  eq('Anthropic 开场块解出身份', aStart.length, 1);
+  eq('Anthropic 的身份带 id', aStart[0]?.id, 'toolu_1');
+  eq('Anthropic 的身份带 name', aStart[0]?.name, 'get_workouts');
+  eq('开场块的 input:{} 不被当成参数碎片', aStart[0]?.argsFragment, undefined);
+  eq('Anthropic 的碎片带上内容块索引', aStart[0]?.index, 1);
+
+  const aDelta = extractToolCallDeltas(
+    'anthropic',
+    fr('{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"from\\":"}}'),
+  );
+  eq('Anthropic 的增量块取出参数碎片', aDelta[0]?.argsFragment, '{"from":');
+  eq('Anthropic 的碎片不夹带身份', aDelta[0]?.name, undefined);
+  eq(
+    'Anthropic 的文本块不是参数碎片',
+    extractToolCallDeltas('anthropic', fr('{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好"}}'))
+      .length,
+    0,
+  );
+  eq(
+    'Anthropic 的 content_block_stop 不带碎片',
+    extractToolCallDeltas('anthropic', fr('{"type":"content_block_stop","index":1}')).length,
+    0,
+  );
+
+  // 文本块 index 0 与工具块 index 1 并行：累积器按 index 分开，不串
+  const stA = createToolCallState();
+  for (const frame of [
+    fr('{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_9","name":"get_workouts","input":{}}}'),
+    fr('{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"exercise\\":"}}'),
+    fr('{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\\"硬拉\\"}"}}'),
+    fr('{"type":"content_block_stop","index":1}'),
+  ]) {
+    for (const d of extractToolCallDeltas('anthropic', frame)) applyToolCallDelta(stA, d);
+  }
+  const aDone = readToolCalls(stA);
+  eq('Anthropic 的碎片拼成一条完整调用', aDone.length, 1);
+  eq('Anthropic 的调用 id 是开场块那个', aDone[0]?.id, 'toolu_9');
+  eq('Anthropic 的参数拼回来是对象', aDone[0]?.input?.['exercise'], '硬拉');
+
+  // ── stop_reason ──
+  eq(
+    'OpenAI 的 finish_reason 能读出来',
+    extractStopReason('openai', fr('{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}')),
+    'tool_calls',
+  );
+  eq('OpenAI 还在生成时 finish_reason 是 null', extractStopReason('openai', fr('{"choices":[{"delta":{"content":"好"}}]}')), null);
+  eq('OpenAI 的正常结束也能读出来', extractStopReason('openai', fr('{"choices":[{"finish_reason":"stop"}]}')), 'stop');
+  eq(
+    'Anthropic 的 stop_reason 在 message_delta 上',
+    extractStopReason('anthropic', fr('{"type":"message_delta","delta":{"stop_reason":"tool_use"}}')),
+    'tool_use',
+  );
+  eq(
+    'Anthropic 的文本块增量里没有 stop_reason',
+    extractStopReason('anthropic', fr('{"type":"content_block_delta","delta":{"type":"text_delta","text":"好"}}')),
+    null,
+  );
+  eq('坏帧读不出 stop_reason 也不抛错', extractStopReason('openai', fr('{oops')), null);
+
+
   console.log('\n▸ AI 助手：错误文案');
   eq(
     'OpenAI 形态的错误体',
@@ -1583,6 +1865,33 @@ async function main() {
   const afterLong = await getAIThread(th.id);
   check('过长的预览被截断', (afterLong?.lastMessagePreview.length ?? 999) <= 41);
   check('预览里不含换行', !(afterLong?.lastMessagePreview ?? '').includes('\n'));
+
+  // 工具活动：它是**纯界面元数据**（不进 wire，见 types.ts），
+  // 但正因为不进 wire，更要确认它真的存下来了、封顶了、往返不丢
+  const oneCall = {
+    name: 'get_workouts',
+    label: '硬拉 10-13~10-13',
+    argsPreview: '{"exercise":"硬拉","from":"2026-10-13"}',
+    status: 'ok' as const,
+    resultPreview: 'x'.repeat(400),
+  };
+  const manyCalls = Array.from({ length: 25 }, (_, i) => ({ ...oneCall, label: `第 ${i} 次` }));
+  const m3 = await appendAIMessage(th.id, 'assistant', '查完了。', {
+    finish: 'ok',
+    toolCalls: manyCalls,
+  });
+  eq('一次调了 25 下也只留 20 条', m3?.toolCalls?.length, 20);
+  eq('留下的是最前面的那些', m3?.toolCalls?.[19]?.label, '第 19 次');
+  eq('单条预览被压到 200 字', m3?.toolCalls?.[0]?.resultPreview?.length, 201);
+  check('截断保留了开头而不是砍掉开头', m3?.toolCalls?.[0]?.resultPreview?.startsWith('xxx') === true);
+  check('参数摘要原样留着', (m3?.toolCalls?.[0]?.argsPreview ?? '').includes('2026-10-13'));
+  eq('没有工具活动的消息不带这个字段', (await listAIMessages(th.id))[0]?.toolCalls, undefined);
+
+  // 换行会被压掉：这几行是要渲染成一行小字的，带换行会把气泡撑开
+  const withNewlines = await appendAIMessage(th.id, 'assistant', '好了', {
+    toolCalls: [{ ...oneCall, resultPreview: '第一行\n第二行' }],
+  });
+  eq('多行的预览被压成一行', withNewlines?.toolCalls?.[0]?.resultPreview, '第一行 第二行');
 
   const doomed2 = await createAIThread(activeProvider.id);
   await appendAIMessage(doomed2.id, 'user', '留下两条');
@@ -1723,6 +2032,18 @@ async function main() {
   eq('内容为空的出错占位不进历史', histTurns.length, 2);
   eq('历史顺序保持原样', histTurns.map((t) => t.content).join('|'), '你好|第二句');
 
+  // 扁平化的**形状**证明：带 toolCalls 的消息重放到请求里时，只剩 role 和 content。
+  // 工具调用的 wire 形态漏进历史就是 400 —— OpenAI 兼容要求紧随其后的
+  // `role:'tool'` 带匹配的 tool_call_id，Anthropic 要求配对的 tool_result，
+  // 而历史里根本没有这些配对（我们从不落库它们）
+  const withTools = buildTurns([m3!]);
+  eq('带工具活动的历史照常重放一轮', withTools.length, 1);
+  eq(
+    '而且只剩 role 与 content 两个字段',
+    Object.keys(withTools[0] ?? {}).sort().join(','),
+    'content,role',
+  );
+
   const realSnap = await getAIContextSnapshot();
   const realCtx = formatAIContext(realSnap);
   check('真实快照生成的上下文不为空', realCtx.length > 100);
@@ -1744,10 +2065,20 @@ async function main() {
   // 备份的五处协同点少改一处，新数据就会「导得出去、导不回来」——
   // 而且不会报错，只是静默地少一批。往返一次才测得到
   const threadsBeforeTrip = (await listAIThreads()).length;
+  const toolMsgBefore = (await listAIMessages(th.id)).find((m) => (m.toolCalls?.length ?? 0) > 0);
+  check('库里有带工具活动的消息可以拿来往返', toolMsgBefore !== undefined);
   const aiRoundTrip = await importBackup(backup2);
   check('带 AI 数据的备份可以原样导入回来', aiRoundTrip.ok, aiRoundTrip.reason);
   eq('往返后会话没多也没少', (await listAIThreads()).length, threadsBeforeTrip);
   eq('往返后消息也没多也没少', (await listAIMessages(th.id)).length, backup2.data.aiMessages.filter((m) => m.threadId === th.id && !m.deletedAt).length);
+  // toolCalls 是加在消息上的字段、不是新表，所以它「自动」跟着备份走 ——
+  // 这条断言就是那个「自动」的凭据：内容逐字节相等，不是只数了个条数
+  const toolMsgAfter = (await listAIMessages(th.id)).find((m) => m.id === toolMsgBefore?.id);
+  eq(
+    '往返后工具活动一字不差',
+    JSON.stringify(toolMsgAfter?.toolCalls),
+    JSON.stringify(toolMsgBefore?.toolCalls),
+  );
 
   // ─────────────────────────────────────────────────────────
   // 训练统计与跟踪动作（repo 层）
@@ -2011,6 +2342,937 @@ async function main() {
 
   await setTrackedExerciseIds([]);
   eq('清空后就是空的，不回落默认', (await getTrackedRecords()).records.length, 0);
+
+  // ─────────────────────────────────────────────────────────
+  // AI 助手：工具（只读 agent 的数据层）
+  //
+  // 这一段的核心是**复现并钉死 2026-10-13 那个 bug**：用户那天练了 8 组
+  // 重量次数各不相同的硬拉，模型从摘要里读成了「8 组 140kg×3」。
+  // 摘要是对的（它只能说「最重一组 140kg×3」），错在只能靠摘要回答。
+  // 所以这里造出同一份数据，断言工具**逐组**给得出每组的数字。
+  // 任何「取一组代表」的优化都会让这一段变红 —— 那是刻意的。
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ AI 助手：工具');
+
+  const activeLeft = await getActiveSession();
+  if (activeLeft) await discardSession(activeLeft.id);
+
+  // 用种子 id 找，不用中文名 —— 上面刚做过一轮改名测试
+  const exNow = await listExercises(true);
+  const dl = exNow.find((e) => e.id === seedId('deadlift'))!;
+  const rdl = exNow.find((e) => e.id === seedId('romanian-dl'))!;
+  eq('拿到的确实是硬拉', dl.name, '硬拉');
+
+  const dlDay = await startSessionWithExercises([dl.id, rdl.id], '拉日');
+  check('建起了 10-13 那次训练', dlDay !== null);
+  const dlSession = dlDay!.session;
+  const wedOf = async (exerciseId: ID) =>
+    (await listWorkoutExercises(dlSession.id)).find((w) => w.exerciseId === exerciseId)!;
+  const dlWe = await wedOf(dl.id);
+  const rdlWe = await wedOf(rdl.id);
+
+  // 逐组都不一样 —— 这正是「摘要说不清、只有逐组才说得清」的形状
+  const dlPlan: [number, number][] = [
+    [100, 5],
+    [120, 3],
+    [140, 3],
+    [140, 2],
+    [130, 4],
+    [125, 6],
+    [120, 8],
+    [110, 10],
+  ];
+  // 热身组先加，组序才是用户实际做的顺序
+  await addSet({
+    workoutExerciseId: dlWe.id,
+    sessionId: dlSession.id,
+    exerciseId: dl.id,
+    weightKg: 60,
+    reps: 8,
+    isWarmup: true,
+  });
+  for (const [weightKg, reps] of dlPlan) {
+    await addSet({
+      workoutExerciseId: dlWe.id,
+      sessionId: dlSession.id,
+      exerciseId: dl.id,
+      weightKg,
+      reps,
+    });
+  }
+  const rdlPlan: [number, number][] = [
+    [80, 8],
+    [80, 8],
+    [80, 6],
+  ];
+  for (const [weightKg, reps] of rdlPlan) {
+    await addSet({
+      workoutExerciseId: rdlWe.id,
+      sessionId: dlSession.id,
+      exerciseId: rdl.id,
+      weightKg,
+      reps,
+    });
+  }
+  await finishSession(dlSession.id);
+
+  // 时间戳回拨到 10-13：addSet / finishSession 用的都是 now()，
+  // 而这一段要复现的正是「那一天」。两个动作都回拨，好测按动作过滤
+  const t1013 = (h: number, m: number) => new Date(2026, 9, 13, h, m).getTime();
+  await updateSession(dlSession.id, { startedAt: t1013(19, 0), endedAt: t1013(20, 30) });
+  for (const id of [dlWe.id, rdlWe.id]) {
+    for (const s of await listSetsByWorkoutExercise(id)) {
+      await updateSet(s.id, { completedAt: t1013(20, 0) });
+    }
+  }
+
+  // —— repo 层的逐组查询 ——
+  const dayFrom = new Date(2026, 9, 13).getTime();
+  const dayTo = new Date(2026, 9, 14).getTime();
+  const logDay = await getWorkoutLogInRange(dayFrom, dayTo);
+  eq('跨表 join 出那一天的一次训练', logDay.length, 1);
+  eq('两个动作都在', logDay[0]?.exercises.length, 2);
+  const logDl = await getWorkoutLogInRange(dayFrom, dayTo, dl.id);
+  eq('带动作 id 时只剩硬拉', logDl[0]?.exercises.map((e) => e.name).join(','), '硬拉');
+  eq('动作名取的是记录里的快照', logDl[0]?.exercises[0]?.name, '硬拉');
+  eq('窗口外的组一组都不返回', (await getWorkoutLogInRange(dayFrom - 86_400_000, dayFrom)).length, 0);
+
+  // —— get_workouts：那个 bug 的回归测试 ——
+  const dayArgs = { from: '2026-10-13', to: '2026-10-13' };
+  type SetOut = { no: number; weightKg: number; reps: number; isWarmup: boolean };
+  type WorkoutsOut = {
+    from: string;
+    to: string;
+    sessionCount: number;
+    totalSetCount: number;
+    sessions: { date: string; exercises: { id: string; name: string; sets: SetOut[] }[] }[];
+  };
+
+  const wkRes = await runTool('get_workouts', dayArgs);
+  check('查训练的工具能跑通', wkRes.ok, wkRes.json.slice(0, 200));
+  const dayOut = JSON.parse(wkRes.json) as WorkoutsOut;
+  eq('回显了解析后的日期范围', `${dayOut.from}~${dayOut.to}`, '2026-10-13~2026-10-13');
+  eq('窗口里就那一次训练', dayOut.sessionCount, 1);
+  const dlOut = dayOut.sessions[0]?.exercises.find((e) => e.id === dl.id);
+  check('返回里找得到硬拉', dlOut !== undefined);
+  const working = (dlOut?.sets ?? []).filter((s) => !s.isWarmup);
+  eq('8 组一组不少', working.length, 8);
+  eq('逐组重量原样返回', working.map((s) => s.weightKg).join(','), '100,120,140,140,130,125,120,110');
+  eq('逐组次数原样返回', working.map((s) => s.reps).join(','), '5,3,3,2,4,6,8,10');
+  // 这一条就是那个 bug：8 组被读成「8 组都是 140×3」
+  check(
+    '不是一个「最重一组」填满 8 组（原始 bug 的回归）',
+    !working.every((s) => s.weightKg === 140 && s.reps === 3),
+    working.map((s) => `${s.weightKg}×${s.reps}`).join(' '),
+  );
+  eq('组序是用户实际做的顺序', (dlOut?.sets ?? []).map((s) => s.no).join(','), '1,2,3,4,5,6,7,8,9');
+  eq('热身组默认带上，并且被标了出来', (dlOut?.sets ?? []).filter((s) => s.isWarmup).length, 1);
+
+  const noWarm = await runTool('get_workouts', { ...dayArgs, includeWarmup: false });
+  check('includeWarmup:false 时热身组被过滤掉', !noWarm.json.includes('"isWarmup":true'));
+  eq(
+    '过滤掉热身组后只剩 8 组',
+    (JSON.parse(noWarm.json) as WorkoutsOut).sessions[0]?.exercises.find((e) => e.id === dl.id)?.sets
+      .length,
+    8,
+  );
+
+  const onlyDl = await runTool('get_workouts', { ...dayArgs, exercise: '硬拉' });
+  check('按动作过滤时不带别的动作', !onlyDl.json.includes(rdl.id), onlyDl.json.slice(0, 200));
+  check('回显了解析后的动作 id，模型不必再推一遍名字', onlyDl.json.includes(`"id":"${dl.id}"`));
+
+  const otherDay = await runTool('get_workouts', { from: '2026-10-12', to: '2026-10-12' });
+  eq('那天没练就是空的', (JSON.parse(otherDay.json) as WorkoutsOut).sessionCount, 0);
+
+  // 摘要与工具并排：同一份数据，摘要只说得出「最重一组」。
+  // 这就是改动的全部理由，写成断言免得日后有人觉得摘要够用
+  const summaryLine =
+    formatAIContext({
+      ...emptySnap,
+      sessions: [
+        {
+          date: '2026-10-13',
+          title: '拉日',
+          exercises: [{ name: '硬拉', setCount: 8, topWeightKg: 140, topReps: 3 }],
+        },
+      ],
+    })
+      .split('\n')
+      .find((l) => l.startsWith('10-13 ')) ?? '';
+  check('摘要里那句只说得出「最重一组」', summaryLine.includes('硬拉 8组（最重一组 140kg×3）'), summaryLine);
+
+  // —— get_exercise_history ——
+  const histRes = await runTool('get_exercise_history', { exercise: '硬拉' });
+  check('查动作历史能跑通', histRes.ok, histRes.json.slice(0, 200));
+  const histDay = JSON.parse(
+    (await runTool('get_exercise_history', { ...dayArgs, exercise: '硬拉' })).json,
+  ) as {
+    setsInRange: number;
+    record: { maxWeightKg: number; maxWeightReps: number; bestE1RM: number; bestByReps: Record<string, number> };
+  };
+  eq('带日期时逐组只剩那天的（含一组热身）', histDay.setsInRange, 9);
+  eq('PR 是最重的那一组', histDay.record.maxWeightKg, 140);
+  eq('PR 那一组的次数', histDay.record.maxWeightReps, 3);
+  eq('按次数细分的最佳重量里，3 次就是 140', histDay.record.bestByReps['3'], 140);
+  eq('热身组不参与 PR（8 次的最佳是 120 不是 60）', histDay.record.bestByReps['8'], 120);
+  check('估算 1RM 算得出来', histDay.record.bestE1RM > 140, String(histDay.record.bestE1RM));
+
+  const histMissing = await runTool('get_exercise_history', {});
+  check('缺必填参数时报错，不瞎查', !histMissing.ok && histMissing.json.includes('exercise'));
+
+  // —— get_training_stats ——
+  const statsDayRes = await runTool('get_training_stats', dayArgs);
+  check('查训练量能跑通', statsDayRes.ok, statsDayRes.json.slice(0, 200));
+  const stDay = JSON.parse(statsDayRes.json) as {
+    days: number;
+    sessionCount: number;
+    totalSets: number;
+    tonnageKg: number;
+    byMuscle: { muscle: string; primarySets: number; sets: number }[];
+    weeks: { weekStart: string; sessionCount: number; setCount: number }[];
+  };
+  eq('那一天就是一天', stDay.days, 1);
+  // 库里还有别的日期落在 10-13 的已完成训练（更早的测试把一次训练的
+  // startedAt 调到了「昨天」），所以这里跟库对账，而不是写死 1
+  const completedOn1013 = (await listSessions()).filter(
+    (s) => s.status === 'completed' && toDateStr(new Date(s.startedAt)) === '2026-10-13',
+  ).length;
+  eq('那一天算几次训练，与库里一致', stDay.sessionCount, completedOn1013);
+  check('我造的那次被算进去了', completedOn1013 >= 1);
+  eq('总组数是正式组，不含热身', stDay.totalSets, dlPlan.length + rdlPlan.length);
+  eq(
+    '容量 = Σ 重量 × 次数',
+    stDay.tonnageKg,
+    [...dlPlan, ...rdlPlan].reduce((n, [w, r]) => n + w * r, 0),
+  );
+  eq('硬拉的 8 组按主肌群算在背上', stDay.byMuscle.find((m) => m.muscle === '背')?.primarySets, 8);
+  eq('罗马尼亚硬拉的 3 组按主肌群算在腿上', stDay.byMuscle.find((m) => m.muscle === '腿')?.primarySets, 3);
+  // 兼练计权 0.5：硬拉会把腿带上、罗马尼亚硬拉会把背带上，所以加权组数**大于**
+  // 主肌群组数。两个数都给，模型才不会把「练到了」说成「专门练了几组」
+  check(
+    '兼练的组按半组计入，所以加权组数比主肌群组数多',
+    (stDay.byMuscle.find((m) => m.muscle === '背')?.sets ?? 0) > 8 &&
+      (stDay.byMuscle.find((m) => m.muscle === '腿')?.sets ?? 0) > 3,
+    JSON.stringify(stDay.byMuscle),
+  );
+  check('那一周至少记了这一次训练', (stDay.weeks[0]?.sessionCount ?? 0) >= 1);
+
+  const stInRange = await getTrainingStatsInRange(new Date(2026, 9, 13), new Date(2026, 9, 14));
+  eq('显式区间的训练次数与工具一致', stInRange.time.sessionCount, stDay.sessionCount);
+  check(
+    'sessionsByWeek 里有那一周',
+    (stInRange.sessionsByWeek[stDay.weeks[0]!.weekStart] ?? 0) >= 1,
+    JSON.stringify(stInRange.sessionsByWeek),
+  );
+
+  // —— get_body_metrics ——
+  await upsertBodyMetric('2026-10-13', { weightKg: 68.4, bodyFatPct: 17.9 });
+  const bmRes = await runTool('get_body_metrics', {});
+  const bm = JSON.parse(bmRes.json) as {
+    records: { date: string; weightKg: number | null }[];
+    trend: { latestWeightKg: number | null };
+  };
+  check('体重记录里有刚写的那条', bm.records.some((r) => r.weightKg === 68.4), bmRes.json.slice(0, 200));
+  check('趋势给出了最新体重', (bm.trend.latestWeightKg ?? 0) > 0);
+
+  const bmRange = JSON.parse(
+    (await runTool('get_body_metrics', { from: '2026-10-13', to: '2026-10-13' })).json,
+  ) as { records: { date: string }[] };
+  check('按日期过滤后只剩那天', bmRange.records.every((r) => r.date === '2026-10-13'));
+
+  // —— get_measurements ——
+  const mtRes = await runTool('get_measurements', {});
+  const mt = JSON.parse(mtRes.json) as { types: { id: string; label: string }[] };
+  check('不给指标名时先给清单', Array.isArray(mt.types) && mt.types.length > 0, mtRes.json.slice(0, 200));
+  const firstType = mt.types[0]!;
+  const mvRes = await runTool('get_measurements', { metric: firstType.id });
+  check('带 id 就能拿到那一项的记录', mvRes.ok && Array.isArray(JSON.parse(mvRes.json).records), mvRes.json.slice(0, 200));
+  const mvByName = await runTool('get_measurements', { metric: firstType.label });
+  check('按名字也找得到同一个指标', mvByName.ok && JSON.parse(mvByName.json).type.id === firstType.id);
+  const mvMiss = await runTool('get_measurements', { metric: '并不存在的指标' });
+  check('指标名对不上时如实报失败，并提示怎么拿清单', !mvMiss.ok && mvMiss.json.includes('清单'));
+
+  // —— get_goals ——
+  const goalRes = await runTool('get_goals', {});
+  check('查目标能跑通', goalRes.ok, goalRes.json.slice(0, 200));
+  check('目标结果是一段合法 JSON', Array.isArray(JSON.parse(goalRes.json).goals));
+
+  // —— 名字解析：精确优先，这是那个 bug 的另一半 ——
+  const fakeEx = (id: string, name: string, nameEn?: string, isArchived = false) =>
+    ({ id, name, nameEn, muscleGroup: 'back', isArchived }) as Exercise;
+  const resolveId = (q: string, list: Exercise[]): string => {
+    const r = resolveExercise(q, list);
+    return r.ok ? r.exercise.id : `不唯一(${r.candidates.map((c) => c.id).join('+')})`;
+  };
+
+  const pool = [
+    fakeEx('seed:deadlift', '硬拉', 'Conventional Deadlift'),
+    fakeEx('seed:romanian-dl', '罗马尼亚硬拉', 'Romanian Deadlift'),
+  ];
+  eq('精确名字命中，不被子串抢走', resolveId('硬拉', pool), 'seed:deadlift');
+  eq('罗马尼亚硬拉也是精确命中', resolveId('罗马尼亚硬拉', pool), 'seed:romanian-dl');
+  eq('英文名也认', resolveId('Romanian Deadlift', pool), 'seed:romanian-dl');
+  eq('英文名不分大小写', resolveId('romanian deadlift', pool), 'seed:romanian-dl');
+  eq('id 直接命中', resolveId('seed:deadlift', pool), 'seed:deadlift');
+  eq('名字两边的空格不算数', resolveId('  硬拉  ', pool), 'seed:deadlift');
+
+  // 「硬拉」这个精确名字不存在时，子串会同时命中两个 —— 这时**绝不能猜**，
+  // 猜错就是拿罗马尼亚硬拉的组去回答硬拉的问题
+  const amb = resolveExercise('硬拉', [fakeEx('a', '传统硬拉'), fakeEx('b', '罗马尼亚硬拉')]);
+  check('子串命中多个时不猜，把候选交回去', !amb.ok && amb.candidates.length === 2, JSON.stringify(amb));
+  check('候选里带 id，模型能带着它重试', !amb.ok && amb.candidates.map((c) => c.id).join(',') === 'a,b');
+  const noneHit = resolveExercise('并不存在的动作', pool);
+  check('一个都没命中时指路 search_exercises', !noneHit.ok && noneHit.error.includes('search_exercises'));
+  eq('空名字不当成通配', resolveExercise('   ', pool).ok, false);
+  eq(
+    '子串分支里优先未归档的动作',
+    resolveId('划船', [fakeEx('arch', '老式划船', undefined, true), fakeEx('live', '杠铃划船')]),
+    'live',
+  );
+
+  // 真库上的同一个形状：库里「硬拉」这个词同时属于两个动作
+  const realAmb = resolveExercise('硬', exNow);
+  check(
+    '真动作库里「硬」确实是有歧义的（所以解析必须先精确后子串）',
+    !realAmb.ok && realAmb.candidates.length >= 2,
+    JSON.stringify(realAmb),
+  );
+
+  // —— 未知工具 / 坏参数：都要回一条能让模型自救的话，而不是断掉 ——
+  const unknown = await runTool('drop_all_data', {});
+  check('未知工具不执行，回一条带工具清单的错', !unknown.ok && unknown.json.includes('get_workouts'));
+
+  const cutArgs = await runTool('get_workouts', null);
+  check('参数被截断时报错而不是瞎猜', !cutArgs.ok && cutArgs.json.includes('JSON'));
+
+  const badDate = await runTool('get_workouts', { from: '昨天' });
+  check('日期写成人话时给出正确格式', !badDate.ok && badDate.json.includes('YYYY-MM-DD'), badDate.json);
+  const impossibleDate = await runTool('get_workouts', { from: '2026-02-31' });
+  check('不存在的日期不能被 Date 悄悄进位成 3 月 3 日', !impossibleDate.ok);
+  const reversedRange = await runTool('get_workouts', { from: '2026-10-13', to: '2026-10-01' });
+  check('起止颠倒时报错', !reversedRange.ok);
+
+  const badMuscle = await runTool('search_exercises', { muscleGroup: '不存在的肌群' });
+  check('乱填肌群时把可选值列出来', !badMuscle.ok && badMuscle.json.includes('back'));
+
+  const searchEn = await runTool('search_exercises', { query: 'Deadlift' });
+  const searchEnBody = JSON.parse(searchEn.json) as { exercises: { id: string; notes: unknown }[] };
+  check('英文名搜得到硬拉', searchEnBody.exercises.some((e) => e.id === dl.id), searchEn.json.slice(0, 200));
+  check('英文名连罗马尼亚硬拉一起搜得到', searchEnBody.exercises.some((e) => e.id === rdl.id));
+  check(
+    '结果里带上了动作定义的位置（问「怎么做」只有它答得了）',
+    'notes' in (searchEnBody.exercises[0] ?? {}),
+  );
+
+  // —— 结果长度上限：绝不静默截断，也绝不给半截 JSON ——
+  const longRes = encodeToolResult({
+    sets: Array.from({ length: 400 }, (_, i) => ({ i, weightKg: 100, reps: 5, note: 'x'.repeat(30) })),
+  });
+  check('超长结果被压到上限内', longRes.length <= TOOL_RESULT_MAX_CHARS, `实际 ${longRes.length}`);
+  const longBody = JSON.parse(longRes) as { truncated: boolean; note: string; sets: unknown[] };
+  eq('超长时显式写了 truncated', longBody.truncated, true);
+  check('截断后仍是完整可解析的 JSON', Array.isArray(longBody.sets) && longBody.sets.length > 0);
+  check('说明里讲清了下一步怎么办', longBody.note.includes('缩小'));
+  eq('不超长时原样输出', encodeToolResult({ a: 1 }), '{"a":1}');
+
+  const noArrays = encodeToolResult({ text: 'y'.repeat(TOOL_RESULT_MAX_CHARS * 2) });
+  check(
+    '没有数组可丢时退回只给一句说明，仍然是合法 JSON',
+    noArrays.length <= TOOL_RESULT_MAX_CHARS && JSON.parse(noArrays).truncated === true,
+    `实际 ${noArrays.length}`,
+  );
+
+  // —— 权限边界：工具结果里不能出现模型配置与 API Key ——
+  const toolJson = [wkRes, noWarm, onlyDl, otherDay, histRes, statsDayRes, bmRes, mtRes, mvRes, goalRes, searchEn]
+    .map((r) => r.json)
+    .join('\n');
+  check('任何工具的结果里都没有 API Key', !toolJson.includes(secret) && !toolJson.includes('sk-'));
+  check('工具结果里没有模型配置字段', !toolJson.includes('apiKey') && !toolJson.includes('baseUrl'));
+  check(
+    '工具的参数表里也没有让模型交 Key 的地方',
+    !JSON.stringify(AI_TOOLS).toLowerCase().includes('apikey'),
+  );
+  // 读、写分两张表：写的那张必须每一个都走确认卡，所以这个划分要能精确断言
+  eq('只读工具 7 个', AI_READ_TOOLS.length, 7);
+  eq('写工具 7 个', AI_WRITE_TOOLS.length, 7);
+  eq('发给模型的是两张表合起来', AI_TOOLS.length, AI_READ_TOOLS.length + AI_WRITE_TOOLS.length);
+  check(
+    'isWriteTool 认得出每一个写工具',
+    AI_WRITE_TOOLS.every((t) => isWriteTool(t.name)),
+    AI_WRITE_TOOLS.filter((t) => !isWriteTool(t.name)).map((t) => t.name).join(','),
+  );
+  check(
+    'isWriteTool 不误伤读工具',
+    AI_READ_TOOLS.every((t) => !isWriteTool(t.name)),
+    AI_READ_TOOLS.filter((t) => isWriteTool(t.name)).map((t) => t.name).join(','),
+  );
+  // 工具名里出现这些词就是「模型能删数据」——这条断言是为了让将来加工具的人
+  // 停下来想一想，而不是靠 code review 记住
+  check(
+    '没有任何工具的名字像删除',
+    !AI_TOOLS.some((t) => /delete|remove|drop|purge|clear|reset/i.test(t.name)),
+    AI_TOOLS.map((t) => t.name).filter((n) => /delete|remove|drop|purge|clear|reset/i.test(n)).join(','),
+  );
+  check(
+    '写工具表里也没有模型配置的字段',
+    !/apikey|baseurl|provider|model/i.test(JSON.stringify(AI_WRITE_TOOLS)),
+  );
+
+  // 写工具必须**只**经 prepareWrite 交出的闭包落地。直接调 runTool 不该能写
+  const directWrite = await runTool('create_exercise', { name: '偷跑的动作', muscleGroup: 'chest', equipment: 'barbell' });
+  check('写工具不能走 runTool 直接执行', !directWrite.ok && directWrite.json.includes('确认'), directWrite.json);
+  check(
+    'runTool 拒绝写工具时不会附带一份包含它的工具清单（自相矛盾）',
+    !directWrite.json.includes('available'),
+  );
+  check(
+    '被拒绝之后库里确实没有这个动作',
+    !(await listExercises(true)).some((e) => e.name === '偷跑的动作'),
+  );
+
+  console.log('\n▸ AI 助手：补录训练（logWorkout）');
+
+  // 补录最容易出的事故，是把过去的组挂到「正在进行」的那次训练上。
+  // startSession 会复用进行中的训练，所以它做不了这件事 —— 这正是要另写一个函数的理由
+  const liveLog = await startSession('正在进行');
+  const liveBefore = (await getActiveSession())!;
+  const sq = exNow.find((e) => e.id === seedId('squat'))!;
+
+  const logged = await logWorkout({
+    date: '2026-10-06',
+    title: '补录的腿日',
+    exercises: [
+      {
+        exerciseId: sq.id,
+        sets: [
+          { weightKg: 60, reps: 10, isWarmup: true },
+          { weightKg: 100, reps: 5 },
+          { weightKg: 100, reps: 5, rir: 2 },
+        ],
+      },
+      { exerciseId: dl.id, sets: [{ weightKg: 120, reps: 3 }] },
+    ],
+  });
+  eq('补录写进去 4 组', logged.setCount, 4);
+  eq('补录写进去 2 个动作', logged.exerciseCount, 2);
+
+  const back = await getSession(logged.sessionId);
+  check('补录出来是一次已完成的训练', back?.status === 'completed', back?.status);
+  eq('落在指定的那一天', toDateStr(new Date(back!.startedAt)), '2026-10-06');
+  eq('开始与结束同一时刻（跨度为 0，不会污染平均时长）', back!.endedAt, back!.startedAt);
+  eq('标题原样存下', back!.title, '补录的腿日');
+
+  // 进行中那次一字未改 —— 这是这个函数最要紧的一条性质
+  const liveAfter = (await getActiveSession())!;
+  eq('进行中的训练还是那一次', liveAfter.id, liveLog.id);
+  eq('进行中的训练没被结束', liveAfter.status, 'in_progress');
+  eq('进行中的训练没被改动', liveAfter.updatedAt, liveBefore.updatedAt);
+
+  const backWes = await listWorkoutExercises(logged.sessionId);
+  eq('动作按传入顺序排', backWes.map((w) => w.order).join(','), '0,1');
+  eq('动作名存了快照', backWes.map((w) => w.exerciseNameSnapshot).join(','), '杠铃深蹲,硬拉');
+  eq(
+    '第一组的序号从 1 开始',
+    (await listSetsByWorkoutExercise(backWes[0]!.id)).map((s) => s.setIndex).join(','),
+    '1,2,3',
+  );
+  eq(
+    '第二个动作的组序也是从 1 起（不接着上一个动作数）',
+    (await listSetsByWorkoutExercise(backWes[1]!.id)).map((s) => s.setIndex).join(','),
+    '1',
+  );
+
+  // 逐组查回来的路径与「读」完全同一条 —— 补录写得对不等于是能被读对
+  const loggedFrom = new Date(2026, 9, 6).getTime();
+  const loggedTo = new Date(2026, 9, 7).getTime();
+  const backLog = await getWorkoutLogInRange(loggedFrom, loggedTo);
+  eq('按天查得到这次补录', backLog.length, 1);
+  eq('查回来是两个动作', backLog[0]?.exercises.length, 2);
+  const backSets = backLog[0]?.exercises.find((e) => e.name === '杠铃深蹲')?.sets ?? [];
+  eq('逐组重量次数原样读回', backSets.map((s) => `${s.weightKg}×${s.reps}`).join(','), '60×10,100×5,100×5');
+  eq('热身组被标了出来', backSets.filter((s) => s.isWarmup).length, 1);
+  eq('RIR 原样读回', backSets.filter((s) => s.rir === 2).length, 1);
+  eq('没给 RIR 的组是 null 而不是 0', backSets[0]?.rir, null);
+
+  // 同一天补录两次 = 两次训练。合并会让「那天到底练了几次」再也说不清
+  const second = await logWorkout({
+    date: '2026-10-06',
+    exercises: [{ exerciseId: sq.id, sets: [{ weightKg: 80, reps: 5 }] }],
+  });
+  check('同一天补录两次是两次训练', second.sessionId !== logged.sessionId);
+  eq('那天变成两次', (await getWorkoutLogInRange(loggedFrom, loggedTo)).length, 2);
+
+  // 事务：动作解析不出来时整次写入回滚，不留半截训练
+  const sessionCountBefore = (await listSessions()).length;
+  let threw = false;
+  try {
+    await logWorkout({
+      date: '2026-10-05',
+      exercises: [
+        { exerciseId: sq.id, sets: [{ weightKg: 100, reps: 5 }] },
+        { exerciseId: 'no-such-exercise', sets: [{ weightKg: 100, reps: 5 }] },
+      ],
+    });
+  } catch {
+    threw = true;
+  }
+  check('动作不存在时抛错', threw);
+  eq('抛错时一条 session 都没落库（事务回滚）', (await listSessions()).length, sessionCountBefore);
+
+  await discardSession(liveLog.id);
+
+  // ─────────────────────────────────────────────────────────
+  // AI 助手：写操作（prepareWrite）
+  //
+  // 这一段钉的是**那一层闸本身**，不是七个工具各写一遍能不能存进去：
+  //  1. 参数不合法 → 不弹卡，直接把错误回给模型（一次没必要的确认
+  //     会训练用户闭眼点「确认」）
+  //  2. 弹卡之前库里一个字节都不许变 —— 每处 confirm 都跟着一条计数断言
+  //  3. apply 之后逐字段回读，特别是**没让改的字段一个都没被顺手改掉**
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ AI 助手：写操作（先弹卡，点了才写）');
+
+  type Prep = Awaited<ReturnType<typeof prepareWrite>>;
+  const asConfirm = (r: Prep) => {
+    if (r.kind !== 'confirm') throw new Error(`期待确认卡，实际直接回了模型：${r.result.json}`);
+    return r.intent;
+  };
+  const asPlain = (r: Prep) => {
+    if (r.kind !== 'plain') throw new Error('期待直接回给模型，实际却弹了确认卡');
+    return { ok: r.result.ok, body: JSON.parse(r.result.json) as Record<string, unknown> };
+  };
+  /** 五张表各有多少行。写工具的每一条断言都拿它做「有没有动过」的凭据 */
+  const libCounts = async () =>
+    [
+      (await listExercises(true)).length,
+      (await listSessions()).length,
+      (await listBodyMetrics()).length,
+      (await listMeasures()).length,
+      (await listGoals(true)).length,
+    ].join('/');
+  const cardRow = (rows: { label: string; value: string; from?: string }[], label: string) =>
+    rows.find((r) => r.label === label);
+
+  const pwSquat = sq;
+  const pwPullup = exNow.find((e) => e.id === seedId('pullup'))!;
+  const plank = exNow.find((e) => e.id === seedId('plank'))!;
+  eq('四个记录方式各有现成的动作可测', [pwSquat.metricType, pwPullup.metricType, plank.metricType].join(','), 'weight_reps,reps_only,time');
+
+  // —— create_exercise ——
+  const countsA = await libCounts();
+  const noName = asPlain(await prepareWrite('create_exercise', { muscleGroup: 'legs', equipment: 'dumbbell' }));
+  check('缺名字时不弹卡，把错误回给模型', !noName.ok && String(noName.body['error']).includes('name'));
+  const longName = asPlain(await prepareWrite('create_exercise', { name: 'X'.repeat(31), muscleGroup: 'legs', equipment: 'dumbbell' }));
+  check('名字过长时回一条能自救的错', !longName.ok && String(longName.body['error']).includes('30'));
+  const badGroup = asPlain(await prepareWrite('create_exercise', { name: '随便', muscleGroup: '胸大肌', equipment: 'barbell' }));
+  check('乱填肌群时把可选值列出来', !badGroup.ok && String(badGroup.body['error']).includes('chest'));
+  const dupName = asPlain(await prepareWrite('create_exercise', { name: '硬拉', muscleGroup: 'back', equipment: 'barbell' }));
+  check('同名动作不弹卡，直接告诉模型已经有了', !dupName.ok);
+  check(
+    '回的是已有动作的 id，模型能用 update_exercise 去改它',
+    JSON.stringify(dupName.body).includes(seedId('deadlift')),
+    JSON.stringify(dupName.body).slice(0, 200),
+  );
+  eq('四条 reject 之后动作库一行没变', await libCounts(), countsA);
+
+  const newIntent = asConfirm(
+    await prepareWrite('create_exercise', {
+      name: '保加利亚分腿蹲',
+      muscleGroup: 'legs',
+      equipment: 'dumbbell',
+      secondaryMuscles: ['glutes', 'legs', 'cardio'],
+      notes: '后脚搭在凳子上',
+    }),
+  );
+  eq('卡标题', newIntent.title, '新增动作');
+  eq('卡上逐项列清了', newIntent.rows.map((r) => r.label).join(','), '名称,主要肌群,器材,记录方式,兼练,备注');
+  eq('器材写的是中文', cardRow(newIntent.rows, '器材')?.value, '哑铃');
+  eq(
+    '兼练去掉了主肌群、也去了重',
+    cardRow(newIntent.rows, '兼练')?.value,
+    '臀、有氧',
+  );
+  eq('哑铃动作默认按重量×次数记', cardRow(newIntent.rows, '记录方式')?.value, '重量 × 次数');
+  eq('弹卡这一刻库里仍然一个字节都没变', await libCounts(), countsA);
+
+  const wroteEx = await newIntent.apply();
+  check('点了确认之后才真的写入', wroteEx.ok !== false);
+  const bulgarian = (await listExercises(true)).find((e) => e.name === '保加利亚分腿蹲');
+  check('动作库里出现了它', bulgarian !== undefined);
+  eq('只多了一个，没有重复建', (await listExercises(true)).filter((e) => e.name === '保加利亚分腿蹲').length, 1);
+  const exCountAfterCreate = (await listExercises(true)).length;
+  eq('不是种子动作（种子不可删）', bulgarian?.isSeed, false);
+  eq('没被顺手归档', bulgarian?.isArchived, false);
+  eq('主肌群落的腿', bulgarian?.muscleGroup, 'legs');
+  eq('兼练落成了两个', bulgarian?.secondaryMuscles?.join(','), 'glutes,cardio');
+  eq('备注落库了（不是 notes / note 串了）', bulgarian?.notes, '后脚搭在凳子上');
+
+  // 自重动作不给 metricType 时应当落到 reps_only —— 让模型少填一个字段
+  const bwIntent = asConfirm(
+    await prepareWrite('create_exercise', { name: '保加利亚分腿蹲（自重）', muscleGroup: 'legs', equipment: 'bodyweight' }),
+  );
+  eq('自重动作默认只记次数', cardRow(bwIntent.rows, '记录方式')?.value, '仅次数');
+
+  // —— update_exercise ——
+  const bulId = bulgarian!.id;
+  const beforeUpd = (await listExercises(true)).find((e) => e.id === bulId)!;
+  const missEx = asPlain(await prepareWrite('update_exercise', { exercise: '并不存在的动作', notes: 'x' }));
+  check('动作名对不上时不弹卡', !missEx.ok && String(missEx.body['error']).includes('search_exercises'));
+  const noField = asPlain(await prepareWrite('update_exercise', { exercise: '保加利亚分腿蹲' }));
+  check('一个可改字段都没给时不弹卡', !noField.ok && String(noField.body['error']).includes('没有要改的字段'));
+  const clash = asPlain(await prepareWrite('update_exercise', { exercise: '保加利亚分腿蹲', name: '硬拉' }));
+  check('改成别的动作的名字时拒绝', !clash.ok && String(clash.body['error']).includes('硬拉'));
+  eq('三条 reject 之后动作库一行没变', (await listExercises(true)).length, exCountAfterCreate);
+
+  const updIntent = asConfirm(
+    await prepareWrite('update_exercise', {
+      exercise: '保加利亚分腿蹲',
+      equipment: 'machine',
+      metricType: 'time',
+      notes: '',
+    }),
+  );
+  eq('改器材显示成「旧 → 新」', `${cardRow(updIntent.rows, '器材')?.from}→${cardRow(updIntent.rows, '器材')?.value}`, '哑铃→固定器械');
+  eq('清空备注也显示出来', cardRow(updIntent.rows, '备注')?.value, '清空');
+  check('表里没有的字段被忽略，而且明说了', (updIntent.warning ?? '').includes('metricType'), updIntent.warning);
+
+  const wroteUpd = await updIntent.apply();
+  const afterUpd = (await listExercises(true)).find((e) => e.id === bulId)!;
+  eq('器材确实改了', afterUpd.equipment, 'machine');
+  eq('备注确实清了', afterUpd.notes, undefined);
+  // 这三条是「白名单 patch」的凭据：一个被忽略的字段要是透传下去，
+  // metricType 变成 time 会让这个动作以后再也记不了重量
+  eq('被忽略的 metricType 一个字都没动', afterUpd.metricType, beforeUpd.metricType);
+  eq('isSeed 没被动', afterUpd.isSeed, beforeUpd.isSeed);
+  eq('deletedAt 没被动', afterUpd.deletedAt ?? null, beforeUpd.deletedAt ?? null);
+  check('工具结果里也回了被忽略的字段', JSON.stringify(wroteUpd.payload).includes('metricType'), JSON.stringify(wroteUpd.payload).slice(0, 200));
+
+  const archIntent = asConfirm(await prepareWrite('update_exercise', { exercise: '保加利亚分腿蹲', archived: true }));
+  eq('归档在卡上明说了历史记录会保留', cardRow(archIntent.rows, '归档')?.value, '归档（历史记录保留，可随时取消）');
+  await archIntent.apply();
+  const archived = (await listExercises(true)).find((e) => e.id === bulId)!;
+  eq('归档了', archived.isArchived, true);
+  eq('归档不是删除', archived.deletedAt ?? null, null);
+
+  // —— log_workout ——
+  const pwLogDay = '2026-10-08';
+  const liveLog2 = await startSession('正在练');
+  const liveLog2Id = liveLog2.id;
+  const liveLog2At = (await getActiveSession())!.updatedAt;
+
+  const futDate = asPlain(
+    await prepareWrite('log_workout', { date: '2099-01-01', exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5 }] }] }),
+  );
+  check('未来日期不弹卡（补录不是排计划）', !futDate.ok && String(futDate.body['error']).includes('将来'));
+  const ambEx = asPlain(
+    await prepareWrite('log_workout', { date: pwLogDay, exercises: [{ exercise: '硬', sets: [{ weightKg: 100, reps: 5 }] }] }),
+  );
+  check('动作名有歧义时不猜，把候选交回去', !ambEx.ok && Array.isArray(ambEx.body['candidates']));
+  const noReps = asPlain(
+    await prepareWrite('log_workout', { date: pwLogDay, exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100 }] }] }),
+  );
+  check('重量次数动作缺次数时拒绝', !noReps.ok && String(noReps.body['error']).includes('reps'));
+  const noWeight = asPlain(
+    await prepareWrite('log_workout', { date: pwLogDay, exercises: [{ exercise: '杠铃深蹲', sets: [{ reps: 5 }] }] }),
+  );
+  check('重量次数动作缺重量时拒绝（不含糊默认 0）', !noWeight.ok && String(noWeight.body['error']).includes('weightKg'));
+  // 用户口述的字段被静默丢掉，是本轮最该防的事故 —— 引体向上记不了重量，就得说
+  const weightedPullup = asPlain(
+    await prepareWrite('log_workout', {
+      date: pwLogDay,
+      exercises: [{ exercise: '引体向上', sets: [{ weightKg: 20, reps: 8 }] }],
+    }),
+  );
+  check('往「仅次数」的动作里写重量时拒绝，而不是悄悄存成 0', !weightedPullup.ok && String(weightedPullup.body['error']).includes('负重'));
+  const timedSquat = asPlain(
+    await prepareWrite('log_workout', { date: pwLogDay, exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5, durationSec: 60 }] }] }),
+  );
+  check('往重量次数动作里写时间时拒绝', !timedSquat.ok && String(timedSquat.body['error']).includes('时间'));
+  const noDuration = asPlain(
+    await prepareWrite('log_workout', { date: pwLogDay, exercises: [{ exercise: '平板支撑', sets: [{}] }] }),
+  );
+  check('仅时间动作缺秒数时拒绝', !noDuration.ok && String(noDuration.body['error']).includes('durationSec'));
+  const emptySets = asPlain(
+    await prepareWrite('log_workout', { date: pwLogDay, exercises: [{ exercise: '杠铃深蹲', sets: [] }] }),
+  );
+  check('一组都没有时拒绝', !emptySets.ok);
+  // countsA 是这一段开始时的行数，中间 startSession 建了一条「正在练」
+  eq('一串 reject 之后训练记录一列没变（多的那条是进行中的）', (await listSessions()).length, Number(countsA.split('/')[1]) + 1);
+
+  const logIntent = asConfirm(
+    await prepareWrite('log_workout', {
+      date: pwLogDay,
+      title: '补的拉日',
+      exercises: [
+        {
+          exercise: '杠铃深蹲',
+          sets: [
+            { weightKg: 60, reps: 10, isWarmup: true },
+            { weightKg: 100, reps: 5 },
+            { weightKg: 100, reps: 5, rir: 2 },
+          ],
+        },
+        { exercise: '引体向上', sets: [{ reps: 8 }, { weightKg: 0, reps: 6 }] },
+      ],
+    }),
+  );
+  // 上一轮那个 bug 就是「把几组压成一行」造成的。卡上必须逐组
+  eq(
+    '杠铃深蹲那三组逐组上卡',
+    cardRow(logIntent.rows, '杠铃深蹲')?.value,
+    '60kg × 10 次（热身）、100kg × 5 次、100kg × 5 次',
+  );
+  eq('引体向上不写 0kg', cardRow(logIntent.rows, '引体向上')?.value, '8 次、6 次');
+  eq('卡上给了合计', cardRow(logIntent.rows, '合计')?.value, '2 个动作 · 5 组');
+  eq('标题也上卡', cardRow(logIntent.rows, '标题')?.value, '补的拉日');
+  eq('弹卡这一刻确实还没写', (await listSessions()).length, Number(countsA.split('/')[1]) + 1);
+
+  const wroteLog = await logIntent.apply();
+  check('确认之后写进去了', wroteLog.ok !== false);
+  const loggedDay = await getWorkoutLogInRange(new Date(2026, 9, 8).getTime(), new Date(2026, 9, 9).getTime());
+  eq('那天多了一次训练', loggedDay.length, 1);
+  eq('查回来是两个动作', loggedDay[0]?.exercises.length, 2);
+  const backSquat = loggedDay[0]?.exercises.find((e) => e.name === '杠铃深蹲')?.sets ?? [];
+  eq(
+    '逐组数字与模型给的一字不差',
+    backSquat.map((s) => `${s.weightKg}×${s.reps}`).join(','),
+    '60×10,100×5,100×5',
+  );
+  eq('热身标记留着', backSquat.filter((s) => s.isWarmup).length, 1);
+  eq('RIR 留着', backSquat.filter((s) => s.rir === 2).length, 1);
+  const backPull = loggedDay[0]?.exercises.find((e) => e.name === '引体向上')?.sets ?? [];
+  eq('仅次数动作存成 0kg 而不是空', backPull.map((s) => s.weightKg).join(','), '0,0');
+
+  // 补录绝不能挂到「正在进行」的那次训练上 —— 这是新写 logWorkout 的唯一理由
+  const liveLog2After = (await getActiveSession())!;
+  eq('进行中的训练还是同一条', liveLog2After.id, liveLog2Id);
+  eq('它的状态没被碰', liveLog2After.status, 'in_progress');
+  eq('它的 updatedAt 也没被碰', liveLog2After.updatedAt, liveLog2At);
+  eq('补录建的是另一条', loggedDay[0]?.sessionId === liveLog2Id ? 'same' : 'other', 'other');
+
+  // 那天已经有训练 → 不拦，但卡上必须说清是**新的一次**
+  const againIntent = asConfirm(
+    await prepareWrite('log_workout', { date: pwLogDay, exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 90, reps: 5 }] }] }),
+  );
+  check('那天已有训练时卡上给出警告', (againIntent.warning ?? '').includes('新的一次'), againIntent.warning);
+  await againIntent.apply();
+  eq('确实变成了两次，没有并进上一次', (await getWorkoutLogInRange(new Date(2026, 9, 8).getTime(), new Date(2026, 9, 9).getTime())).length, 2);
+
+  // 仅时间动作走一遍
+  const plankIntent = asConfirm(
+    await prepareWrite('log_workout', { date: pwLogDay, exercises: [{ exercise: '平板支撑', sets: [{ durationSec: 60 }, { durationSec: 45 }] }] }),
+  );
+  eq('仅时间动作按秒上卡', cardRow(plankIntent.rows, '平板支撑')?.value, '60 秒、45 秒');
+  await plankIntent.apply();
+  const plankBack = (await getWorkoutLogInRange(new Date(2026, 9, 8).getTime(), new Date(2026, 9, 9).getTime()))
+    .flatMap((s) => s.exercises)
+    .find((e) => e.name === '平板支撑')?.sets ?? [];
+  eq('秒数原样读回', plankBack.map((s) => s.durationSec).join(','), '60,45');
+
+  await discardSession(liveLog2.id);
+
+  // —— upsert_body_metric ——
+  const bodyDay = '2026-10-07';
+  await upsertBodyMetric(bodyDay, { weightKg: 70, bodyFatPct: 15 });
+  const bodyCount = (await listBodyMetrics()).length;
+  const futBody = asPlain(await prepareWrite('upsert_body_metric', { date: '2099-01-01', weightKg: 70 }));
+  check('未来的身体数据不弹卡', !futBody.ok);
+  const nothingBody = asPlain(await prepareWrite('upsert_body_metric', { date: bodyDay }));
+  check('一项都没给时不弹卡', !nothingBody.ok);
+  const fatBody = asPlain(await prepareWrite('upsert_body_metric', { date: bodyDay, weightKg: 500 }));
+  check('体重越界时把范围说出来', !fatBody.ok && String(fatBody.body['error']).includes('400'));
+
+  const bmIntent = asConfirm(await prepareWrite('upsert_body_metric', { date: bodyDay, weightKg: 70.8 }));
+  eq('卡上显示旧值', cardRow(bmIntent.rows, '体重')?.from, '70 kg');
+  eq('卡上显示新值', cardRow(bmIntent.rows, '体重')?.value, '70.8 kg');
+  check('卡上说明这一天原本就有一条', (bmIntent.warning ?? '').includes('已经有一条'), bmIntent.warning);
+  eq('没提到的体脂也被明说保持原值', bmIntent.note ?? '', '保持原值：体脂率 15%');
+  await bmIntent.apply();
+  const bmAfter = await getBodyMetricByDate(bodyDay);
+  eq('体重改了', bmAfter?.weightKg, 70.8);
+  // 静默丢数据的那条路径：patch 里显式带 bodyFatPct: undefined 会把已有的抹掉
+  eq('没提到的体脂一个数都没丢', bmAfter?.bodyFatPct, 15);
+  eq('一天仍然只有一条', (await listBodyMetrics()).length, bodyCount);
+
+  const noteIntent = asConfirm(await prepareWrite('upsert_body_metric', { date: bodyDay, note: '早上空腹' }));
+  await noteIntent.apply();
+  const bmNote = await getBodyMetricByDate(bodyDay);
+  eq('只给备注时体重也保住', bmNote?.weightKg, 70.8);
+  eq('只给备注时体脂也保住', bmNote?.bodyFatPct, 15);
+  eq('备注写上了', bmNote?.note, '早上空腹');
+
+  // —— upsert_measure ——
+  const bpId = seedId('bp');
+  const mvDay = '2026-10-07';
+  await upsertMeasure(mvDay, bpId, { systolic: 120, diastolic: 80 });
+  const mvCount = (await listMeasures()).length;
+  const noMetric = asPlain(await prepareWrite('upsert_measure', { date: mvDay, values: [{ component: '收缩压', value: 118 }] }));
+  check('没给指标名时不弹卡', !noMetric.ok);
+  const unknownMetric = asPlain(
+    await prepareWrite('upsert_measure', { date: mvDay, metric: '并不存在的指标', values: [{ component: 'x', value: 1 }] }),
+  );
+  check('指标不存在时不新建指标，让用户去指标页加', !unknownMetric.ok && String(unknownMetric.body['error']).includes('先'));
+  const unknownComp = asPlain(
+    await prepareWrite('upsert_measure', { date: mvDay, metric: '血压', values: [{ component: '心率', value: 60 }] }),
+  );
+  check('分项对不上时把合法分项列出来', !unknownComp.ok && JSON.stringify(unknownComp.body).includes('systolic'));
+  const dupComp = asPlain(
+    await prepareWrite('upsert_measure', { date: mvDay, metric: '血压', values: [{ component: '收缩压', value: 118 }, { component: 'systolic', value: 119 }] }),
+  );
+  check('同一个分项给了两次时拒绝（说不清要哪个）', !dupComp.ok);
+  const wipeAll = asPlain(
+    await prepareWrite('upsert_measure', { date: mvDay, metric: '血压', values: [{ component: '收缩压', value: null }, { component: '舒张压', value: null }] }),
+  );
+  check('合并结果为空时拒绝 —— 那条路在 repo 里是软删除', !wipeAll.ok);
+
+  const bpIntent = asConfirm(
+    await prepareWrite('upsert_measure', { date: mvDay, metric: '血压', values: [{ component: '收缩压', value: 118 }] }),
+  );
+  eq('改的那项显示旧→新', `${cardRow(bpIntent.rows, '收缩压')?.from}→${cardRow(bpIntent.rows, '收缩压')?.value}`, '120mmHg→118mmHg');
+  eq('没改的那项也列出来', cardRow(bpIntent.rows, '舒张压')?.value, '80mmHg');
+  eq('弹卡这一刻还没写', (await listMeasures()).length, mvCount);
+  await bpIntent.apply();
+  const bpAfter = (await listMeasuresByType(bpId)).find((m) => m.date === mvDay);
+  eq('改的那项写进去了', bpAfter?.values['systolic'], 118);
+  eq('没提到的分项保持原值', bpAfter?.values['diastolic'], 80);
+  eq('一天仍然只有一条', (await listMeasuresByType(bpId)).length, 1);
+
+  // 单值指标：模型在 get_measurements 里只见过 label，分项名会写「value」
+  const waistIntent = asConfirm(
+    await prepareWrite('upsert_measure', { date: mvDay, metric: '腰围', values: [{ component: 'value', value: 82.5 }] }),
+  );
+  eq('单值指标认 value 这个说法', cardRow(waistIntent.rows, '腰围')?.value, '82.5cm');
+  await waistIntent.apply();
+  const waistAfter = await listMeasuresByType(seedId('waist'));
+  eq('腰围落库', waistAfter.find((m) => m.date === mvDay)?.values['value'], 82.5);
+
+  const waistNull = asPlain(
+    await prepareWrite('upsert_measure', { date: mvDay, metric: '腰围', values: [{ component: 'value', value: null }] }),
+  );
+  check('把唯一一个分项清空也拦下', !waistNull.ok);
+
+  // —— create_goal ——
+  const goalCount = (await listGoals(true)).length;
+  const badDir = asPlain(
+    await prepareWrite('create_goal', { title: '体重目标', metric: 'weight', startValue: 80, targetValue: 70, direction: 'increase', targetDate: '2099-01-01' }),
+  );
+  check('方向与两个值矛盾时不弹卡（多半是填反了）', !badDir.ok && String(badDir.body['error']).includes('increase'));
+  const noExMetric = asPlain(
+    await prepareWrite('create_goal', { title: '卧推目标', metric: 'exercise_1rm', startValue: 100, targetValue: 120, targetDate: '2099-01-01' }),
+  );
+  check('动作类指标缺动作时拒绝', !noExMetric.ok && String(noExMetric.body['error']).includes('exercise'));
+  const exOnWeight = asPlain(
+    await prepareWrite('create_goal', { title: '体重目标', metric: 'weight', exercise: '杠铃深蹲', startValue: 80, targetValue: 70, targetDate: '2099-01-01' }),
+  );
+  check('非动作类指标带 exercise 时拒绝', !exOnWeight.ok);
+  const backDate = asPlain(
+    await prepareWrite('create_goal', { title: '体重目标', metric: 'weight', startValue: 80, targetValue: 70, startDate: '2026-12-01', targetDate: '2026-11-01' }),
+  );
+  check('目标日期早于开始日期时拒绝', !backDate.ok && String(backDate.body['error']).includes('早于'));
+  const pastDate = asPlain(
+    await prepareWrite('create_goal', { title: '体重目标', metric: 'weight', startValue: 80, targetValue: 70, targetDate: '2020-01-01' }),
+  );
+  check('目标日期已经过去时拒绝', !pastDate.ok && String(pastDate.body['error']).includes('已经过去'));
+  const badMetric = asPlain(
+    await prepareWrite('create_goal', { title: '体重目标', metric: 'deleted', startValue: 80, targetValue: 70, targetDate: '2099-01-01' }),
+  );
+  check('乱填 goal metric 时把可选值列出来', !badMetric.ok && String(badMetric.body['error']).includes('body_fat'));
+  eq('一串 reject 之后目标一行没变', (await listGoals(true)).length, goalCount);
+
+  const goalIntent = asConfirm(
+    await prepareWrite('create_goal', {
+      title: '体重降到 70',
+      metric: 'weight',
+      startValue: 72,
+      targetValue: 70,
+      targetDate: '2099-01-01',
+    }),
+  );
+  eq('方向没给时按两个值推', cardRow(goalIntent.rows, '方向')?.value, '往下');
+  eq('开始日期没给时默认今天', cardRow(goalIntent.rows, '起止')?.value?.startsWith(todayStr()), true);
+  const wroteGoal = await goalIntent.apply();
+  const createdGoal = await getGoal(String(wroteGoal.payload['id']));
+  eq('目标落库了', createdGoal?.title, '体重降到 70');
+  eq('状态是进行中', createdGoal?.status, 'active');
+  eq('开始日期就是今天', createdGoal?.startDate, todayStr());
+  eq('方向落库', createdGoal?.direction, 'decrease');
+
+  // 起点值省略时按库里已有的记录推算，而不是让模型猜
+  const derivedGoal = asConfirm(
+    await prepareWrite('create_goal', { title: '卧推上 120', metric: 'exercise_1rm', exercise: '杠铃卧推', targetValue: 120, targetDate: '2099-01-01' }),
+  );
+  const derivedRow = cardRow(derivedGoal.rows, '起点')?.value ?? '';
+  check('起点值标明了是推算出来的', derivedRow.includes('按当前记录推算'), derivedRow);
+  const benchRecord = computeRecord(await getExerciseHistory(exNow.find((e) => e.id === seedId('bench'))!.id));
+  eq('推算出来的起点与「进步」页的口径一致', derivedRow.startsWith(String(Math.round(benchRecord.bestE1RM * 10) / 10)), true);
+
+  // —— update_goal_status ——
+  const goalId = createdGoal!.id;
+  const noGoal = asPlain(await prepareWrite('update_goal_status', { goal: '并不存在的目标', status: 'achieved' }));
+  check('目标找不到时不弹卡', !noGoal.ok);
+  const badStatus = asPlain(await prepareWrite('update_goal_status', { goal: goalId, status: 'deleted' }));
+  check('状态只能是那三个（没有 deleted）', !badStatus.ok && String(badStatus.body['error']).includes('abandoned'));
+  const sameStatus = asPlain(await prepareWrite('update_goal_status', { goal: goalId, status: 'active' }));
+  check('已经是这个状态时不弹卡，也不报错', sameStatus.ok && String(sameStatus.body['note']).includes('没有改动'));
+
+  const statusIntent = asConfirm(await prepareWrite('update_goal_status', { goal: '体重降到 70', status: 'achieved' }));
+  eq('状态显示旧→新', `${cardRow(statusIntent.rows, '状态')?.from}→${cardRow(statusIntent.rows, '状态')?.value}`, '进行中→已达成');
+  await statusIntent.apply();
+  const goalAfter = (await getGoal(goalId))!;
+  eq('状态改了', goalAfter.status, 'achieved');
+  eq('只改了状态：目标值没动', goalAfter.targetValue, 70);
+  eq('只改了状态：日期没动', goalAfter.targetDate, '2099-01-01');
+  eq('只改了状态：标题没动', goalAfter.title, '体重降到 70');
+
+  // 歧义标题不猜
+  await createGoal({
+    title: '同名目标', metric: 'weight', exerciseId: null,
+    startValue: 70, targetValue: 68, startDate: '2026-10-01', targetDate: '2099-01-01',
+    direction: 'decrease', status: 'active',
+  });
+  await createGoal({
+    title: '同名目标', metric: 'body_fat', exerciseId: null,
+    startValue: 18, targetValue: 15, startDate: '2026-10-01', targetDate: '2099-01-01',
+    direction: 'decrease', status: 'active',
+  });
+  const ambGoal = asPlain(await prepareWrite('update_goal_status', { goal: '同名目标', status: 'abandoned' }));
+  check('同名目标不猜，把候选交回去', !ambGoal.ok && (ambGoal.body['candidates'] as unknown[])?.length === 2);
+
+  // —— 工具结果里不能出现模型配置 ——
+  const writeJson = [wroteEx.payload, wroteUpd.payload, wroteLog.payload, wroteGoal.payload]
+    .map((p) => JSON.stringify(p))
+    .join('\n');
+  check('写工具的结果里也没有 API Key', !writeJson.includes(secret) && !writeJson.includes('sk-'));
+  check('写工具的结果里也没有模型配置字段', !/apikey|baseurl|provider/i.test(writeJson));
+
+  // —— 提示词里的四条写规则 ——
+  const prompt = buildSystemPrompt();
+  check('提示词说了每次写都要用户点确认', prompt.includes('确认卡'));
+  check('提示词说了不能说「已经加好了」', prompt.includes('等你确认'));
+  check('提示词说了用户拒绝后不要重试', prompt.includes('不要重试同一个写'));
+  check('提示词说了没有删除能力', prompt.includes('没有删除能力'));
+  check('提示词仍然保留原有的防编造与就医两条', prompt.includes('不要编造') && prompt.includes('就医'));
+  // 这几条是既有断言依赖的字面，写规则不能把它们挤掉
+  check('提示词仍然叫模型先调工具查精确数字', prompt.includes('都必须先调工具查'));
+
+  // —— resolveGoal 纯函数 ——
+  const goalPool: Goal[] = [
+    {
+      id: 'g1', title: '卧推上 120', metric: 'exercise_1rm', exerciseId: null,
+      startValue: 100, targetValue: 120, startDate: '2026-01-01', targetDate: '2026-12-01',
+      direction: 'increase', status: 'active', createdAt: 0, updatedAt: 0, deletedAt: null,
+    },
+    {
+      id: 'g2', title: '减到 70', metric: 'weight', exerciseId: null,
+      startValue: 80, targetValue: 70, startDate: '2026-01-01', targetDate: '2026-12-01',
+      direction: 'decrease', status: 'active', createdAt: 0, updatedAt: 0, deletedAt: null,
+    },
+  ];
+  eq('目标 id 直接命中', resolveGoal('g1', goalPool).ok && (resolveGoal('g1', goalPool) as { goal: Goal }).goal.id, 'g1');
+  eq('目标标题精确命中', resolveGoal('减到 70', goalPool).ok && (resolveGoal('减到 70', goalPool) as { goal: Goal }).goal.id, 'g2');
+  eq('目标标题子串命中', resolveGoal('卧推', goalPool).ok && (resolveGoal('卧推', goalPool) as { goal: Goal }).goal.id, 'g1');
+  check('目标名对不上时不猜', !resolveGoal('并不存在的目标', goalPool).ok);
+  check('同名目标不猜，回候选', !resolveGoal('减', [...goalPool, { ...goalPool[1]!, id: 'g3', title: '减脂' }]).ok);
 
   await db.delete();
 

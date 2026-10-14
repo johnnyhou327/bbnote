@@ -9,22 +9,150 @@ import {
   updateSettings,
 } from '../db/repo';
 import { LLM_PROTOCOL_LABEL, type AIMessage, type ID } from '../db/types';
-import { useAIChat } from '../hooks/useAIChat';
+import {
+  useAIChat,
+  type AIConfirmState,
+  type AIToolActivity,
+  type ConfirmDecision,
+} from '../hooks/useAIChat';
 import { useAIProviders, useAIThread, useAIThreads, useSettings } from '../hooks/useData';
 import { formatAIContext } from '../lib/aiContext';
 import { humanDay } from '../lib/date';
 import { useNav } from '../nav';
 
 /**
- * 空会话页的三个引子。第一句是用户最想问的，也是最能验证「摘要真的带上了」的。
+ * 空会话页的四个引子。前两句吃摘要，后两句必须去查库 ——
+ * 用户点一下就看到了「它会自己翻记录」这件事，不用先读完一段说明。
  *
- * 引子里的时间窗要和实际发出去的数据对得上：附带的周训练量最多 8 周、体重趋势
- * 28 天，问「最近三个月」就等于让模型去编它看不到的那五周
+ * （这里原本有条约束：引子的时间窗要和附带的摘要对得上，问超过八周的就是
+ * 让模型编。工具补上之后这条约束没有了，任意日期都查得到。）
  */
-const SUGGESTIONS = ['我最近八周进步了吗？', '这周还能加量吗？', '帮我看下体重趋势怎么样'];
+const SUGGESTIONS = [
+  '我最近八周进步了吗？',
+  '这周还能加量吗？',
+  '帮我看下体重趋势怎么样',
+  '我硬拉的最好成绩是多少？',
+  // 这条是「它还能改数据」的入口。每条确认卡都会把要写的东西列清楚，
+  // 用户点一次就知道了：原来它可以替我记，但得我点头
+  '帮我把保加利亚分腿蹲加进动作库',
+];
 
 /** 粘在底部时算「用户还在看最新内容」的距离阈值 */
 const STICK_PX = 80;
+
+/** 落库的记录与内存里的活动行只差一个 'running'，这行小字用不到别的字段 */
+type ToolLineItem = Pick<AIToolActivity, 'name' | 'label' | 'status'>;
+
+/**
+ * 一条回答查了哪些数据 —— 让用户看得见「它刚才去翻了库」，
+ * 而不是凭空说出一个数字。
+ *
+ * 只渲染 `label`：落库记录里的 `resultPreview` 是原始 JSON 的截断，
+ * 那是给模型看的，摆到界面上只会是一串带花括号的噪音。失败的行标红，
+ * 具体原因模型会在回答里讲 —— 它收到的是同一句话。
+ */
+function ToolLines({ items }: { items: ToolLineItem[] }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="chat__tools">
+      {items.map((t, i) => (
+        <div
+          className={`chat__tool${
+            t.status === 'error'
+              ? ' chat__tool--bad'
+              : t.status === 'denied'
+                ? ' chat__tool--denied'
+                : ''
+          }`}
+          // 同名工具可以在一条回答里查好几次，index 是唯一稳的 key
+          key={`${t.name}-${i}`}
+        >
+          {t.label}
+          {t.status === 'running' ? '…' : ''}
+          {t.status === 'denied' ? '（已取消）' : ''}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * 写入确认卡。
+ *
+ * 用它而不是 `ConfirmSheet`：那个组件的 `onConfirm` 是同步的、而且无条件
+ * 立刻 `onClose()` —— 撑不住「正在写入…」这个中间态，更撑不住失败之后
+ * 把卡留在屏幕上显示原因。
+ *
+ * 正文逐行渲染 `intent.rows`：有 `from` 的写成「旧 → 新」。补录训练时
+ * 每一组都是独立一行 —— 这正是本轮要防的那件事（把几组压成一行）。
+ */
+function AIConfirmCard({
+  state,
+  onDecision,
+}: {
+  state: AIConfirmState;
+  onDecision: (d: ConfirmDecision) => void;
+}) {
+  const { intent, phase } = state;
+  const busy = phase === 'writing';
+  const failed = phase === 'failed';
+
+  return (
+    <Sheet
+      title={intent.title}
+      // 写入中不让点背板收起来：那一刻闭包正在跑，界面收掉会让人以为已经结束了
+      onClose={busy ? () => {} : () => onDecision('cancel')}
+      hideClose
+      footer={
+        failed ? (
+          <button className="btn btn--block" onClick={() => onDecision('cancel')}>
+            关闭
+          </button>
+        ) : (
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn btn--block" disabled={busy} onClick={() => onDecision('cancel')}>
+              取消
+            </button>
+            <button
+              className="btn btn--primary btn--block"
+              disabled={busy}
+              onClick={() => onDecision('confirm')}
+            >
+              {busy ? '正在写入…' : '确认写入'}
+            </button>
+          </div>
+        )
+      }
+    >
+      <div className="chat__confirm">
+        {intent.rows.map((r, i) => (
+          <div className="chat__confirm-row" key={`${r.label}-${i}`}>
+            <span className="chat__confirm-label">{r.label}</span>
+            <span className="chat__confirm-value">
+              {r.from !== undefined && (
+                <>
+                  <span className="chat__confirm-from">{r.from}</span>
+                  <span className="chat__confirm-arrow">→</span>
+                </>
+              )}
+              {r.value}
+            </span>
+          </div>
+        ))}
+        {intent.warning !== undefined && (
+          <div className="chat__confirm-warn">{intent.warning}</div>
+        )}
+        {failed ? (
+          <div className="chat__confirm-err">没能写入：{state.error}</div>
+        ) : (
+          <div className="chat__confirm-note">
+            {intent.note ?? '确认后才会写入这台设备。没有点确认之前，数据库不会有任何变化。'}
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
 
 // ─────────────────────────────────────────────────────────
 // 会话列表（标签根）
@@ -93,7 +221,7 @@ export function AIThreadsScreen() {
           <Empty
             icon="chat"
             title="开始聊点什么"
-            body={`每次提问都会自动带上最近 8 周的训练与身体数据，发给「${active.label}」。可以从下面这些问起。`}
+            body={`每次提问都会自动带上最近 8 周的训练与身体数据，发给「${active.label}」；需要更早、更细的记录时它会自己去查。它也能帮你往动作库里加动作、补录训练和身体数据、建目标 —— 这类改动会先给你看一张确认卡，你点了确认才写入。可以从下面这些问起。`}
             action={
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {SUGGESTIONS.map((q) => (
@@ -273,6 +401,9 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
         {messages.map((m) => (
           <div className={`chat__msg chat__msg--${m.role}`} key={m.id}>
             {m.content !== '' && <div className="chat__bubble">{m.content}</div>}
+            {/* 重开 app 后活动行从消息自己身上读回来 —— 那段工具返回没落库，
+                所以这里只能显示「查了什么」，不能显示「查到了什么」 */}
+            {m.role === 'assistant' && <ToolLines items={m.toolCalls ?? []} />}
             {m.role === 'assistant' && m.finish !== 'ok' && (
               <div className="chat__meta">
                 <span>{m.errorText ?? (m.finish === 'stopped' ? '已停止' : '出错了')}</span>
@@ -295,19 +426,25 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
         {chat.streaming && (
           <div className="chat__msg chat__msg--assistant">
             {chat.partial === '' ? (
-              <div className="chat__bubble chat__bubble--muted">正在思考…</div>
+              // 已经在查数据时不再说「正在思考」：下面那行说得更具体
+              chat.tools.length === 0 ? (
+                <div className="chat__bubble chat__bubble--muted">正在思考…</div>
+              ) : null
             ) : (
               <div className="chat__bubble">
                 {chat.partial}
                 <span className="chat__caret" />
               </div>
             )}
+            <ToolLines items={chat.tools} />
           </div>
         )}
 
         {messages.length === 0 && !chat.streaming && (
           <div className="chat__intro">
-            会自动带上最近 8 周的训练与身体数据。问什么都可以，比如「我最近八周进步了吗」。
+            会自动带上最近 8 周的训练与身体数据；要精确到某一组、某一天时，它会自己去查完整记录。
+            也能让它补录或新增 —— 那种改动会先弹一张确认卡，你点了确认才写入。
+            问什么都可以，比如「我 10-13 硬拉做了哪几组」。
           </div>
         )}
       </div>
@@ -327,6 +464,9 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           </div>
         </div>
       )}
+
+      {/* 降级提示。不落库，所以只在刚发生的那一轮显示 —— 下次提问会重新得出同样的结论 */}
+      {chat.notice !== null && <div className="chat__hint">{chat.notice}</div>}
 
       {orphan && active !== undefined && (
         <div className="chat__hint">
@@ -370,7 +510,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           title="这是本应用第一次联网"
           message={`接下来会把最近 8 周的训练、身体指标和体重记录发送到「${
             active?.label ?? '未配置'
-          }」，用于生成回复。AI 建议仅供参考，不能替代医生或教练，身体不适请就医。`}
+          }」，用于生成回复。回答需要更精确的数据时，它还会自己去查这台设备上的训练与身体记录 —— 范围是任意日期，读不到模型配置和 API Key。它也会**提议**改动（比如往动作库里加一个动作、补录一次训练）：这类改动每次都会先给你看一张确认卡，你点了确认才会写入，取消就什么都不写。AI 建议仅供参考，不能替代医生或教练，身体不适请就医。`}
           confirmLabel="同意并发送"
           onConfirm={() => {
             const t = pending;
@@ -392,6 +532,12 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
               </>
             ) : null}
             下面是每次提问时附带的用户数据摘要。它不落库，每轮重新生成，所以数字永远是最新的。
+            <br />
+            摘要只是概览（每场训练每个动作只留了最重的一组）。需要精确数字时，它用工具去查本机库里的
+            逐组记录、完整历史、身体指标与目标 —— 任意日期都可以查，但拿不到模型配置和 API Key。
+            <br />
+            它也能改动作库、补录训练与身体数据、建目标。每次改动都会先弹一张确认卡列出要写什么，
+            你点确认才写入；取消就什么都不写。它没有删除能力，动作只能归档。
           </div>
           <div className="chat__ctx">{ctx ?? '正在整理…'}</div>
         </Sheet>
@@ -426,6 +572,11 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
             />
           </div>
         </Sheet>
+      )}
+
+      {/* 待确认的写入。出现它的时候库里的数据**一个字节都还没变** */}
+      {chat.confirm !== null && (
+        <AIConfirmCard state={chat.confirm} onDecision={chat.resolveConfirm} />
       )}
 
       {confirmDelete && thread && (
