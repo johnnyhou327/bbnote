@@ -21,12 +21,14 @@ import {
   type MuscleGroup,
 } from '../db/types';
 import {
+  appendToSession,
   createExercise,
   createGoal,
   getAIContextSnapshot,
   getBodyMetricByDate,
   getExerciseHistory,
   getGoal,
+  getSession,
   getTrainingStatsInRange,
   getWorkoutLogInRange,
   listBodyMetrics,
@@ -36,6 +38,8 @@ import {
   listMeasures,
   listMeasuresByType,
   listSessions,
+  listSetsBySession,
+  listWorkoutExercises,
   logWorkout,
   type LogWorkoutSetInput,
   updateExercise,
@@ -44,8 +48,9 @@ import {
   upsertMeasure,
 } from '../db/repo';
 import { computeRecord, goalAchieved, roundTo, weightTrend } from './calc';
-import { addDays, fromDateStr, toDateStr, todayStr } from './date';
+import { addDays, formatTime, fromDateStr, toDateStr, todayStr } from './date';
 import type { ToolDef } from './llm';
+import { buildSessionLabels, realStartTime, type SessionLabel } from './sessionLabel';
 
 /**
  * AI 助手能调用的工具 —— 只读。
@@ -57,7 +62,8 @@ import type { ToolDef } from './llm';
  * 而 `db.aiProviders` **一行都不许碰**：API Key、baseUrl、模型名绝不进工具结果，
  * 也不进任何发给模型的内容。要加新工具时先问一句「它读的表里有没有 aiProviders」。
  *
- * 写操作一律不做。将来要加，必须先有「每次写都在聊天里弹确认卡」那一层。
+ * 写工具在下面的 `AI_WRITE_TOOLS` 里，它们只能经 `prepareWrite` 交出一个 `apply`
+ * 闭包（调用方在用户点过确认之后才调），从 `runTool` 走不到。边界是**只增不改不删**。
  *
  * ## 为什么要有工具，而不是把数据都塞进摘要
  *
@@ -123,7 +129,8 @@ export const AI_READ_TOOLS: ToolDef[] = [
   {
     name: 'get_workouts',
     description:
-      '查某段时间里的训练记录，**逐组**返回每一组的重量、次数、RIR、是否热身。用户问「某天/某段时间做了哪几组」「那天怎么练的」「深蹲做了几组」时必须用这个，不要用摘要里的数字 —— 摘要每个动作只给了最重的那一组。',
+      '查某段时间里的训练记录，**逐组**返回每一组的重量、次数、RIR、是否热身。用户问「某天/某段时间做了哪几组」「那天怎么练的」「深蹲做了几组」时必须用这个，不要用摘要里的数字 —— 摘要每个动作只给了最重的那一组。' +
+      '返回里每次训练都带 `sessionId` 和 `which`（当天第几次，1 起）：**一天可能练两次**，用户说的「那天第二次」就是 `which: 2`。要把数据加进某次已有训练时，先用这个查清楚是哪一次。',
     parameters: {
       type: 'object',
       properties: {
@@ -213,11 +220,46 @@ export const AI_READ_TOOLS: ToolDef[] = [
 const WRITE_PREFIX = '写入工具：调用后会在用户面前弹一张确认卡，用户点了确认才会真的写入。';
 
 /**
+ * 逐组数据。`log_workout` 和 `append_to_session` 收的是**同一套** ——
+ * 共用这一份 schema，免得两处各写一遍之后长歪（模型会照着参数表猜格式，
+ * 两个工具格式不一致时它会开始瞎编字段）。
+ */
+const EXERCISES_PARAM = {
+  type: 'array',
+  description: '这次练的动作，按实际顺序',
+  items: {
+    type: 'object',
+    properties: {
+      exercise: { type: 'string', description: '动作名或动作 id' },
+      sets: {
+        type: 'array',
+        description: '逐组。顺序就是实际练的顺序',
+        items: {
+          type: 'object',
+          properties: {
+            weightKg: { type: 'number', description: '重量（kg）。自重动作为 0' },
+            reps: { type: 'number', description: '次数。计时类动作用 durationSec 代替' },
+            durationSec: { type: 'number', description: '持续秒数。计时类动作必填' },
+            rir: { type: 'number', description: '还剩几次力竭，0 表示力竭' },
+            isWarmup: { type: 'boolean', description: '是不是热身组' },
+          },
+        },
+      },
+    },
+    required: ['exercise', 'sets'],
+  },
+};
+
+/**
  * 写工具表。**这张表里的每一个都必须走确认卡**，一行都不许从 `runTool` 直接执行
  * （`runTool` 里有专门的防御分支）。
  *
- * 刻意没有的东西：任何 delete / remove / 清空类工具，以及改历史组的 set 工具。
- * 动作只归档，历史记录一条都不动。
+ * 边界是**只增不改不删**：往库里加新行的工具（`create_exercise`、`log_workout`、
+ * `append_to_session`、`upsert_*`、`create_goal`）和改非历史性字段的工具
+ * （动作的元数据、目标的状态）都在，而**没有任何 delete / remove / 清空类工具，
+ * 也没有改或删历史组的工具** —— 训练记录只会越来越长，已有的组一行都不动。
+ * `append_to_session` 是这条边界上新开的一个口子：它只能往已有训练里**加行**，
+ * 连会话自己的标题、备注、起止时间都改不了（参数表里根本没有这些字段）。
  */
 export const AI_WRITE_TOOLS: ToolDef[] = [
   {
@@ -272,40 +314,36 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
   },
   {
     name: 'log_workout',
-    description: `${WRITE_PREFIX}补录一次已经练完的训练，可以指定过去的日期。**每一组都要逐组给出来**：用户说「昨天硬拉 100 做了 5 次、120 做了 3 次」就写两组，不要压成一组。用户没说的重量次数必须先问，不要替他编。动作名不确定时先调 search_exercises。`,
+    description: `${WRITE_PREFIX}补录一次**新的**训练，可以指定过去的日期。**每一组都要逐组给出来**：用户说「昨天硬拉 100 做了 5 次、120 做了 3 次」就写两组，不要压成一组。用户没说的重量次数必须先问，不要替他编。动作名不确定时先调 search_exercises。**要把数据并进某一次已经存在的训练（补录漏记的几组），改用 append_to_session** —— 用这个工具会凭空多出一次训练。`,
     parameters: {
       type: 'object',
       properties: {
         date: { type: 'string', description: `这次训练是哪一天。${DATE_DESC}。不能是将来` },
         title: { type: 'string', description: '这次训练的名字，例如「拉日」' },
         notes: { type: 'string', description: '训练备注' },
-        exercises: {
-          type: 'array',
-          description: '这次练的动作，按实际顺序',
-          items: {
-            type: 'object',
-            properties: {
-              exercise: { type: 'string', description: '动作名或动作 id' },
-              sets: {
-                type: 'array',
-                description: '逐组。顺序就是实际练的顺序',
-                items: {
-                  type: 'object',
-                  properties: {
-                    weightKg: { type: 'number', description: '重量（kg）。自重动作为 0' },
-                    reps: { type: 'number', description: '次数。计时类动作用 durationSec 代替' },
-                    durationSec: { type: 'number', description: '持续秒数。计时类动作必填' },
-                    rir: { type: 'number', description: '还剩几次力竭，0 表示力竭' },
-                    isWarmup: { type: 'boolean', description: '是不是热身组' },
-                  },
-                },
-              },
-            },
-            required: ['exercise', 'sets'],
-          },
-        },
+        exercises: EXERCISES_PARAM,
       },
       required: ['date', 'exercises'],
+    },
+  },
+  {
+    name: 'append_to_session',
+    description: `${WRITE_PREFIX}把动作和组**追加到某一次已经存在的训练里**，不新建训练。用户说「补录到某天那次训练里」「那天第二次再加一组」「漏记的几组并进去」时用这个。先用 get_workouts 看清那天有哪几次训练（返回里每次都有 which），再指名道姓：一天可能练两次，不指清楚就会加到另一次上。这个工具**只加行**：不会改那次训练的标题、备注、起止时间，也不会动任何已有的组。只是补录一次还没记过的完整训练时，用 log_workout。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        session: {
+          type: 'string',
+          description: `加到哪一次训练。填 get_workouts 返回的 sessionId，或者那次训练的日期（${DATE_DESC}）`,
+        },
+        which: {
+          type: 'number',
+          description:
+            '当 session 填的是日期、而那天有两次以上训练时必填：1 = 当天最早的那次。填了 sessionId 时不用给',
+        },
+        exercises: EXERCISES_PARAM,
+      },
+      required: ['session', 'exercises'],
     },
   },
   {
@@ -686,6 +724,9 @@ async function toolGetWorkouts(args: Args): Promise<ToolOutcome> {
   const log = await getWorkoutLogInRange(w.from.getTime(), w.to.getTime(), exercise?.id);
   const shown = log.slice(0, MAX_SESSIONS);
 
+  // 标签必须从**完整**的会话表算，不能用 log（见 sessionLabel 的注释）
+  const labels = buildSessionLabels(await listSessions());
+
   return {
     payload: {
       from: w.fromStr,
@@ -699,25 +740,37 @@ async function toolGetWorkouts(args: Args): Promise<ToolOutcome> {
         0,
       ),
       ...(log.length > shown.length ? { omittedSessions: log.length - shown.length } : {}),
-      sessions: shown.map((s) => ({
-        date: s.date,
-        title: s.title,
-        // 逐组。**不要在这里做任何「取代表」的合并** —— 见文件头
-        exercises: s.exercises.map((e) => ({
-          id: e.exerciseId,
-          name: e.name,
-          sets: e.sets
-            .filter((x) => includeWarmup || !x.isWarmup)
-            .map((x) => ({
-              no: x.setIndex,
-              weightKg: x.weightKg,
-              reps: x.reps,
-              rir: x.rir,
-              isWarmup: x.isWarmup,
-              ...(x.durationSec !== null ? { durationSec: x.durationSec } : {}),
-            })),
-        })),
-      })),
+      sessions: shown.map((s) => {
+        const l = labels.get(s.sessionId);
+        const at = realStartTime(s);
+        return {
+          // sessionId 是这里最要紧的一个字段：没有它模型**没有任何办法**指认
+          // 某一次训练，「往 9-26 第二次训练里加一组」这种要求就只能靠新建一次
+          // 来交差（2026-10-14 真机上就是这么失败的）。append_to_session 靠它定位
+          sessionId: s.sessionId,
+          date: s.date,
+          // 当天第几次，1 起。用户嘴里说的「第二次」就是它
+          which: l?.which ?? 1,
+          label: l?.label ?? (s.title || '训练'),
+          ...(at !== null ? { startTime: formatTime(at) } : {}),
+          title: s.title,
+          // 逐组。**不要在这里做任何「取代表」的合并** —— 见文件头
+          exercises: s.exercises.map((e) => ({
+            id: e.exerciseId,
+            name: e.name,
+            sets: e.sets
+              .filter((x) => includeWarmup || !x.isWarmup)
+              .map((x) => ({
+                no: x.setIndex,
+                weightKg: x.weightKg,
+                reps: x.reps,
+                rir: x.rir,
+                isWarmup: x.isWarmup,
+                ...(x.durationSec !== null ? { durationSec: x.durationSec } : {}),
+              })),
+          })),
+        };
+      }),
     },
     label: `${exercise ? exercise.name : '训练'} ${rangeLabel(w)}`,
   };
@@ -1456,52 +1509,61 @@ async function getExerciseById(id: ID): Promise<Exercise | undefined> {
 
 const LOG_WORKOUT_FIELDS = ['date', 'title', 'notes', 'exercises'];
 
-async function planLogWorkout(args: Args): Promise<PrepareResult> {
-  const NAME = 'log_workout';
-  const LABEL = '补录训练';
-  const d = readDateOrError(args, 'date');
-  if (typeof d === 'string') return plain(NAME, LABEL, { error: d });
-  const fut = futureError(d, '训练的日期');
-  if (fut !== null) return plain(NAME, LABEL, { error: fut });
-  const date = toDateStr(d);
+interface PlannedExercise {
+  exercise: Exercise;
+  sets: LogWorkoutSetInput[];
+  texts: string[];
+}
 
-  const rawExercises = args['exercises'];
-  if (!Array.isArray(rawExercises) || rawExercises.length === 0) {
-    return plain(NAME, LABEL, { error: '必须给 exercises，至少一个动作' });
+/**
+ * 读 `exercises` 参数、逐组按动作的记录方式校验。`log_workout` 和
+ * `append_to_session` 走**同一段**代码 —— 两处各写一遍迟早会校验出两个结果，
+ * 而「同一个动作在一个工具里允许、在另一个里被拒」是最难查的那种不一致。
+ *
+ * 返回一条**已经 reject 好**的 `PrepareResult`（参数不合法，直接交给模型改），
+ * 或者解析结果本身。
+ */
+async function readExercisePayload(
+  name: string,
+  label: string,
+  raw: unknown,
+): Promise<PrepareResult | { planned: PlannedExercise[]; total: number }> {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return plain(name, label, { error: '必须给 exercises，至少一个动作' });
   }
-  if (rawExercises.length > 20) return plain(NAME, LABEL, { error: '一次最多 20 个动作' });
+  if (raw.length > 20) return plain(name, label, { error: '一次最多 20 个动作' });
 
   const all = await listExercises(true);
-  const planned: { exercise: Exercise; sets: LogWorkoutSetInput[]; texts: string[] }[] = [];
+  const planned: PlannedExercise[] = [];
   let total = 0;
 
-  for (const raw of rawExercises) {
-    if (raw === null || typeof raw !== 'object') {
-      return plain(NAME, LABEL, { error: 'exercises 的每一项都要是一个对象：{exercise, sets}' });
+  for (const rawItem of raw) {
+    if (rawItem === null || typeof rawItem !== 'object') {
+      return plain(name, label, { error: 'exercises 的每一项都要是一个对象：{exercise, sets}' });
     }
-    const item = raw as Args;
+    const item = rawItem as Args;
     const q = readString(item, 'exercise');
-    if (q === null) return plain(NAME, LABEL, { error: '每个动作都要给 exercise（动作名或 id）' });
+    if (q === null) return plain(name, label, { error: '每个动作都要给 exercise（动作名或 id）' });
 
     const m = resolveExercise(q, all);
-    if (!m.ok) return matchReject(NAME, `${LABEL}：动作名对不上`, m);
+    if (!m.ok) return matchReject(name, `${label}：动作名对不上`, m);
     const ex = m.exercise;
 
     const rawSets = item['sets'];
     if (!Array.isArray(rawSets) || rawSets.length === 0) {
-      return plain(NAME, LABEL, { error: `「${ex.name}」一组都没有，sets 至少给一组` });
+      return plain(name, label, { error: `「${ex.name}」一组都没有，sets 至少给一组` });
     }
-    if (rawSets.length > 30) return plain(NAME, LABEL, { error: `「${ex.name}」最多 30 组` });
+    if (rawSets.length > 30) return plain(name, label, { error: `「${ex.name}」最多 30 组` });
 
     const sets: LogWorkoutSetInput[] = [];
     const texts: string[] = [];
     for (const [i, rs] of rawSets.entries()) {
       if (rs === null || typeof rs !== 'object') {
-        return plain(NAME, LABEL, { error: `「${ex.name}」第 ${i + 1} 组要是一个对象` });
+        return plain(name, label, { error: `「${ex.name}」第 ${i + 1} 组要是一个对象` });
       }
       const s = rs as Args;
       const v = validateSet(ex, s, i + 1);
-      if (typeof v === 'string') return plain(NAME, LABEL, { error: v });
+      if (typeof v === 'string') return plain(name, label, { error: v });
       sets.push(v.entry);
       texts.push(setText({
         weightKg: v.entry.weightKg,
@@ -1514,11 +1576,29 @@ async function planLogWorkout(args: Args): Promise<PrepareResult> {
     planned.push({ exercise: ex, sets, texts });
   }
 
-  if (total > 200) return plain(NAME, LABEL, { error: `一次最多 200 组，这次有 ${total} 组` });
+  if (total > 200) return plain(name, label, { error: `一次最多 200 组，这次有 ${total} 组` });
+  return { planned, total };
+}
 
-  // 那天已经练过：不拦，但要在卡上说清楚这会**多出一次**训练而不是并进去
+async function planLogWorkout(args: Args): Promise<PrepareResult> {
+  const NAME = 'log_workout';
+  const LABEL = '补录训练';
+  const d = readDateOrError(args, 'date');
+  if (typeof d === 'string') return plain(NAME, LABEL, { error: d });
+  const fut = futureError(d, '训练的日期');
+  if (fut !== null) return plain(NAME, LABEL, { error: fut });
+  const date = toDateStr(d);
+
+  // 逐组校验和 append_to_session 共用（见 readExercisePayload）
+  const parsed = await readExercisePayload(NAME, LABEL, args['exercises']);
+  // PrepareResult 一定带 kind，成功的那份不带 —— 这是两者的判别式
+  if ('kind' in parsed) return parsed;
+  const { planned, total } = parsed;
+
+  // 那天已经练过：不拦，但要在卡上说清楚这会**多出一次**训练而不是并进去。
+  // 按 startedAt 算哪天（同 getWorkoutLogInRange），别用 endedAt
   const sameDay = (await listSessions()).filter(
-    (s) => toDateStr(new Date(s.endedAt ?? s.startedAt)) === date,
+    (s) => toDateStr(new Date(s.startedAt)) === date,
   );
 
   const title = readString(args, 'title');
@@ -1567,6 +1647,242 @@ async function planLogWorkout(args: Args): Promise<PrepareResult> {
               sets: e.sets.map((x) => ({ no: x.setIndex, weightKg: x.weightKg, reps: x.reps })),
             })),
             note: '已经写进训练记录',
+          },
+        };
+      },
+    },
+  };
+}
+
+type SessionRow = Awaited<ReturnType<typeof listSessions>>[number];
+
+/**
+ * 把 `session`（id 或日期）+ `which` 解析成一次确定的训练。
+ *
+ * 返回一条 reject、或者解析出的那一次。**解析只做一次**：调用方把它的 id 交给
+ * `apply` 闭包，之后绝不再按 `which` 重解析 —— 卡弹出到用户点确认之间可能又新建了
+ * 一次同一天的训练，序号会漂，那就写到另一次训练上去了。卡上的标签可以过期，
+ * id 不会。
+ */
+async function resolveAppendTarget(
+  args: Args,
+  all: SessionRow[],
+  labels: Map<ID, SessionLabel>,
+): Promise<PrepareResult | { session: SessionRow }> {
+  const NAME = 'append_to_session';
+  const LABEL = '追加到已有训练';
+
+  const sessionArg = readString(args, 'session');
+  if (sessionArg === null) {
+    return plain(NAME, LABEL, {
+      error: `必须给 session：训练 id，或者那次训练的日期（${DATE_DESC}）`,
+    });
+  }
+
+  // 先按 id 精确命中。用 getSession 而不是在 all 里找：被丢弃的训练不在
+  // listSessions 里，用户在聊天里贴了它的 id 时要能说出「它已经被丢弃了」，
+  // 而不是一句含糊的「找不到」
+  const byId = await getSession(sessionArg);
+  if (byId) return { session: byId };
+
+  const d = readDate(args, 'session');
+  if (d === 'bad' || d === null) {
+    return plain(NAME, LABEL, {
+      error: `找不到这次训练：「${sessionArg}」既不是任何训练的 id，也不是一个日期（日期要 ${DATE_DESC}）。先调 get_workouts 看清那天有哪几次训练`,
+    });
+  }
+  const day = toDateStr(d);
+  const sameDay = all
+    .filter((s) => labels.get(s.id)?.day === day)
+    // 按序号升序交给模型：它读到的第一行就是「第 1 次」，不容易认错
+    .sort((a, b) => (labels.get(a.id)?.which ?? 1) - (labels.get(b.id)?.which ?? 1));
+  if (sameDay.length === 0) {
+    return plain(NAME, LABEL, {
+      error: `${day} 这天没有任何训练记录。要新建一次训练请用 log_workout`,
+    });
+  }
+  if (sameDay.length > 1) {
+    // 一天练两次时，光给日期是**指认不了的** —— 这正是 2026-10-14 真机上
+    // 模型退回「新建一次训练」的那个岔路口。把当天每一次连 which 带 id 一起
+    // 交给它，它下一轮就能指名道姓
+    const whichRaw = readNumber(args, 'which');
+    if (whichRaw === 'bad') {
+      return plain(NAME, LABEL, { error: 'which 要是一个数字（当天第几次，1 起）' });
+    }
+    if (whichRaw === null) {
+      return plain(NAME, LABEL, {
+        error: `${day} 有 ${sameDay.length} 次训练，请指定 which（1 = 当天最早的那次），或者直接用下面某个 sessionId`,
+        sameDay: await daySessionBriefs(sameDay, labels),
+      });
+    }
+    const pick = sameDay.find((s) => (labels.get(s.id)?.which ?? 1) === whichRaw);
+    if (!pick) {
+      return plain(NAME, LABEL, {
+        error: `${day} 只有 ${sameDay.length} 次训练，没有第 ${whichRaw} 次。下面就是那天的全部训练`,
+        sameDay: await daySessionBriefs(sameDay, labels),
+      });
+    }
+    return { session: pick };
+  }
+  const only = sameDay[0]!;
+  const whichRaw = readNumber(args, 'which');
+  if (whichRaw === 'bad') {
+    return plain(NAME, LABEL, { error: 'which 要是一个数字（当天第几次，1 起）' });
+  }
+  if (whichRaw !== null && whichRaw !== 1) {
+    return plain(NAME, LABEL, {
+      error: `${day} 只有 1 次训练，没有第 ${whichRaw} 次`,
+      sameDay: await daySessionBriefs(sameDay, labels),
+    });
+  }
+  return { session: only };
+}
+
+/**
+ * 某一天的训练清单，也就是 reject 时交给模型的**下一轮输入**。
+ * 带上 `which` 和 `sessionId` 两把钥匙、以及每次练了几个动作几组 ——
+ * 用户说「那天第二次」时，模型拿它就能核对自己有没有认错那一次。
+ */
+async function daySessionBriefs(
+  list: SessionRow[],
+  labels: Map<ID, SessionLabel>,
+): Promise<Args[]> {
+  const out: Args[] = [];
+  for (const s of list) {
+    const l = labels.get(s.id);
+    const at = realStartTime(s);
+    out.push({
+      which: l?.which ?? 1,
+      sessionId: s.id,
+      label: l?.label ?? (s.title || '训练'),
+      ...(at !== null ? { startTime: formatTime(at) } : {}),
+      exerciseCount: (await listWorkoutExercises(s.id)).length,
+      setCount: (await listSetsBySession(s.id)).length,
+    });
+  }
+  return out;
+}
+
+const APPEND_FIELDS = ['session', 'which', 'exercises'];
+
+async function planAppendToSession(args: Args): Promise<PrepareResult> {
+  const NAME = 'append_to_session';
+  const LABEL = '追加到已有训练';
+
+  // 完整会话表：当天第几次、以及「哪天算哪天」，都从它算（见 sessionLabel 的注释）
+  const all = await listSessions();
+  const labels = buildSessionLabels(all);
+
+  const found = await resolveAppendTarget(args, all, labels);
+  if ('kind' in found) return found;
+  const target = found.session;
+
+  const label = labels.get(target.id);
+  const targetLabel = label?.label ?? (target.title || '训练');
+  const day = label?.day ?? toDateStr(new Date(target.startedAt));
+  const which = label?.which ?? 1;
+  const dayCount = label?.dayCount ?? 1;
+  // 只有当天练了两次以上才报序号 —— 与界面上的写法一致（见 sessionLabel）
+  const whichText = dayCount > 1 ? `第 ${which} 次训练` : '的训练';
+
+  // 正在进行的那次走记录界面：往它里面「补录」会把还没练完的顺序搅乱
+  if (target.status === 'in_progress') {
+    return plain(NAME, LABEL, {
+      error: `「${targetLabel}」正在进行中，还没结束。往正在进行的训练里加组要用记录界面，这里只往已经练完的训练里补`,
+    });
+  }
+  if (target.status === 'discarded') {
+    return plain(NAME, LABEL, {
+      error: `「${targetLabel}」已经被丢弃了，不能往里面追加。要重记这次训练请用 log_workout`,
+    });
+  }
+
+  const parsed = await readExercisePayload(NAME, LABEL, args['exercises']);
+  // PrepareResult 一定带 kind，成功的那份不带 —— 这是两者的判别式
+  if ('kind' in parsed) return parsed;
+  const { planned, total } = parsed;
+
+  const existingWes = await listWorkoutExercises(target.id);
+  const existingSets = await listSetsBySession(target.id);
+
+  // 这次训练里每个动作**已经**有多少组。同一个动作在会话里可能有两个动作块
+  // （`addWorkoutExercise` 不查重），取 order 最大的那个 —— 与 repo 的
+  // appendToSession 是同一套判断，卡上说「接在哪后面」才是真的接在那里
+  const blockOf = new Map<ID, { weId: ID; order: number }>();
+  for (const we of existingWes) {
+    const cur = blockOf.get(we.exerciseId);
+    if (!cur || we.order > cur.order) blockOf.set(we.exerciseId, { weId: we.id, order: we.order });
+  }
+  const setsIn = new Map<ID, number>();
+  for (const s of existingSets) {
+    setsIn.set(s.workoutExerciseId, (setsIn.get(s.workoutExerciseId) ?? 0) + 1);
+  }
+
+  const at = realStartTime(target);
+  const ignored = extraFields(args, APPEND_FIELDS);
+  const rows: WriteRow[] = [
+    // 先把「就是这一次」摆出来让用户核：时刻只在真有的时候写（AI 补录的会话
+    // startedAt === endedAt，那时显示「12:00 开始」是在编造用户从没在过的时刻）
+    {
+      label: '目标',
+      value: `${targetLabel}${at !== null ? ` · ${formatTime(at)} 开始` : ''}`,
+    },
+    { label: '已有', value: `${existingWes.length} 个动作 · ${existingSets.length} 组` },
+    ...planned.map((p) => {
+      const b = blockOf.get(p.exercise.id);
+      const n = b ? (setsIn.get(b.weId) ?? 0) : 0;
+      return {
+        label: b
+          ? `${p.exercise.name}（接在已有的 ${n} 组后面）`
+          : `${p.exercise.name}（这次训练里还没有，新增动作）`,
+        value: p.texts.join('、'),
+      };
+    }),
+    { label: '合计', value: `${planned.length} 个动作 · ${total} 组` },
+  ];
+  const warning =
+    dayCount > 1
+      ? `这一天有 ${dayCount} 次训练，这次往第 ${which} 次里加。**不会**多出一次训练`
+      : ignored.length > 0
+        ? ignoredNote(ignored)
+        : undefined;
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: `追加到 ${md(day)} ${whichText}`,
+      label: `追加到 ${md(day)} ${whichText} · ${planned.length} 个动作 ${total} 组`,
+      rows,
+      ...(warning !== undefined ? { warning } : {}),
+      apply: async () => {
+        // 用**解析时定下来的 id**，不按 which 重解析：见 resolveAppendTarget
+        const r = await appendToSession({
+          sessionId: target.id,
+          exercises: planned.map((p) => ({ exerciseId: p.exercise.id, sets: p.sets })),
+        });
+        // 回读：卡上说的是「要写什么」，这里说的是「真写进去了什么」
+        const wes = await listWorkoutExercises(target.id);
+        const sets = await listSetsBySession(target.id);
+        return {
+          label: `追加到 ${md(day)} ${whichText}`,
+          payload: {
+            sessionId: target.id,
+            date: day,
+            which,
+            addedExercises: r.addedExercises,
+            mergedExercises: r.mergedExercises,
+            addedSets: r.addedSets,
+            // 这次训练**还是那一次**：动作数和组数只会变多，训练次数不变
+            sessionExerciseCount: wes.length,
+            sessionSetCount: sets.length,
+            written: planned.map((p) => ({
+              name: p.exercise.name,
+              sets: sets
+                .filter((s) => s.exerciseId === p.exercise.id)
+                .map((s) => ({ no: s.setIndex, weightKg: s.weightKg, reps: s.reps })),
+            })),
+            note: '已经并进那次训练，没有新建训练',
           },
         };
       },
@@ -2207,6 +2523,7 @@ const WRITE_PLANS: Record<string, (args: Args) => Promise<PrepareResult>> = {
   create_exercise: planCreateExercise,
   update_exercise: planUpdateExercise,
   log_workout: planLogWorkout,
+  append_to_session: planAppendToSession,
   upsert_body_metric: planUpsertBodyMetric,
   upsert_measure: planUpsertMeasure,
   create_goal: planCreateGoal,
@@ -2217,6 +2534,7 @@ const WRITE_LABELS: Record<string, string> = {
   create_exercise: '新增动作',
   update_exercise: '修改动作',
   log_workout: '补录训练',
+  append_to_session: '追加到已有训练',
   upsert_body_metric: '补录身体数据',
   upsert_measure: '补录身体指标',
   create_goal: '新建目标',

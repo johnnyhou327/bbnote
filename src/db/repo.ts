@@ -30,6 +30,7 @@ import {
   todayStr,
 } from '../lib/date';
 import { normalizeBaseUrl } from '../lib/llm';
+import { APP_VERSION } from '../lib/version';
 import {
   LLM_PROTOCOL_LABEL,
   SCHEMA_VERSION,
@@ -440,6 +441,166 @@ export async function logWorkout(input: {
     await db.sets.bulkAdd(sets);
 
     return { sessionId: session.id, exerciseCount: rows.length, setCount: sets.length };
+  });
+}
+
+export interface AppendToSessionResult {
+  sessionId: ID;
+  /** 这次训练里本来没有、新加的动作块个数 */
+  addedExercises: number;
+  /** 并进已有动作块的个数（同一动作第二次补录） */
+  mergedExercises: number;
+  addedSets: number;
+}
+
+/**
+ * 往**已经存在**的训练里追加动作/组（AI 助手的 `append_to_session` 走这里）。
+ *
+ * 为什么不能用现成的两个函数：
+ *
+ * - `logWorkout` 只会新建一次训练。用户说「补录到 9 月 26 日那次训练里」时，
+ *   新起一次训练就凭空多出一次，当日次数、周统计、动作历史全都跟着变。
+ * - `addSet` 把 `completedAt` 钉成 `now()`，而且 `setIndex` 用
+ *   `siblings.length + 1`（**是计数不是 max+1**，软删掉中间一组之后会和活着的
+ *   index 撞）。往 9-26 的训练里追加却写 `now()`，这一组会被 `weeklyBuckets`、
+ *   `muscleLoadWindow`、`getSetsInRange`、`getWorkoutLogInRange` 算到**当前这一周**去。
+ *
+ * **只增不改**：不碰会话行的任何字段（`status`/`title`/`endedAt`/`updatedAt` 一律不写），
+ * 也不改删任何已有的动作块和组。与 `addWorkoutExercise` / `addSet` 同一条规矩 ——
+ * 会话的变化由新行的 `updatedAt` 表达，备份合并是逐行判新旧的。
+ *
+ * 整个写入是一个事务：解析不到会话或动作就抛，让全部新行一起回滚。写半截训练比不写更糟。
+ */
+export async function appendToSession(input: {
+  sessionId: ID;
+  exercises: LogWorkoutExerciseInput[];
+}): Promise<AppendToSessionResult> {
+  return db.transaction('rw', db.sessions, db.workoutExercises, db.sets, db.exercises, async () => {
+    // 事务内重取：拿到 id 之后、写下去之前，这次训练可能已经被删了
+    const session = await getSession(input.sessionId);
+    if (!session) throw new Error(`训练不存在：${input.sessionId}`);
+
+    // 「哪一天」一律按 startedAt 算，与历史页的日历分组、按周统计、以及在界面和
+    // AI 之间共用的编号（sessionLabel）完全同一个口径。用 endedAt 的话，
+    // 跨午夜的训练（23:50 开始、00:20 结束）会被算到第二天去。
+    const d = fromDateStr(toDateStr(new Date(session.startedAt)));
+    const y = d.getFullYear();
+    const mo = d.getMonth();
+    const da = d.getDate();
+    const dayStart = new Date(y, mo, da, 0, 0, 0, 0).getTime();
+    const noon = new Date(y, mo, da, 12, 0, 0, 0).getTime();
+    const dayEnd = new Date(y, mo, da, 23, 59, 59, 999).getTime();
+
+    const existingSets = await listSetsBySession(session.id);
+    const existing = await listWorkoutExercises(session.id);
+
+    // 新组的时间戳。三个候选，各有一个坑：
+    //
+    // - `now()`：会把这一组算进当前这一周（见上面函数注释）
+    // - 裸的中午（`logWorkout` 的做法）：`SessionDetailScreen` 的组按 `bySetOrder`
+    //   （completedAt → setIndex）排、显示的是**位置**，而模型看到的 `get_workouts`
+    //   是按 `setIndex` 排的。往一次下午 15:00 练的训练里钉中午，界面上这一组排到
+    //   **第一组**、模型那边它排**最后**，卡上却写着「追加到后面」—— 三处说法互相打架
+    // - 所以取 `max(中午, 该会话最后一组 + 1)`：一定晚于已有全部组，「追加」在
+    //   每个口径里都是追加；也不早于中午，免得踩到夏令时/时区。
+    //   只有训练真练到 23:59:59 时，末尾的 clamp 才会起作用
+    let lastSetAt = dayStart;
+    for (const s of existingSets) {
+      if (s.completedAt > lastSetAt) lastSetAt = s.completedAt;
+    }
+    const at = Math.min(Math.max(noon, lastSetAt + 1), dayEnd);
+
+    // 已存在的动作块按动作 id 归并，同一个动作在这个会话里出现两次时留 order 最大的
+    // 那个（`addWorkoutExercise` 不查重，两次加同一动作是可达的：往后看到的那个
+    // 才是用户最后写的）
+    const targetByExercise = new Map<ID, WorkoutExercise>();
+    for (const we of existing) {
+      const cur = targetByExercise.get(we.exerciseId);
+      if (!cur || we.order > cur.order) targetByExercise.set(we.exerciseId, we);
+    }
+
+    // workoutExerciseId → 下一个可用的 setIndex。**max+1 不是 count+1**：
+    // 软删过中间一组之后，个数会比最大 index 小，新组就会拿到一个已经被人占着的号
+    const nextIndex = new Map<ID, number>();
+    for (const s of existingSets) {
+      const cur = nextIndex.get(s.workoutExerciseId) ?? 1;
+      if (s.setIndex >= cur) nextIndex.set(s.workoutExerciseId, s.setIndex + 1);
+    }
+
+    // createdAt/updatedAt 用**此刻**，而 completedAt 用 at —— 与 `addSet` 一致
+    // （`logWorkout` 三者都是 at，因为它补的是一整次从没存在过的训练）。
+    // 这一行确实是「今天」往历史里加的一行：备份合并按 updatedAt 判新旧时，
+    // 拿一个过去的时间戳会让它被旧备份覆盖掉
+    const t = now();
+    const rows: WorkoutExercise[] = [];
+    const siblings = [...existing];
+    const sets: SetEntry[] = [];
+    let addedExercises = 0;
+    let mergedExercises = 0;
+
+    for (const item of input.exercises) {
+      // 事务内重新解析动作：缺失就抛，整个事务回滚
+      const e = await getExercise(item.exerciseId);
+      if (!e) throw new Error(`动作不存在：${item.exerciseId}`);
+
+      const target = targetByExercise.get(e.id);
+      let weId: ID;
+      if (target) {
+        weId = target.id;
+        mergedExercises++;
+      } else {
+        const row: WorkoutExercise = {
+          id: newId(),
+          sessionId: session.id,
+          exerciseId: e.id,
+          order: nextOrder(siblings),
+          // 与 `addWorkoutExercise` 同一条规矩：存名字快照，动作改名后这次记录
+          // 仍显示当时的名字。补录没有「当时」，用动作库此刻的名字
+          exerciseNameSnapshot: e.name,
+          createdAt: t,
+          updatedAt: t,
+          deletedAt: null,
+        };
+        rows.push(row);
+        siblings.push(row);
+        // 记进 map 后，同一个动作在这一次输入里出现两遍会并到同一个块上
+        targetByExercise.set(e.id, row);
+        weId = row.id;
+        addedExercises++;
+      }
+
+      let idx = nextIndex.get(weId) ?? 1;
+      for (const s of item.sets) {
+        sets.push({
+          id: newId(),
+          workoutExerciseId: weId,
+          sessionId: session.id,
+          exerciseId: e.id,
+          setIndex: idx,
+          weightKg: s.weightKg,
+          reps: s.reps,
+          durationSec: s.durationSec ?? null,
+          rir: s.rir ?? null,
+          restSec: null,
+          isWarmup: s.isWarmup ?? false,
+          isFailure: false,
+          completedAt: at,
+          createdAt: t,
+          updatedAt: t,
+          deletedAt: null,
+        });
+        idx++;
+      }
+      nextIndex.set(weId, idx);
+    }
+
+    // 逐条 add 会 N 次往返。已经在一个事务里，批量插。
+    // 空数组的判断是防「每个动作的 sets 都是空的」这种输入：Dexie 的 bulkAdd([])
+    // 没有意义，直接跳过
+    if (rows.length) await db.workoutExercises.bulkAdd(rows);
+    if (sets.length) await db.sets.bulkAdd(sets);
+
+    return { sessionId: session.id, addedExercises, mergedExercises, addedSets: sets.length };
   });
 }
 
@@ -1005,8 +1166,12 @@ export async function getWorkoutLogInRange(
 
     out.push({
       sessionId: s.id,
-      // 用结束时刻的那一天，与摘要里的「最近几次训练」同一口径
-      date: toDateStr(new Date(s.endedAt ?? s.startedAt)),
+      // 一律用**开始时刻**那一天。全仓库「这次训练算哪天」只有这一个答案：
+      // 历史页的日历分组、按周统计（calc 的 sessionsPerWeek / sessionTimeTotals）
+      // 都按 startedAt 算。以前这里是 `endedAt ?? startedAt`，跨午夜的训练
+      // （23:50 开始、00:20 结束）会被算到第二天，于是界面上写在 9-26 的这一次，
+      // 模型看到的是 9-27 —— 工具结果和用户眼睛对不上时，一定是工具错。
+      date: toDateStr(new Date(s.startedAt)),
       title: s.title ?? '',
       startedAt: s.startedAt,
       endedAt: s.endedAt ?? null,
@@ -1813,8 +1978,10 @@ export async function exportBackup(): Promise<BackupFile> {
     format: 'bbnote-backup',
     schemaVersion: SCHEMA_VERSION,
     exportedAt: now(),
-    // 这个字段没有任何测试守着，改版本号时记得一起改
-    appVersion: '0.1.1',
+    // 导出这一份备份的 app 版本，格式是 `1.3.0`（= 构建期的 package.json version）。
+    // 以前这里是写死的字符串加一句「改版本号时记得一起改」—— 现在由 smoke 的
+    // 版本守卫钉住，忘了改会红在测试上，不靠人记
+    appVersion: APP_VERSION,
     // 软删除的记录也一并导出：否则「删除」这个动作到了新设备上会丢失，
     // 被删的数据会在合并时又冒出来
     data: {

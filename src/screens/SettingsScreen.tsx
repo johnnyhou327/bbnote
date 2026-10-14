@@ -7,6 +7,7 @@ import { useSettings } from '../hooks/useData';
 import { useNav } from '../nav';
 import { backupFilename, humanDay } from '../lib/date';
 import { isNative } from '../lib/platform';
+import { APP_VERSION } from '../lib/version';
 
 /** 是否以主屏幕 App 的形式运行。这直接决定了数据会不会被 Safari 清掉 */
 function useStandalone(): boolean {
@@ -299,7 +300,7 @@ export function SettingsScreen() {
           <div className="row">
             <div className="row__main">
               <div className="row__title">bbnote</div>
-              <div className="row__sub">v0.1.1 · 数据保存在本机；使用 AI 助手时会联网</div>
+              <div className="row__sub">v{APP_VERSION} · 数据保存在本机；使用 AI 助手时会联网</div>
             </div>
           </div>
           <button

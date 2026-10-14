@@ -1,6 +1,7 @@
 import { defineConfig, type PluginOption } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
+import pkg from './package.json';
 
 /**
  * 两种构建目标，靠 mode 区分（`vite build --mode native`）：
@@ -65,5 +66,11 @@ export default defineConfig(({ mode }) => {
   return {
     base: native ? './' : '/',
     plugins,
+    // 版本号的单一来源是 package.json 的 version。返回对象只有一个，
+    // 所以 web / native / 两个测试 harness 的 --ssr 构建 / vite dev 全都被注入。
+    // 业务代码只从 src/lib/version.ts 里读它，别处不许直接用 __APP_VERSION__。
+    define: {
+      __APP_VERSION__: JSON.stringify(pkg.version),
+    },
   };
 });

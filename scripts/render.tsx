@@ -96,15 +96,21 @@ const {
   createAIThread,
   deleteAIProvider,
   discardSession,
+  deleteSession,
   listAIMessages,
   setActiveProvider,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
 const { MUSCLE_GROUP_LABEL } = await import('../src/db/types');
 const { todayStr, humanDay } = await import('../src/lib/date');
+// 序号怎么数只有一处实现（lib/sessionLabel）—— 测试也用它，不另写一套数法
+const { buildSessionLabels } = await import('../src/lib/sessionLabel');
 // 平台标志的写入口。不在这里自己拼 '__bbnote_isNative' 字符串 ——
 // 名字一旦改了，测试会安静地继续测网页分支，而不是报错
 const { setNative } = await import('../src/lib/platform');
+// 版本号（构建期由 vite 的 define 注入）。这里 import 而不是写死字符串：
+// 断言要证明的是「设置页读的是注入进来的那个值」，不是「等于 1.3.0」
+const { APP_VERSION } = await import('../src/lib/version');
 
 let passed = 0;
 let failed = 0;
@@ -696,6 +702,73 @@ async function main() {
     check('从日历进得了训练详情', headerTitle() === '腿日A', `实际落在「${headerTitle()}」`);
     await click('‹');
     check('返回落回历史页', headerTitle() === '历史', `实际落在「${headerTitle()}」`);
+
+    // ── 一天两次：界面上必须分得清是哪一次 ──
+    // 用户原话是「当日的训练应该有个编号」。这里造出同一天的两次：
+    // 早上那次有真实起止（该显示钟点），中午那次是 AI 补录的形态
+    // （startedAt === endedAt，**不该**显示「12:00 开始」——那是个用户没在过的时刻）
+    const ordNow = new Date();
+    const ordDay = new Date(ordNow.getFullYear(), ordNow.getMonth(), ordNow.getDate() - 1);
+    const ordMorning = new Date(
+      ordDay.getFullYear(), ordDay.getMonth(), ordDay.getDate(), 7, 12,
+    ).getTime();
+    const ordNoon = new Date(
+      ordDay.getFullYear(), ordDay.getMonth(), ordDay.getDate(), 12, 0,
+    ).getTime();
+    const ordEx = (await listExercises(true)).find((e) => e.name === '杠铃深蹲')!;
+    for (const spec of [
+      { id: 'ui-ord-1', title: '早上那趟', startedAt: ordMorning, endedAt: ordMorning + 3_600_000 },
+      { id: 'ui-ord-2', title: '晚上那趟', startedAt: ordNoon, endedAt: ordNoon },
+    ]) {
+      await db.sessions.add({
+        id: spec.id, startedAt: spec.startedAt, endedAt: spec.endedAt, status: 'completed',
+        title: spec.title, createdAt: spec.startedAt, updatedAt: spec.startedAt, deletedAt: null,
+      });
+      await db.workoutExercises.add({
+        id: `${spec.id}-we`, sessionId: spec.id, exerciseId: ordEx.id, order: 0,
+        exerciseNameSnapshot: '杠铃深蹲', createdAt: spec.startedAt, updatedAt: spec.startedAt,
+        deletedAt: null,
+      });
+      await db.sets.add({
+        id: `${spec.id}-set`, workoutExerciseId: `${spec.id}-we`, sessionId: spec.id,
+        exerciseId: ordEx.id, setIndex: 1, weightKg: 60, reps: 5, isWarmup: false,
+        completedAt: spec.startedAt, createdAt: spec.startedAt, updatedAt: spec.startedAt,
+        deletedAt: null,
+      });
+    }
+    await settle();
+    await clickCalDay(
+      (el) => (el.getAttribute('aria-label') ?? '').startsWith(
+        `${ordDay.getMonth() + 1}月${ordDay.getDate()}日`,
+      ),
+      '昨天',
+    );
+    check(
+      '同一天两次训练分别标成第 1 次和第 2 次',
+      has('早上那趟（第 1 次）') && has('晚上那趟（第 2 次）'),
+      `实际：${text().slice(0, 260)}`,
+    );
+    check('有真实起止的那次显示了开始钟点', has('07:12 开始'), text().slice(0, 260));
+    check(
+      '补录形态的那次不给伪造的钟点',
+      !has('12:00 开始'),
+      `实际：${text().slice(0, 260)}`,
+    );
+
+    await click('早上那趟（第 1 次）');
+    check(
+      '详情页标题也带序号',
+      headerTitle() === '早上那趟（第1次）',
+      `实际落在「${headerTitle()}」`,
+    );
+    check('详情页副标题也带开始钟点', has('07:12 开始'), text().slice(0, 200));
+    await click('‹');
+
+    // 收尾：把这两次软删掉。留着会让后面的统计步骤多算次数
+    await deleteSession('ui-ord-1');
+    await deleteSession('ui-ord-2');
+    await settle();
+    eq('收尾后训练日又只剩今天那一格', rootEl.querySelectorAll('.cal__day--trained').length, 1);
   });
 
   console.log('\n▸ 历史：统计');
@@ -1574,6 +1647,10 @@ async function main() {
     // 用户会据此判断「发出去的数据没人看见」
     check('设置页不再声称不联网', !has('纯本地运行，不联网'));
     check('备份卡说明了会发给服务商', has('会直接发给模型服务商'));
+    // 版本号从 package.json 经 vite 的 define 注进来，这一屏是唯一的展示处。
+    // 断言不写死版本号而是比着 APP_VERSION 来：要钉的是「这行字读的是注入进来的值」，
+    // 而不是「这行字等于 1.3.0」—— 后者每发一版就得改一次测试
+    check('关于一行显示当前版本号', has(`v${APP_VERSION}`), `实际：${text().slice(-300)}`);
 
     // ── 原生模式下同一屏 ──
     //
@@ -2040,7 +2117,7 @@ async function main() {
 
     // 第一次出站：带上了工具表，但还没有任何结果
     const tools = calls[0]?.body.tools as { type: string; function: { name: string } }[] | undefined;
-    eq('第一次出站就带上了工具表（7 读 + 7 写）', tools?.length, 14);
+    eq('第一次出站就带上了工具表（7 读 + 8 写）', tools?.length, 15);
     check('工具表里有 get_workouts', (tools ?? []).some((t) => t.function?.name === 'get_workouts'));
     check('写工具也在里面', (tools ?? []).some((t) => t.function?.name === 'create_exercise'));
     // 工具定义是每次请求都发出去的东西，Key 绝不能混进来
@@ -2471,6 +2548,111 @@ async function main() {
     // 补录绝不能挂到进行中那次训练上
     const live = (await listSessions()).find((s) => s.id === liveId);
     eq('进行中的训练还是进行中', live?.status, 'in_progress');
+
+    // ── 追加到已有的训练：绝不新建一次 ──
+    // 用户在真机上失败的就是这一条：「把一组补录并合并到 9 月 26 日的某次训练中」
+    // —— 它只能新建一次训练。先手写一次同一天的训练，凑出「一天两次」这个真实形态
+    const appendDay = logDay;
+    const appendFirstId = backLog[0]!.sessionId;
+    const appendSecondId = 'ui-append-second';
+    const appendSecondWe = 'ui-append-second-we';
+    const appendSquatEx = (await listExercises(true)).find((e) => e.name === '杠铃深蹲')!;
+    const appendNoon = new Date(2026, 9, 9, 12, 0, 0).getTime();
+    await db.sessions.add({
+      id: appendSecondId, startedAt: appendNoon, endedAt: appendNoon, status: 'completed',
+      title: '同一天另一次', createdAt: appendNoon, updatedAt: appendNoon, deletedAt: null,
+    });
+    await db.workoutExercises.add({
+      id: appendSecondWe, sessionId: appendSecondId, exerciseId: appendSquatEx.id, order: 0,
+      exerciseNameSnapshot: '杠铃深蹲', createdAt: appendNoon, updatedAt: appendNoon, deletedAt: null,
+    });
+    await db.sets.add({
+      id: 'ui-append-second-set', workoutExerciseId: appendSecondWe, sessionId: appendSecondId,
+      exerciseId: appendSquatEx.id, setIndex: 1, weightKg: 80, reps: 5, isWarmup: false,
+      completedAt: appendNoon, createdAt: appendNoon, updatedAt: appendNoon, deletedAt: null,
+    });
+
+    // 这两次数号是多少，由 src 自己算；测试不另写一套数法
+    const appendLabels = buildSessionLabels(await listSessions());
+    const appendWhich = appendLabels.get(appendFirstId)?.which ?? 1;
+
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_append',
+          name: 'append_to_session',
+          args: JSON.stringify({
+            session: appendDay,
+            which: appendWhich,
+            exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 110, reps: 3 }] }],
+          }),
+        },
+      ]),
+    );
+    queue.push(() => answer('并进去了。'));
+
+    const appendSetsBefore = (await listSetsBySession(appendFirstId)).length;
+    await typeIntoTextarea('输入消息', '把一组 110kg 3 个的深蹲补录到那天那次训练里');
+    await click('发送');
+    const appendCardOk = await waitFor(() => has('确认写入') && cardText().includes('接在已有的'));
+    check('追加卡弹出来了', appendCardOk, text().slice(-300));
+    check('卡上点名是当天第几次', cardText().includes(`第 ${appendWhich} 次`), cardText());
+    check('卡上说清是并进已有的组后面', cardText().includes('接在已有的 3 组后面'), cardText());
+    check('卡上摆出目标那一次让用户核对', cardText().includes('目标'), cardText());
+    eq(
+      '弹卡这一刻那一次训练一组都没多（确认前不写）',
+      (await listSetsBySession(appendFirstId)).length,
+      appendSetsBefore,
+    );
+    eq('弹卡时那天仍然只有两次训练', (await getWorkoutLogInRange(logFrom, logTo)).length, 2);
+
+    await clickExactButton('确认写入');
+    const appendOk = await waitForAsync(
+      async () => (await listSetsBySession(appendFirstId)).length === appendSetsBefore + 1,
+    );
+    check('确认之后那一组真的写进去了', appendOk);
+    const appendSetsAfter = await listSetsBySession(appendFirstId);
+    eq(
+      '新补的那一组在最后',
+      `${appendSetsAfter.at(-1)?.weightKg}×${appendSetsAfter.at(-1)?.reps}`,
+      '110×3',
+    );
+    eq('那天**还是两次**训练，没有多出一次', (await getWorkoutLogInRange(logFrom, logTo)).length, 2);
+    eq('另一次训练一组都没被动', (await listSetsBySession(appendSecondId)).length, 1);
+    const appendMsgs = await listAIMessages(thread3.id);
+    const appendReply = appendMsgs.filter((m) => m.role === 'assistant').at(-1);
+    eq('落库记录里记的是这次追加', appendReply?.toolCalls?.at(-1)?.name, 'append_to_session');
+    eq('状态是成功', appendReply?.toolCalls?.at(-1)?.status, 'ok');
+
+    // 取消路径：卡弹出来了、用户点了取消，那个组就不该存在
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_append_cancel',
+          name: 'append_to_session',
+          args: JSON.stringify({
+            session: appendDay,
+            which: appendWhich,
+            exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 120, reps: 1 }] }],
+          }),
+        },
+      ]),
+    );
+    queue.push(() => answer('好，那就不记。'));
+
+    const appendBeforeCancel = (await listSetsBySession(appendFirstId)).length;
+    await typeIntoTextarea('输入消息', '算了，这条不记了');
+    await click('发送');
+    const appendCancelOk = await waitFor(() => has('确认写入') && cardText().includes('120kg'));
+    check('追加的取消卡也弹出来了', appendCancelOk, text().slice(-300));
+    await clickExactButton('取消');
+    check('取消之后卡收起来了', !has('确认写入'));
+    eq('取消之后那一组没有落库', (await listSetsBySession(appendFirstId)).length, appendBeforeCancel);
+    const appendCancelSent = JSON.stringify(calls[calls.length - 1]?.body.messages);
+    check('回给模型的是「用户拒绝了」', appendCancelSent.includes('denied'));
+
+    // 收尾：手写的那一次软删掉（连它的组一起），别影响后面的步骤
+    await deleteSession(appendSecondId);
 
     eq('没有任何一次请求是「计划外」的', unexpected, 0);
 

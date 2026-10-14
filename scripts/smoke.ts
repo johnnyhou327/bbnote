@@ -34,6 +34,7 @@ import {
   deleteMeasure,
   deleteMeasureType,
   deleteSession,
+  deleteSet,
   discardSession,
   exportBackup,
   finishSession,
@@ -62,9 +63,12 @@ import {
   listMeasuresByDate,
   listMeasuresByType,
   listSessions,
+  listSetsBySession,
   listSetsByWorkoutExercise,
   listWorkoutExercises,
   logWorkout,
+  appendToSession,
+  getSetsInRange,
   getTrainingStatsInRange,
   getWorkoutLogInRange,
   MAX_VOLUME_WEEKS,
@@ -152,6 +156,8 @@ import {
   addDays,
   backupFilename,
   daysBetween,
+  formatTime,
+  fromDateStr,
   humanDay,
   recentDayRange,
   startOfWeek,
@@ -171,6 +177,8 @@ import {
   resolveGoal,
   runTool,
 } from '../src/lib/aiTools';
+import { buildSessionLabels, groupByDay, realStartTime } from '../src/lib/sessionLabel';
+import { APP_VERSION } from '../src/lib/version';
 import {
   GOAL_STATUS_LABEL,
   MUSCLE_GROUPS,
@@ -2694,7 +2702,7 @@ async function main() {
   );
   // 读、写分两张表：写的那张必须每一个都走确认卡，所以这个划分要能精确断言
   eq('只读工具 7 个', AI_READ_TOOLS.length, 7);
-  eq('写工具 7 个', AI_WRITE_TOOLS.length, 7);
+  eq('写工具 8 个', AI_WRITE_TOOLS.length, 8);
   eq('发给模型的是两张表合起来', AI_TOOLS.length, AI_READ_TOOLS.length + AI_WRITE_TOOLS.length);
   check(
     'isWriteTool 认得出每一个写工具',
@@ -2841,7 +2849,13 @@ async function main() {
     if (r.kind !== 'plain') throw new Error('期待直接回给模型，实际却弹了确认卡');
     return { ok: r.result.ok, body: JSON.parse(r.result.json) as Record<string, unknown> };
   };
-  /** 五张表各有多少行。写工具的每一条断言都拿它做「有没有动过」的凭据 */
+  /**
+   * 七张表各有多少行。写工具的每一条断言都拿它做「有没有动过」的凭据。
+   *
+   * **sets 和 workoutExercises 必须在里面**：`append_to_session` 写的正是这两张表，
+   * 而其余写工具一张都不碰它们。少了这两个计数，「弹卡这一刻库里一个字节都没变」
+   * 对追加类写操作就是一句空话 —— 它数的那五张表本来就不会变。
+   */
   const libCounts = async () =>
     [
       (await listExercises(true)).length,
@@ -2849,6 +2863,8 @@ async function main() {
       (await listBodyMetrics()).length,
       (await listMeasures()).length,
       (await listGoals(true)).length,
+      await db.sets.count(),
+      await db.workoutExercises.count(),
     ].join('/');
   const cardRow = (rows: { label: string; value: string; from?: string }[], label: string) =>
     rows.find((r) => r.label === label);
@@ -3071,6 +3087,241 @@ async function main() {
 
   await discardSession(liveLog2.id);
 
+  // —— append_to_session ——
+  //
+  // 用户真机上的原话：「把一组杠铃深蹲跳补录并合并到 9 月 26 日的某次训练中，
+  // 然而它**只能新建一次训练**」。上面那几次补录在 10-08 造出了**三次同一天**的
+  // 训练，而且开始时间全是中午、一模一样 —— 正好就是那天真实的形态。这一段钉四件事：
+  //   1. 一天多次而不给 which → 不许猜，把当天每一次连 which 带 sessionId 交回去
+  //   2. **读端和写端必须数出同一个编号**：从 get_workouts 拿 which、再用它追加，
+  //      要落到模型以为的那一次上（两边都从完整会话表算，就是为了这个）
+  //   3. 追加**不多出训练**：那天还是三次，只是某一次里多了一组
+  //   4. 逐组校验与 log_workout 是同一套
+  const apwDay = pwLogDay;
+  const apwDayList = (await listSessions()).filter(
+    (s) => toDateStr(new Date(s.startedAt)) === apwDay,
+  );
+  eq('同一天正好有三次训练（下面全靠这个前提）', apwDayList.length, 3);
+
+  type ApBrief = {
+    which: number;
+    sessionId: string;
+    label: string;
+    startTime?: string;
+    exerciseCount: number;
+    setCount: number;
+  };
+  const apAmb = asPlain(
+    await prepareWrite('append_to_session', {
+      session: apwDay,
+      exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5 }] }],
+    }),
+  );
+  check('一天三次而只给日期时不弹卡', !apAmb.ok);
+  check('明说要给 which', String(apAmb.body['error']).includes('which'), String(apAmb.body['error']));
+  const apBriefs = (apAmb.body['sameDay'] ?? []) as ApBrief[];
+  eq('把当天每一次都列了出来', apBriefs.length, 3);
+  eq('which 从 1 数到 3，一个不多一个不少', apBriefs.map((b) => b.which).join(','), '1,2,3');
+  eq(
+    '列的就是那天那三次',
+    apBriefs.map((b) => b.sessionId).sort().join(','),
+    apwDayList.map((s) => s.id).sort().join(','),
+  );
+  check(
+    '每一次都带着 sessionId —— 模型下一轮才指认得出来',
+    apBriefs.every((b) => typeof b.sessionId === 'string' && b.sessionId.length > 0),
+  );
+  check(
+    '还报了几个动作几组，好让模型核对自己认的是不是那一次',
+    apBriefs.every((b) => b.exerciseCount > 0 && b.setCount > 0),
+  );
+  check(
+    '这些都是补录出来的训练，不许编造钟点',
+    apBriefs.every((b) => b.startTime === undefined),
+    apBriefs.map((b) => b.startTime).join(','),
+  );
+
+  const apWhich9 = asPlain(
+    await prepareWrite('append_to_session', {
+      session: apwDay,
+      which: 9,
+      exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5 }] }],
+    }),
+  );
+  check('which 超出当天次数时拒绝', !apWhich9.ok && String(apWhich9.body['error']).includes('9'));
+  check('并且照样把当天清单交回去', Array.isArray(apWhich9.body['sameDay']));
+
+  const apWhichBad = asPlain(
+    await prepareWrite('append_to_session', {
+      session: apwDay,
+      which: '第二次',
+      exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5 }] }],
+    }),
+  );
+  check('which 不是数字时拒绝', !apWhichBad.ok && String(apWhichBad.body['error']).includes('which'));
+
+  const apBadTarget = asPlain(
+    await prepareWrite('append_to_session', {
+      session: '上次那趟',
+      exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5 }] }],
+    }),
+  );
+  check(
+    '既不是 id 也不是日期时不猜，让模型先去看那天有哪几次',
+    !apBadTarget.ok && String(apBadTarget.body['error']).includes('get_workouts'),
+  );
+
+  const apEmptyDay = asPlain(
+    await prepareWrite('append_to_session', {
+      session: '2026-10-09',
+      exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5 }] }],
+    }),
+  );
+  check(
+    '那天没有训练时指路 log_workout',
+    !apEmptyDay.ok && String(apEmptyDay.body['error']).includes('log_workout'),
+  );
+
+  const apNoSets = asPlain(
+    await prepareWrite('append_to_session', { session: apwDay, which: 1, exercises: [] }),
+  );
+  check('空 exercises 拒绝（与 log_workout 同一段校验）', !apNoSets.ok);
+  const apBadSet = asPlain(
+    await prepareWrite('append_to_session', {
+      session: apwDay,
+      which: 1,
+      exercises: [{ exercise: '引体向上', sets: [{ weightKg: 20, reps: 8 }] }],
+    }),
+  );
+  check(
+    '逐组校验也是同一套：引体向上不能记重量',
+    !apBadSet.ok && String(apBadSet.body['error']).includes('负重'),
+  );
+
+  const apLive = await startSession('正在练的');
+  const apInProgress = asPlain(
+    await prepareWrite('append_to_session', {
+      session: apLive.id,
+      exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5 }] }],
+    }),
+  );
+  check(
+    '往正在进行的训练里追加时拒绝（那是记录界面的事）',
+    !apInProgress.ok && String(apInProgress.body['error']).includes('进行中'),
+  );
+
+  const apDiscarded = asPlain(
+    await prepareWrite('append_to_session', {
+      session: liveLog2Id,
+      exercises: [{ exercise: '杠铃深蹲', sets: [{ weightKg: 100, reps: 5 }] }],
+    }),
+  );
+  check(
+    '往已丢弃的训练里追加时拒绝',
+    !apDiscarded.ok && String(apDiscarded.body['error']).includes('丢弃'),
+  );
+
+  // 读端和写端数出来的必须是同一个编号。这一条就是整个改动的落点：
+  // 从 get_workouts 拿 which，再用它去追加，必须落到模型以为的那一次上
+  const apGw = JSON.parse((await runTool('get_workouts', { from: apwDay, to: apwDay })).json) as {
+    sessions: { sessionId: string; which: number; label: string }[];
+  };
+  const apTargetBrief = apGw.sessions.find((s) => s.sessionId === loggedDay[0]!.sessionId);
+  check(
+    'get_workouts 里认得出「补的拉日」那一次，也带着 which',
+    apTargetBrief !== undefined && apTargetBrief.which >= 1,
+    JSON.stringify(apGw.sessions.map((s) => `${s.which}:${s.sessionId}`)),
+  );
+  const apWhich = apTargetBrief?.which ?? 1;
+  const apTargetId = loggedDay[0]!.sessionId;
+  const apTargetRowBefore = JSON.stringify(await getSession(apTargetId));
+
+  const apCounts = await libCounts();
+  const apIntent = asConfirm(
+    await prepareWrite('append_to_session', {
+      session: apwDay,
+      which: apWhich,
+      exercises: [
+        // 这次训练里已经有杠铃深蹲（3 组）→ 并进去
+        { exercise: '杠铃深蹲', sets: [{ weightKg: 110, reps: 3 }] },
+        // 这次训练里没有平板支撑（那天另一次里有，这一次里没有）→ 新增动作
+        { exercise: '平板支撑', sets: [{ durationSec: 90 }] },
+      ],
+    }),
+  );
+  check('卡标题点名是第几次', apIntent.title.includes(`第 ${apWhich} 次`), apIntent.title);
+  check(
+    '卡上先摆出目标那一次让用户核对',
+    (cardRow(apIntent.rows, '目标')?.value ?? '').includes(apTargetBrief?.label ?? '不存在的标签'),
+    cardRow(apIntent.rows, '目标')?.value,
+  );
+  eq('那次训练已有的规模也摆出来', cardRow(apIntent.rows, '已有')?.value, '2 个动作 · 5 组');
+  eq(
+    '合并的那一条说清是接在已有的 3 组后面',
+    cardRow(apIntent.rows, '杠铃深蹲（接在已有的 3 组后面）')?.value,
+    '110kg × 3 次',
+  );
+  eq(
+    '新增的那一条说清这次训练里还没有',
+    cardRow(apIntent.rows, '平板支撑（这次训练里还没有，新增动作）')?.value,
+    '90 秒',
+  );
+  eq('卡上给了合计', cardRow(apIntent.rows, '合计')?.value, '2 个动作 · 2 组');
+  check('当天有三次时卡上提醒是往第几次里加', (apIntent.warning ?? '').includes(`第 ${apWhich} 次`), apIntent.warning);
+  check('并且明说不会多出一次训练', (apIntent.warning ?? '').includes('不会**多出'), apIntent.warning);
+  eq('弹卡这一刻库里一个字节都没变（七张表全算上）', await libCounts(), apCounts);
+
+  const apWrote = await apIntent.apply();
+  check('确认之后才真的写入', apWrote.ok !== false);
+  eq('回读说清写了几组', apWrote.payload['addedSets'], 2);
+  eq('回读区分了合并与新增', `${apWrote.payload['mergedExercises']}/${apWrote.payload['addedExercises']}`, '1/1');
+  eq('回读的日期是这次训练那一天', apWrote.payload['date'], apwDay);
+  eq('回读的 which 与卡上一致', apWrote.payload['which'], apWhich);
+  eq('回读里说清没有新建训练', apWrote.payload['note'], '已经并进那次训练，没有新建训练');
+
+  const apCountsAfter = (await libCounts()).split('/').map(Number);
+  const apwCountsBefore = apCounts.split('/').map(Number);
+  eq(
+    '只多了 2 组和 1 个动作块，会话一行都没多（没新建训练）',
+    apCountsAfter.map((n, i) => n - (apwCountsBefore[i] ?? 0)).join(','),
+    '0,0,0,0,0,2,1',
+  );
+
+  const apwDayAfter = await getWorkoutLogInRange(
+    fromDateStr(apwDay).getTime(),
+    addDays(fromDateStr(apwDay), 1).getTime(),
+  );
+  eq('那天**还是三次**训练', apwDayAfter.length, 3);
+  const apTargetAfter = apwDayAfter.find((s) => s.sessionId === apTargetId);
+  check('目标那一次还在，没被替换掉', apTargetAfter !== undefined);
+  eq('它按开始时刻算还是同一天', apTargetAfter?.date, apwDay);
+
+  const apSquatAfter = apTargetAfter?.exercises.find((e) => e.name === '杠铃深蹲')?.sets ?? [];
+  eq('深蹲从 3 组变成 4 组', apSquatAfter.length, 4);
+  eq('新补的那一组排在最后', `${apSquatAfter[3]?.weightKg}×${apSquatAfter[3]?.reps}`, '110×3');
+  eq('序号接着数，没有重号', apSquatAfter[3]?.setIndex, 4);
+  eq(
+    '原来那三组一字未改',
+    apSquatAfter.slice(0, 3).map((s) => `${s.weightKg}×${s.reps}`).join(','),
+    '60×10,100×5,100×5',
+  );
+  const apPlankAfter = apTargetAfter?.exercises.find((e) => e.name === '平板支撑')?.sets ?? [];
+  eq('新动作并进了同一次训练', apPlankAfter.map((s) => s.durationSec).join(','), '90');
+  eq('这次训练的动作数从 2 变成 3', apTargetAfter?.exercises.length, 3);
+
+  const apOthers = apBriefs.filter((b) => b.sessionId !== apTargetId);
+  const apOthersNow = await Promise.all(
+    apOthers.map(async (b) => `${b.sessionId}:${(await listSetsBySession(b.sessionId)).length}`),
+  );
+  eq(
+    '另外两次训练一组都没被动',
+    apOthersNow.join(','),
+    apOthers.map((b) => `${b.sessionId}:${b.setCount}`).join(','),
+  );
+  eq('目标那次训练的行本身也没被改', JSON.stringify(await getSession(apTargetId)), apTargetRowBefore);
+
+  await discardSession(apLive.id);
+
   // —— upsert_body_metric ——
   const bodyDay = '2026-10-07';
   await upsertBodyMetric(bodyDay, { weightKg: 70, bodyFatPct: 15 });
@@ -3273,6 +3524,343 @@ async function main() {
   eq('目标标题子串命中', resolveGoal('卧推', goalPool).ok && (resolveGoal('卧推', goalPool) as { goal: Goal }).goal.id, 'g1');
   check('目标名对不上时不猜', !resolveGoal('并不存在的目标', goalPool).ok);
   check('同名目标不猜，回候选', !resolveGoal('减', [...goalPool, { ...goalPool[1]!, id: 'g3', title: '减脂' }]).ok);
+
+  // ─────────────────────────────────────────────────────────
+  // 同一天的第几次训练
+  //   编号是**推导**出来的（当天按开始时间排序的下标），不落库。这里钉四件事：
+  //   1. 单次的天不带序号，两次以上才带 —— 否则全部历史记录会一夜之间多出后缀
+  //   2. 次序是确定的。AI 补录的会话开始时间都钉在当天中午，同一天补录两次
+  //      就得到两个开始时间完全一样的会话，只按 startedAt 排会数出随机的「第几次」
+  //   3. 补录的会话不许显示钟点（中午不是一个用户真在过的时刻）
+  //   4. get_workouts 必须把 sessionId 和 which 交给模型 —— 这是 2026-10-14 真机上
+  //      「只能新建一次训练、没法往已有的里加」的根因
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ AI 助手：同一天的第几次训练');
+
+  const nlMorning = { id: 'nl-m', startedAt: new Date(2026, 8, 26, 7, 12).getTime() };
+  const nlEvening = { id: 'nl-e', startedAt: new Date(2026, 8, 26, 18, 40).getTime() };
+  const nlSolo = { id: 'nl-s', startedAt: new Date(2026, 8, 27, 9, 0).getTime(), title: '拉日' };
+  // 故意乱序喂进去：编号是算出来的，不该依赖调用方给的顺序
+  const nlLabels = buildSessionLabels([nlEvening, nlSolo, nlMorning]);
+  eq('当天最早的那次是第 1 次', nlLabels.get('nl-m')?.label, '训练（第 1 次）');
+  eq('当天第二次', nlLabels.get('nl-e')?.label, '训练（第 2 次）');
+  eq('which 就是那个序号', nlLabels.get('nl-e')?.which, 2);
+  eq('独苗不带序号', nlLabels.get('nl-s')?.label, '拉日');
+  eq('独苗也算第 1 次', nlLabels.get('nl-s')?.which, 1);
+  eq('归属的那天按 startedAt 算', nlLabels.get('nl-s')?.day, '2026-09-27');
+  eq('当天几次这个数也给出来', nlLabels.get('nl-m')?.dayCount, 2);
+
+  eq('分组内按开始时间升序', (groupByDay([nlEvening, nlMorning]).get('2026-09-26') ?? []).map((s) => s.id).join(','), 'nl-m,nl-e');
+
+  // 两个开始时间一模一样的会话（同一天补录两次就是这个形态）
+  const nlNoon = new Date(2026, 8, 26, 12, 0).getTime();
+  const nlTies = [
+    { id: 'nl-z9', startedAt: nlNoon },
+    { id: 'nl-z1', startedAt: nlNoon },
+  ];
+  const nlTiesA = buildSessionLabels(nlTies);
+  const nlTiesB = buildSessionLabels([...nlTies].reverse());
+  eq(
+    '两个同一时刻的会话也数得出确定的编号（与传入顺序无关）',
+    nlTiesA.get('nl-z9')?.which,
+    nlTiesB.get('nl-z9')?.which,
+  );
+  eq('兜底的次序按 id 升序', nlTiesA.get('nl-z1')?.which, 1);
+
+  eq('补录的会话没有钟点', realStartTime({ startedAt: nlNoon, endedAt: nlNoon }), null);
+  eq('结束了还没开始的会话也没有钟点', realStartTime({ startedAt: nlNoon, endedAt: nlNoon - 1 }), null);
+  eq(
+    '真练过一段时间的会话才有钟点',
+    realStartTime({ startedAt: nlMorning.startedAt, endedAt: nlMorning.startedAt + 3_600_000 }),
+    nlMorning.startedAt,
+  );
+
+  // —— 落库之后，工具真的把 sessionId 和 which 交出去了吗 ——
+  const nlDay = '2026-01-05';
+  const nlDayDate = fromDateStr(nlDay);
+  const nlW1 = await logWorkout({
+    date: nlDay,
+    title: '早上那趟',
+    exercises: [{ exerciseId: pwSquat.id, sets: [{ weightKg: 100, reps: 5 }] }],
+  });
+  const nlW2 = await logWorkout({
+    date: nlDay,
+    exercises: [{ exerciseId: pwPullup.id, sets: [{ weightKg: 0, reps: 8 }] }],
+  });
+  eq('那天建出了两次训练', nlW1.sessionId === nlW2.sessionId ? '同一次' : '两次', '两次');
+
+  type GwSession = { sessionId: string; which: number; label: string; startTime?: string };
+  const nlGw = JSON.parse((await runTool('get_workouts', { from: nlDay, to: nlDay })).json) as {
+    sessions: GwSession[];
+  };
+  eq('那一天查回来两次训练', nlGw.sessions.length, 2);
+  check(
+    '每次都给了 sessionId（没有它模型指认不了某一次训练）',
+    nlGw.sessions.every((s) => typeof s.sessionId === 'string' && s.sessionId.length > 0),
+  );
+  eq(
+    '两次的 sessionId 正确对应刚建的那两次',
+    nlGw.sessions.map((s) => s.sessionId).sort().join(','),
+    [nlW1.sessionId, nlW2.sessionId].sort().join(','),
+  );
+  eq(
+    '同一天的编号是 1 和 2，不会重号',
+    nlGw.sessions.map((s) => s.which).sort().join(','),
+    '1,2',
+  );
+  check(
+    '当天两次以上时标签带序号',
+    nlGw.sessions.every((s) => s.label.includes('第 ') && s.label.includes('次')),
+  );
+  check(
+    '补录的会话不给伪造的钟点',
+    nlGw.sessions.every((s) => s.startTime === undefined),
+  );
+  check(
+    '默认标题的补录会话标签是「训练（第 N 次）」',
+    nlGw.sessions.some((s) => s.label === '训练（第 2 次）' || s.label === '训练（第 1 次）'),
+  );
+
+  // 给其中一次补上真实的起止时间，它才该显示钟点
+  const nlStart = (await getSession(nlW1.sessionId))!.startedAt;
+  await updateSession(nlW1.sessionId, { endedAt: nlStart + 3_600_000 });
+  const nlGw2 = JSON.parse((await runTool('get_workouts', { from: nlDay, to: nlDay })).json) as {
+    sessions: GwSession[];
+  };
+  eq(
+    '补了真实起止之后就有钟点了',
+    nlGw2.sessions.find((s) => s.sessionId === nlW1.sessionId)?.startTime,
+    formatTime(nlStart),
+  );
+  check(
+    '另一次仍然没有钟点',
+    nlGw2.sessions.find((s) => s.sessionId === nlW2.sessionId)?.startTime === undefined,
+  );
+  check(
+    '读了这一趟之后编号没变（同一个库数出来的编号是稳定的）',
+    nlGw2.sessions.find((s) => s.sessionId === nlW1.sessionId)?.which ===
+      nlGw.sessions.find((s) => s.sessionId === nlW1.sessionId)?.which,
+  );
+
+  // ─────────────────────────────────────────────────────────
+  // 版本号
+  //
+  // 之前同一个包有四个互不相同的版本号：package.json 写 0.1.0、iOS 工程的
+  // MARKETING_VERSION 写 1.0、设置页「关于」写死 v0.1.1、导出备份的 appVersion
+  // 也写死 0.1.1（旁边还有一句「这个字段没有任何测试守着，改版本号时记得一起改」）。
+  // 现在只有**一个**来源：package.json 的 version，构建期注入给代码用。
+  // 下面三条就是那个「守着」的测试 —— 版本号飘了会红，不靠人记。
+  //
+  // 读的是磁盘上的文件而不是 import：smoke 是 vite 打包进 .smoke/ 再跑的，
+  // 真去 import 一份 package.json 会被打进产物里，测的就不是仓库里那份了
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 版本号');
+
+  const pkgJson = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
+  eq('package.json 的 version 注入成代码里的 APP_VERSION', APP_VERSION, pkgJson.version);
+  check(
+    '版本号是三段式 x.y.z',
+    /^\d+\.\d+\.\d+$/.test(pkgJson.version),
+    `实际是「${pkgJson.version}」`,
+  );
+
+  const pbxText = readFileSync('ios/App/App.xcodeproj/project.pbxproj', 'utf8');
+  const pbxVersions = pbxText.match(/^\s*MARKETING_VERSION = ([^;]+);/gm) ?? [];
+  eq('iOS 工程的 MARKETING_VERSION 是 Debug/Release 各一处', pbxVersions.length, 2);
+  check(
+    'iOS 工程的 MARKETING_VERSION 和 package.json 一致',
+    pbxVersions.every((line) => line.trim() === `MARKETING_VERSION = ${pkgJson.version};`),
+    `实际是 ${JSON.stringify(pbxVersions.map((l) => l.trim()))}`,
+  );
+  // Info.plist 必须继续引用变量。这条盯的是 agvtool：它会把这俩占位符换成字面量，
+  // 那样 pbxproj 里再改版本号就影响不到打出来的包了（见 scripts/version.mjs 的文件头）
+  const plistText = readFileSync('ios/App/App/Info.plist', 'utf8');
+  check(
+    'Info.plist 的版本字段仍然引用 $(MARKETING_VERSION) / $(CURRENT_PROJECT_VERSION)',
+    plistText.includes('<string>$(MARKETING_VERSION)</string>') &&
+      plistText.includes('<string>$(CURRENT_PROJECT_VERSION)</string>'),
+  );
+
+  // ─────────────────────────────────────────────────────────
+  // 追加到已有的训练（appendToSession）
+  //
+  // 用户真机上的原话：「我想让 LLM 把一组杠铃深蹲跳的数据补录并合并到 9 月 26 日
+  // 的某次训练中，然而它只能新建一次训练，这不是我想要的」。这一段钉的是**追加本身**，
+  // 四件事各一组断言：
+  //   1. 时间戳 —— 用 now() 会把补录的组算进**当前这一周**：用户回看那一周会发现
+  //      那天没多出这一组、而今天多了一组。那一条是 now() 回归的探测器
+  //   2. 显示顺序 —— 钉一个裸的中午，界面按 completedAt 排会把它放到**第一组**，
+  //      而卡上写着「追加到后面」。所以补的组必须晚于这次训练已有的最后一组
+  //   3. setIndex 续号 —— 用 count+1 而不是 max+1，软删过中间一组就会重号
+  //   4. 会话行不许动 —— 只增不改，一个字节都不变
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 追加到已有的训练（appendToSession）');
+
+  // 手写而不用 logWorkout：后者把 startedAt 和 endedAt 都钉在当天中午，
+  // 而这一段的要害正是「往一次下午 15:00 练的训练里追加」
+  const apDay = '2026-01-12';
+  const apD = fromDateStr(apDay);
+  const apT = new Date(2026, 0, 12, 15, 0, 0, 0).getTime();
+  const apSession = newId();
+  const apSquatWe = newId();
+  const apOldSet = newId();
+  await db.sessions.add({
+    id: apSession, startedAt: apT, endedAt: apT + 3_600_000, status: 'completed',
+    title: '下午那趟', createdAt: apT, updatedAt: apT, deletedAt: null,
+  });
+  await db.workoutExercises.add({
+    id: apSquatWe, sessionId: apSession, exerciseId: pwSquat.id, order: 0,
+    exerciseNameSnapshot: '杠铃深蹲', createdAt: apT, updatedAt: apT, deletedAt: null,
+  });
+  await db.sets.add({
+    id: apOldSet, workoutExerciseId: apSquatWe, sessionId: apSession, exerciseId: pwSquat.id,
+    setIndex: 1, weightKg: 100, reps: 5, isWarmup: false,
+    completedAt: apT, createdAt: apT, updatedAt: apT, deletedAt: null,
+  });
+
+  const apSessionBefore = JSON.stringify(await db.sessions.get(apSession));
+  const apRes = await appendToSession({
+    sessionId: apSession,
+    // 一起写两种情形：一个动作这次训练里已经有了（并进去），一个没有（新增块）
+    exercises: [
+      { exerciseId: pwSquat.id, sets: [{ weightKg: 105, reps: 5 }] },
+      { exerciseId: pwPullup.id, sets: [{ weightKg: 0, reps: 8 }, { weightKg: 0, reps: 6 }] },
+    ],
+  });
+  eq('一个动作并进已有的块', apRes.mergedExercises, 1);
+  eq('另一个动作是新增', apRes.addedExercises, 1);
+  eq('写进去三组就是三组', apRes.addedSets, 3);
+
+  const apWes = await listWorkoutExercises(apSession);
+  eq('动作块变成两个', apWes.length, 2);
+  eq('新块的 order 续在后面', apWes[1]!.order, 1);
+  eq('新块快照的是动作此刻的名字', apWes[1]!.exerciseNameSnapshot, pwPullup.name);
+
+  const apSquatSets = await listSetsByWorkoutExercise(apSquatWe);
+  eq('合并的那一组挂在本来的动作块上，不是新起一块', apSquatSets.length, 2);
+  eq('setIndex 续在 2', apSquatSets[1]!.setIndex, 2);
+  eq('补的是这一组的数据', apSquatSets[1]!.weightKg, 105);
+
+  const apAppended = apSquatSets[1]!;
+  eq('补的组算在这次训练那一天（按 startedAt，不是今天）', toDateStr(new Date(apAppended.completedAt)), apDay);
+  eq('和这次训练落在同一周', weekKey(new Date(apAppended.completedAt)), weekKey(new Date(apT)));
+  check(
+    '晚于这次训练已有的最后一组 —— 「追加到后面」不是嘴上说说',
+    apAppended.completedAt > apT,
+    `补的组 ${new Date(apAppended.completedAt).toISOString()} vs 最后一组 ${new Date(apT).toISOString()}`,
+  );
+
+  const apWeekOf = startOfWeek(apD);
+  const apThatWeek = await getSetsInRange(apWeekOf.getTime(), addDays(apWeekOf, 7).getTime());
+  check('训练那一周的窗口里查得到它', apThatWeek.some((s) => s.id === apAppended.id));
+  const apThisWeek = startOfWeek(new Date());
+  const apNowWeek = await getSetsInRange(apThisWeek.getTime(), addDays(apThisWeek, 7).getTime());
+  check(
+    '当前这一周里没有它（completedAt 写成 now() 会让这一条红）',
+    !apNowWeek.some((s) => s.id === apAppended.id),
+  );
+
+  const apOrdered = await listSetsBySession(apSession);
+  check(
+    '整场按时间排下来，补的组排在原有那一组**之后**',
+    apOrdered.findIndex((s) => s.id === apAppended.id) > apOrdered.findIndex((s) => s.id === apOldSet),
+    apOrdered.map((s) => `${s.setIndex}@${s.completedAt - apT}`).join(' '),
+  );
+  eq('会话行一个字节都没变（只增不改）', JSON.stringify(await db.sessions.get(apSession)), apSessionBefore);
+
+  // 同一动作在会话里出现两次（`addWorkoutExercise` 不查重，是可达的）：
+  // 追加到 order 最大的那个 —— 后面那个才是用户最后写的
+  const apDupWe = newId();
+  await db.workoutExercises.add({
+    id: apDupWe, sessionId: apSession, exerciseId: pwSquat.id, order: 5,
+    exerciseNameSnapshot: '杠铃深蹲', createdAt: apT, updatedAt: apT, deletedAt: null,
+  });
+  await appendToSession({
+    sessionId: apSession,
+    exercises: [{ exerciseId: pwSquat.id, sets: [{ weightKg: 110, reps: 3 }] }],
+  });
+  eq('并到 order 最大的那一块上', (await listSetsByWorkoutExercise(apDupWe))[0]?.weightKg, 110);
+  eq('另一块没被动', (await listSetsByWorkoutExercise(apSquatWe)).length, 2);
+
+  // setIndex 必须是「活着的最大的 + 1」，不是「个数 + 1」：
+  // 软删掉中间一组之后个数会比最大 index 小，新组就会拿到一个已经被人占着的号
+  const apDelSession = newId();
+  const apDelWe = newId();
+  const apDelSet2 = newId();
+  await db.sessions.add({
+    id: apDelSession, startedAt: apT, endedAt: apT + 600_000, status: 'completed',
+    createdAt: apT, updatedAt: apT, deletedAt: null,
+  });
+  await db.workoutExercises.add({
+    id: apDelWe, sessionId: apDelSession, exerciseId: pwSquat.id, order: 0,
+    exerciseNameSnapshot: '杠铃深蹲', createdAt: apT, updatedAt: apT, deletedAt: null,
+  });
+  for (const i of [1, 2, 3]) {
+    await db.sets.add({
+      id: i === 2 ? apDelSet2 : newId(), workoutExerciseId: apDelWe, sessionId: apDelSession,
+      exerciseId: pwSquat.id, setIndex: i, weightKg: 60 + i, reps: 5, isWarmup: false,
+      completedAt: apT + i, createdAt: apT, updatedAt: apT, deletedAt: null,
+    });
+  }
+  await deleteSet(apDelSet2);
+  await appendToSession({
+    sessionId: apDelSession,
+    exercises: [{ exerciseId: pwSquat.id, sets: [{ weightKg: 90, reps: 5 }] }],
+  });
+  const apDelSets = await listSetsByWorkoutExercise(apDelWe);
+  eq('活着的还是「原来剩下的两组 + 新补的一组」', apDelSets.length, 3);
+  eq('新组的 setIndex 是 4：count+1 会给 3，和活着的第 3 组撞号', apDelSets[2]!.setIndex, 4);
+  eq('这一块里没有重号', new Set(apDelSets.map((s) => s.setIndex)).size, apDelSets.length);
+  const apDelOrdered = await listSetsBySession(apDelSession);
+  eq('排出来就是 1、3、4（第 2 组被软删了）', apDelOrdered.map((s) => s.setIndex).join(','), '1,3,4');
+  eq('补到最后的那一组确实在整场最后', apDelOrdered[apDelOrdered.length - 1]?.weightKg, 90);
+
+  // 抛错必须整次回滚：写半截比不写更糟
+  const apCountsBefore = `${await db.sets.count()}/${await db.workoutExercises.count()}`;
+  const apThrew = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  check(
+    '训练不存在时抛错',
+    await apThrew(() =>
+      appendToSession({
+        sessionId: 'no-such-session',
+        exercises: [{ exerciseId: pwSquat.id, sets: [{ weightKg: 1, reps: 1 }] }],
+      }),
+    ),
+  );
+  check(
+    '动作解析不出来时抛错（哪怕前面那个动作块已经建好了）',
+    await apThrew(() =>
+      appendToSession({
+        sessionId: apSession,
+        exercises: [
+          { exerciseId: plank.id, sets: [{ weightKg: 0, reps: 1 }] },
+          { exerciseId: 'no-such-exercise', sets: [{ weightKg: 1, reps: 1 }] },
+        ],
+      }),
+    ),
+  );
+  await deleteSession(apDelSession);
+  check(
+    '往已删除的训练里追加会抛错',
+    await apThrew(() =>
+      appendToSession({
+        sessionId: apDelSession,
+        exercises: [{ exerciseId: pwSquat.id, sets: [{ weightKg: 1, reps: 1 }] }],
+      }),
+    ),
+  );
+  eq(
+    '抛错时 sets/workoutExercises 一张表都没多一行（事务回滚）',
+    `${await db.sets.count()}/${await db.workoutExercises.count()}`,
+    apCountsBefore,
+  );
 
   await db.delete();
 

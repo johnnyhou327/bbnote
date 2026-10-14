@@ -18,7 +18,8 @@ import { ConfirmSheet, Empty, Header, Stat, StatRow } from '../components/ui';
 import { SetEditor, draftFromSet, parseDraft } from '../components/SetEditor';
 import { useExercises, useSession, useSessions, useTrainingStats } from '../hooks/useData';
 import { useNav } from '../nav';
-import { formatDuration, humanDay, toDateStr, todayStr } from '../lib/date';
+import { formatDuration, formatTime, humanDay, toDateStr, todayStr } from '../lib/date';
+import { buildSessionLabels, realStartTime } from '../lib/sessionLabel';
 import {
   APPROACH_RATIO,
   MUSCLE_LEVEL_LABEL,
@@ -130,6 +131,15 @@ export function HistoryScreen() {
 function CalendarPane({ summaries }: { summaries: Summary[] }) {
   const nav = useNav();
 
+  // 「当天第几次」。**必须喂完整的一份会话表**：只拿当天那几条算，会给出
+  // 「这天只有一次」而漏掉「当天第 2 次」。`useSessions` 就是完整的一份
+  // （全表、按 startedAt 倒序），和 AI 写工具那边算序号用的同一个函数 —— 两处
+  // 数出两个编号的话，用户在聊天里看到「第 2 次」、回历史页却是另一次
+  const labels = useMemo(
+    () => buildSessionLabels(summaries.map((s) => s.session)),
+    [summaries],
+  );
+
   const marks = useMemo(() => {
     const m = new Map<DateStr, DayMark>();
     for (const s of summaries) {
@@ -165,27 +175,35 @@ function CalendarPane({ summaries }: { summaries: Summary[] }) {
         </div>
       ) : (
         <div className="card card--flush">
-          {dayList.map((s) => (
-            <button
-              key={s.session.id}
-              className="row row--tap"
-              style={{ width: '100%', textAlign: 'left' }}
-              onClick={() => nav.push({ name: 'session', sessionId: s.session.id })}
-            >
-              <div className="row__main">
-                <div className="row__title">{s.session.title || '训练'}</div>
-                <div className="row__sub">
-                  {s.setCount} 组
-                  {s.volume > 0 && ` · ${Math.round(s.volume).toLocaleString('zh-CN')} kg`}
-                  {s.durationMs > 0 && ` · ${formatDuration(s.durationMs)}`}
+          {dayList.map((s) => {
+            // 一天两次时标题变成「训练（第 2 次）」；当天只有一次就还是原来的样子
+            const label = labels.get(s.session.id)?.label ?? (s.session.title || '训练');
+            // 钟点只在真有的时候显示。AI 补录的会话 startedAt === endedAt === 当天中午
+            // （见 repo 的 logWorkout），对它写「12:00 开始」是在编造一个用户从没在过的时刻
+            const at = realStartTime(s.session);
+            return (
+              <button
+                key={s.session.id}
+                className="row row--tap"
+                style={{ width: '100%', textAlign: 'left' }}
+                onClick={() => nav.push({ name: 'session', sessionId: s.session.id })}
+              >
+                <div className="row__main">
+                  <div className="row__title">{label}</div>
+                  <div className="row__sub">
+                    {at !== null && `${formatTime(at)} 开始 · `}
+                    {s.setCount} 组
+                    {s.volume > 0 && ` · ${Math.round(s.volume).toLocaleString('zh-CN')} kg`}
+                    {s.durationMs > 0 && ` · ${formatDuration(s.durationMs)}`}
+                  </div>
                 </div>
-              </div>
-              {/* 没结束的训练也在历史里。不给个标记的话，它看起来就是一条
-                  「没有时长」的普通记录 */}
-              {s.session.status === 'in_progress' && <span className="badge">进行中</span>}
-              <span className="row__chevron">›</span>
-            </button>
-          ))}
+                {/* 没结束的训练也在历史里。不给个标记的话，它看起来就是一条
+                    「没有时长」的普通记录 */}
+                {s.session.status === 'in_progress' && <span className="badge">进行中</span>}
+                <span className="row__chevron">›</span>
+              </button>
+            );
+          })}
         </div>
       )}
     </>
@@ -376,6 +394,9 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   const nav = useNav();
   const session = useSession(sessionId);
   const exercises = useExercises(true);
+  // 这一层只拿得到 sessionId（useSession），算不出「当天第几次」——
+  // 序号要拿同一天的全部兄弟会话才数得出来，所以整份都取回来
+  const allSessions = useSessions();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editing, setEditing] = useState<SetEntry | null>(null);
 
@@ -395,6 +416,12 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
     return m;
   }, [exercises]);
 
+  // 与历史列表、与 AI 写工具同一处实现（lib/sessionLabel）
+  const label = useMemo(
+    () => (allSessions ? buildSessionLabels(allSessions).get(sessionId) : undefined),
+    [allSessions, sessionId],
+  );
+
   if (!session) {
     return (
       <>
@@ -409,17 +436,22 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   const sets = data?.sets ?? [];
   const working = workingSets(sets);
   const durationMs = (session.endedAt ?? session.startedAt) - session.startedAt;
+  // AI 补录的会话 startedAt === endedAt，算出来的时长是 0。那不是「练了 0 分钟」，
+  // 而是「这次补录没有时长」—— 有真实起止的训练才给时长和钟点
+  const at = realStartTime(session);
 
   return (
     <>
       <Header
-        title={session.title || '训练'}
+        title={label?.label ?? (session.title || '训练')}
         // 还没结束的训练算不出时长。endedAt 为空时 durationMs 是 0，写「0 分钟」
         // 会让人以为自己练了 0 分钟，而不是「正在练」
         sub={
           session.status === 'in_progress'
             ? `${humanDay(session.startedAt)} · 进行中`
-            : `${humanDay(session.startedAt)} · ${formatDuration(durationMs)}`
+            : at !== null
+              ? `${humanDay(session.startedAt)} · ${formatTime(at)} 开始 · ${formatDuration(durationMs)}`
+              : humanDay(session.startedAt)
         }
         onBack={() => nav.back()}
       />
@@ -439,8 +471,14 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
             />
             <Stat
               label="时长"
-              value={session.status === 'in_progress' ? '进行中' : Math.round(durationMs / 60_000)}
-              unit={session.status === 'in_progress' ? undefined : '分'}
+              value={
+                session.status === 'in_progress'
+                  ? '进行中'
+                  : at !== null
+                    ? Math.round(durationMs / 60_000)
+                    : '—'
+              }
+              unit={session.status === 'in_progress' || at === null ? undefined : '分'}
             />
           </StatRow>
         </div>
