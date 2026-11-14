@@ -1556,9 +1556,9 @@ async function main() {
     [...block.matchAll(/--([a-z0-9-]+)\s*:/g)].map((m) => m[1]!).sort();
   const rootTokens = tokensIn(cssBlock(':root'));
   const expectedTokens = [...THEME_TOKENS].sort();
-  eq('THEME_TOKENS 共 23 个', expectedTokens.length, 23);
+  eq('THEME_TOKENS 共 24 个', expectedTokens.length, 24);
   // :root 里还有布局类令牌（半径、安全区），颜色令牌是它的子集；
-  // 每个主题块则应当**恰好**是这 23 个 —— 多出来的没人用，少了就是漏改
+  // 每个主题块则应当**恰好**是这 24 个 —— 多出来的没人用，少了就是漏改
   check(
     ':root 定义了全部颜色令牌',
     expectedTokens.every((t) => rootTokens.includes(t)),
@@ -1569,6 +1569,37 @@ async function main() {
     check(`主题「${t.name}」有 CSS 块`, block.length > 0);
     eq(`主题「${t.name}」覆盖全部令牌`, tokensIn(block).join(','), expectedTokens.join(','));
   }
+
+  // 背景质地：默认主题的图案写在 :root 里（没设 data-theme 时也要有），
+  // 其余四套写在各自的块里。五张图案必须是五种不同的东西 ——
+  // 抄错一套的表现是「换了主题只有颜色变、质地没变」，很难一眼看出来。
+  const textureOf = (id: string): string => {
+    const block = id === DEFAULT_THEME ? cssBlock(':root') : cssBlock(`[data-theme='${id}']`);
+    const m = block.match(/--bg-texture:\s*([\s\S]*?);/);
+    return m ? m[1]!.trim() : '';
+  };
+  check(
+    '每套主题都有背景质地（URL 或渐变）',
+    THEMES.every((t) => /url\(|gradient\(/.test(textureOf(t.id))),
+    THEMES.map((t) => `${t.id}:${textureOf(t.id).slice(0, 20)}`).join(' '),
+  );
+  const textures = THEMES.map((t) => textureOf(t.id));
+  eq('五套主题的质地互不相同', new Set(textures).size, THEMES.length);
+  check(
+    '每套主题标了质地名，且不重复',
+    THEMES.every((t) => t.texture.length > 0) &&
+      new Set(THEMES.map((t) => t.texture)).size === THEMES.length,
+    THEMES.map((t) => `${t.id}:${t.texture}`).join(' '),
+  );
+  // .app 真的把质地铺上去了才算数；木纹那套额外拉满一屏（避免横向接缝）
+  check(
+    '.app 铺的是主题给的背景质地',
+    /\.app\s*\{[^}]*background-image:\s*var\(--bg-texture\)/.test(themeCss),
+  );
+  check(
+    '木纹按整屏高度拉伸，不按小方块拼',
+    /\[data-theme='terracotta'\]\s+\.app\s*\{[^}]*background-size:\s*240px 100%/.test(themeCss),
+  );
   // 地址栏底色必须等于该主题的 --bg，否则 iOS 状态栏和页面之间会有一条色差
   const bgOf = (id: string) => cssBlock(`[data-theme='${id}']`).match(/--bg:\s*(#[0-9a-fA-F]{3,8})/)?.[1];
   check(

@@ -20,6 +20,8 @@ export interface ThemeMeta {
   id: ThemeId;
   name: string;
   tagline: string;
+  /** 背景质地，只用来在主题页上写一行字；真正的图案在 CSS 的 --bg-texture 里 */
+  texture: string;
   scheme: 'dark' | 'light';
   /** 地址栏/状态栏底色，必须等于该主题的 --bg（测试守着） */
   themeColor: string;
@@ -32,6 +34,7 @@ export const THEMES: ThemeMeta[] = [
     id: 'obsidian',
     name: '黑曜',
     tagline: '当前主题，冷调深色，蓝作主色',
+    texture: '岩石',
     scheme: 'dark',
     themeColor: '#0b0b0f',
     swatches: ['#0b0b0f', '#1e1e27', '#5b8cff', '#ffb340'],
@@ -40,6 +43,7 @@ export const THEMES: ThemeMeta[] = [
     id: 'mist',
     name: '晨雾',
     tagline: '浅色，冷灰蓝，像清晨没散的雾',
+    texture: '磨砂',
     scheme: 'light',
     themeColor: '#eef1f5',
     swatches: ['#eef1f5', '#ffffff', '#3f6fb5', '#b57324'],
@@ -48,6 +52,7 @@ export const THEMES: ThemeMeta[] = [
     id: 'neon',
     name: '霓虹',
     tagline: '深色，品红与青，夜里招牌的光',
+    texture: '金属',
     scheme: 'dark',
     themeColor: '#0a0710',
     swatches: ['#0a0710', '#1d1529', '#ff3fa4', '#5ce1e6'],
@@ -56,6 +61,7 @@ export const THEMES: ThemeMeta[] = [
     id: 'terracotta',
     name: '赤陶',
     tagline: '暖色，砖红与米白，晒过的陶土',
+    texture: '木质',
     scheme: 'light',
     themeColor: '#f7f0e8',
     swatches: ['#f7f0e8', '#fffaf4', '#c05a2e', '#a97a1f'],
@@ -64,6 +70,7 @@ export const THEMES: ThemeMeta[] = [
     id: 'polar',
     name: '极夜',
     tagline: '纯黑与金，极夜里唯一的光',
+    texture: '皮质',
     scheme: 'dark',
     themeColor: '#000000',
     swatches: ['#000000', '#121212', '#e0b558', '#ffd479'],
@@ -151,9 +158,9 @@ export function useThemeId(): ThemeId {
 }
 
 /**
- * 主题必须覆盖的全部颜色令牌（`global.css` 的 `:root` 与每个主题块）。
- * smoke 拿它做两件事：每个块是否齐全、有没有引用了不存在的令牌。
- * 新增/删除令牌时，这里和 CSS 要一起改 —— 那条断言就是防止漏改的。
+ * 主题必须覆盖的全部令牌（`global.css` 的 `:root` 与每个主题块）：23 个颜色
+ * 加 1 个背景质地。smoke 拿它做两件事：每个块是否齐全、有没有引用了不存在的
+ * 令牌。新增/删除令牌时，这里和 CSS 要一起改 —— 那条断言就是防止漏改的。
  */
 export const THEME_TOKENS = [
   'bg',
@@ -179,4 +186,5 @@ export const THEME_TOKENS = [
   'banner-accent-text',
   'banner-warn-text',
   'gold-ink',
+  'bg-texture',
 ] as const;

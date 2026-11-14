@@ -1925,6 +1925,11 @@ async function main() {
       ['黑曜', '晨雾', '霓虹', '赤陶', '极夜'].every((n) => has(n)),
       text().slice(0, 400),
     );
+    check(
+      '五套主题的质地名都写在卡片上',
+      ['岩石质地', '磨砂质地', '金属质地', '木质质地', '皮质质地'].every((n) => has(n)),
+      text().slice(0, 600),
+    );
     await clickAria('主题 晨雾');
     eq(
       '点一下就换了主题',
