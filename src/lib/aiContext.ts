@@ -1,5 +1,10 @@
-import type { AIMessage, DateStr, GoalMetric, MuscleGroup, Sex } from '../db/types';
-import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT, MUSCLE_GROUP_LABEL } from '../db/types';
+import type { AIMessage, DateStr, DerivedAgg, GoalMetric, MuscleGroup, Sex } from '../db/types';
+import {
+  DERIVED_AGG_LABEL,
+  GOAL_METRIC_LABEL,
+  GOAL_METRIC_UNIT,
+  MUSCLE_GROUP_LABEL,
+} from '../db/types';
 import { goalAchieved } from './calc';
 import type { ChatTurn } from './llm';
 
@@ -99,6 +104,21 @@ export interface AIContextSnapshot {
     /** 分项。label 为空串表示单值指标，不显示分项名 */
     parts: { label: string; value: number }[];
   }[];
+  /**
+   * 自动计算的指标（例如「最大握力」= 当日握力的全历史最大值）。
+   * 值是现算的，不是某一天的一条记录 —— 摘要里必须带上来源和算法，
+   * 否则模型会把它当成「某天测出来的一个数」
+   */
+  derivedMetrics: {
+    label: string;
+    unit: string;
+    decimals: number;
+    agg: DerivedAgg;
+    sourceLabel: string;
+    parts: { label: string; value: number }[];
+    latestSourceDate: DateStr | null;
+    sourceRecordCount: number;
+  }[];
   goals: {
     title: string;
     metric: GoalMetric;
@@ -139,12 +159,14 @@ export function buildSystemPrompt(): string {
     '6. 用户要训练计划时，先确认每周能练几天、有没有伤病，再给方案，不要一上来给一份 12 周的完整计划。',
     '7. 你不是医生。涉及疼痛、伤病、用药、极端减重时，先建议就医或咨询专业人士，不给具体医疗方案。',
     '8. 与训练无关的闲聊可以简短回应，然后拉回训练与身体数据。',
-    '9. 你也能修改这台设备上的数据（动作库、训练记录、身体数据、身体指标库、目标）。但每一次写都会先在用户面前弹一张确认卡，**用户点了确认之后才会真的写入**。所以调完写工具只能说「我整理好了，等你确认」，绝不能说「已经加好了」「已经记上了」；没调工具就更不能那么说。',
+    '9. 你也能修改这台设备上的数据（动作库、训练记录、身体数据、身体指标库、自动计算指标、目标）。但每一次写都会先在用户面前弹一张确认卡，**用户点了确认之后才会真的写入**。所以调完写工具只能说「我整理好了，等你确认」，绝不能说「已经加好了」「已经记上了」；没调工具就更不能那么说。',
     '10. 写之前先查、绝不编造用户没说的数字：建动作或建指标前先查有没有同名的，记训练前把用户说的动作名解析成确切的动作，建目标前先拿到当前的体重/纪录值。用户只说「我练了硬拉」而没说重量次数时，必须先问清楚 —— 每一组的重量和次数都要用户明确说过，一组都不许替他填。',
     '11. 工具结果里带 `denied: true` 表示用户拒绝了这次写入。不要重试同一个写，也不要假装写成功了；可以问问他哪里不对、想怎么改，或者换个说法再提一次。',
     '12. 你没有删除能力，也不能改或删已经记下的组：动作和指标只能归档（归档不是删除，历史记录照常保留），训练记录、身体数据、目标都不能删。往一次训练里**加**新组是 `append_to_session` 的事。用户要删要改的时候，让他自己去相应的页面操作。',
     '13. 往已有的训练里补数据用 `append_to_session`，不要用 `log_workout` 再新建一次。用户说「补录到某天那次训练里」「那天第二次再加一组」「漏记的几组并进去」时就是它。**一天可能练两次**（早上一次晚上一次），所以动手前先用 `get_workouts` 看清那天有哪几次训练，再用 `which`（当天第几次，1 起）或 `sessionId` 指名道姓；那天有两次以上、而用户没说清是哪一次时，先问清楚，不要猜。只有补录一次**还没记过**的完整训练时才用 `log_workout`。',
     '14. 数据里的「皮褶体脂」是用体脂钳三处皮褶（毫米）按 Jackson-Pollock 三处法 + Siri 公式现算的**估算值**，不是手输或体脂秤的正式体脂率。引用时必须说明这是估算、来源是什么，并且和手输的体脂率分开说；两者差 3–5 个百分点是正常的，不要拿其中一个去否定另一个。用户资料里没填性别或生日时算不出来，如实说缺资料，不要猜年龄。',
+    '15. 「自动计算的指标」（例如「最大握力」= 来源指标的全历史最大值）是每次打开都按来源的全部历史**现算**的当前值，不是某一天手测的一条记录。引用时要说清算法和来源（「按当日握力的全部历史取最大」），不要说成「9 月 2 日测出 55kg」；这类指标也不能手动记录，要记原始读数就去记它的来源指标。',
+    '16. 用户想建一个「从历史里自动取最大值/最小值/最新一次/平均/累计」的指标时，用 `create_derived_metric`（算法只有 max、min、latest、mean、sum 这五种，不支持写公式），**不要**用 `create_measure_type` 建一个空指标再让用户手填。也不要基于另一个自动计算的指标再建一个（v1 不支持嵌套）。',
   ].join('\n');
 }
 
@@ -350,6 +372,29 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
         .join(' / ');
       const unit = m.unit ? ` ${m.unit}` : '';
       out.push(`${m.label}：${parts}${unit}（${md(m.date)}）`);
+    }
+  }
+
+  // —— 自动计算的指标 ——
+  // 与上面的「其他指标」分开写：那些是某天的读数，这些是随历史变化的当前值。
+  // 混在一段里，模型很容易回一句「9 月 2 日最大握力 55kg」，听起来像那天测的
+  if (snap.derivedMetrics.length > 0) {
+    out.push('## 自动计算的指标（按来源的全部历史现算，不是某一天的记录）');
+    for (const d of snap.derivedMetrics) {
+      const parts = d.parts
+        .map((p) =>
+          p.label === '' ? p.value.toFixed(d.decimals) : `${p.label} ${p.value.toFixed(d.decimals)}`,
+        )
+        .join(' / ');
+      const unit = d.unit ? ` ${d.unit}` : '';
+      const value = parts === '' ? '还没有可算的记录' : `${parts}${unit}`;
+      const tail =
+        d.sourceRecordCount > 0
+          ? `，来自「${d.sourceLabel}」的 ${d.sourceRecordCount} 条记录${
+              d.latestSourceDate ? `，最近一条 ${md(d.latestSourceDate)}` : ''
+            }`
+          : '';
+      out.push(`${d.label}：${value}（${DERIVED_AGG_LABEL[d.agg]}${tail}）`);
     }
   }
 

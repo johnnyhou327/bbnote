@@ -1,4 +1,6 @@
 import {
+  DERIVED_AGGS,
+  DERIVED_AGG_LABEL,
   EQUIPMENT_LABEL,
   EQUIPMENTS,
   GOAL_METRICS,
@@ -13,8 +15,10 @@ import {
   MEASURE_CATEGORY_LABEL,
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
+  SINGLE_COMPONENT_KEY,
   type BodyMetric,
   type DateStr,
+  type DerivedAgg,
   type Exercise,
   type Goal,
   type GoalMetric,
@@ -26,6 +30,7 @@ import {
 } from '../db/types';
 import {
   appendToSession,
+  createDerivedMeasureType,
   createExercise,
   createGoal,
   createMeasureType,
@@ -49,6 +54,7 @@ import {
   logWorkout,
   type LogWorkoutSetInput,
   renameComponentLabel,
+  setDerivedAgg,
   updateExercise,
   updateGoal,
   updateMeasureType,
@@ -58,6 +64,7 @@ import {
 import { computeRecord, goalAchieved, roundTo, weightTrend } from './calc';
 import { addDays, ageOn, formatTime, fromDateStr, toDateStr, todayStr } from './date';
 import { CALIPER_METHOD, CALIPER_SITES, SEX_LABEL, caliperBodyFat, resolveCaliper } from './bodyFat';
+import { computeDerived, describeDerived } from './derivedMetrics';
 import type { ToolDef } from './llm';
 import { buildSessionLabels, realStartTime, type SessionLabel } from './sessionLabel';
 
@@ -203,7 +210,7 @@ export const AI_READ_TOOLS: ToolDef[] = [
   {
     name: 'get_measurements',
     description:
-      '其他身体指标（围度、血压、握力这类自定义指标）。**不给 metric 时只返回指标清单**，要具体数值时再带 metric 调一次。',
+      '其他身体指标（围度、血压、握力这类自定义指标）。**不给 metric 时只返回指标清单**，要具体数值时再带 metric 调一次。自动计算的指标（清单里带 derived 字段的）返回的是现算值，没有逐条记录。',
     parameters: {
       type: 'object',
       properties: {
@@ -397,7 +404,7 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
   },
   {
     name: 'create_measure_type',
-    description: `${WRITE_PREFIX}往指标库里加一个新指标（例如「腰围」「血压」「皮褶」）。**先调 get_measurements 不带 metric 看完整清单查重**，同名已经存在时改用 update_measure_type。加入每日记录（tracked）的指标会出现在每天的身体记录弹层里。`,
+    description: `${WRITE_PREFIX}往指标库里加一个**手输**的新指标（例如「腰围」「血压」「皮褶」）。**先调 get_measurements 不带 metric 看完整清单查重**，同名已经存在时改用 update_measure_type。加入每日记录（tracked）的指标会出现在每天的身体记录弹层里。要建「从历史里自动取最大值/平均」这类指标，用 create_derived_metric，不要用这个。`,
     parameters: {
       type: 'object',
       properties: {
@@ -432,6 +439,63 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
         category: { type: 'string', enum: MEASURE_CATEGORIES, description: '新的分类' },
         decimals: { type: 'number', description: '新的小数位，0–2' },
         tracked: { type: 'boolean', description: 'true 加入每日记录，false 移出' },
+        archived: { type: 'boolean', description: 'true 归档，false 取消归档' },
+        componentLabels: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '新的分项名，个数必须和现有分项完全一致',
+        },
+      },
+      required: ['metric'],
+    },
+  },
+  {
+    name: 'create_derived_metric',
+    description: `${WRITE_PREFIX}建一个**自动计算**的指标：数值不是手输的，而是从另一个指标的现有记录里按固定算法算出来。例如源指标是「当日握力」（左手/右手），算法选 max，就得到一个「历史最大握力」。支持的算法只有 max / min / latest / mean / sum 这五种固定聚合，不能写公式、也不能基于另一个自动计算的指标再算。每次打开都按源指标的历史现算，改了历史记录它立刻跟着变。**先 get_measurements 确认源指标的名字和分项**。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        label: { type: 'string', description: '新指标名，例如「最大握力」，最多 30 字' },
+        source: { type: 'string', description: '数据来源指标的名字或 id，例如「当日握力」' },
+        agg: {
+          type: 'string',
+          enum: DERIVED_AGGS,
+          description:
+            '算法：max 全历史最大值、min 最小值、latest 最新一次、mean 平均值、sum 累计。想「从历史里取最大值」就用 max',
+        },
+        components: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            '从源指标取哪几个分项（填分项名），最多 4 个。省略 = 源指标的全部分项',
+        },
+        unit: { type: 'string', description: '单位。省略则沿用源指标' },
+        category: {
+          type: 'string',
+          enum: MEASURE_CATEGORIES,
+          description: '分类。省略则沿用源指标',
+        },
+        decimals: { type: 'number', description: '保留几位小数，0–2。省略则沿用源指标' },
+      },
+      required: ['label', 'source', 'agg'],
+    },
+  },
+  {
+    name: 'update_derived_metric',
+    description: `${WRITE_PREFIX}改一个自动计算的指标：换算法（例如从最大值改成平均值）、改名、单位、分类、小数位、分项名、归档。**来源指标不能换** —— 要换来源就新建一个。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        metric: { type: 'string', description: '自动计算指标的名字或 id' },
+        agg: {
+          type: 'string',
+          enum: DERIVED_AGGS,
+          description: '新的算法：max / min / latest / mean / sum',
+        },
+        label: { type: 'string', description: '新的指标名' },
+        unit: { type: 'string', description: '新的单位。传空串表示去掉单位' },
+        category: { type: 'string', enum: MEASURE_CATEGORIES, description: '新的分类' },
+        decimals: { type: 'number', description: '新的小数位，0–2' },
         archived: { type: 'boolean', description: 'true 归档，false 取消归档' },
         componentLabels: {
           type: 'array',
@@ -1042,6 +1106,16 @@ function measureTypeBrief(t: MeasureType, lastDate: DateStr | null): Args {
     // 分项：血压的收缩压/舒张压、握力的左右手。单值指标只有一个分项
     components: t.components.map((c) => ({ key: c.key, label: c.label })),
     lastDate,
+    // 自动计算的指标：值是算出来的，没有自己的记录
+    ...(t.derived
+      ? {
+          derived: {
+            agg: t.derived.agg,
+            aggLabel: DERIVED_AGG_LABEL[t.derived.agg],
+            sourceTypeId: t.derived.sourceTypeId,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1099,6 +1173,30 @@ async function toolGetMeasurements(args: Args): Promise<ToolOutcome> {
       },
       label: '指标对不上',
       ok: false,
+    };
+  }
+
+  // 自动计算的指标没有自己的记录，给模型「现算出来的当前值」，别让它对着
+  // 一张空 records 表得出「一次都没记过」的结论
+  if (picked.derived) {
+    const source = types.find((t) => t.id === picked.derived!.sourceTypeId);
+    const computed = computeDerived(picked, all);
+    const nameOf = (label: string) => label.trim() || picked.label;
+    return {
+      payload: {
+        type: measureTypeBrief(picked, computed.latestDate),
+        definition: describeDerived(picked, source),
+        values: Object.fromEntries(
+          picked.components.map((c) => [nameOf(c.label), computed.values[c.key] ?? null]),
+        ),
+        dates: Object.fromEntries(
+          picked.components.map((c) => [nameOf(c.label), computed.dates[c.key] ?? null]),
+        ),
+        sourceRecordCount: computed.sourceCount,
+        latestSourceDate: computed.latestDate,
+        note: '这是自动算出来的当前值，由来源指标的全部历史现算，不是一条可以手输的记录',
+      },
+      label: `自动指标 ${picked.label}`,
     };
   }
 
@@ -2203,6 +2301,13 @@ async function planUpsertMeasure(args: Args): Promise<PrepareResult> {
       candidates: hits.slice(0, 20).map((t) => ({ id: t.id, label: t.label })),
     });
   }
+  if (picked.derived) {
+    const source = types.find((t) => t.id === picked.derived!.sourceTypeId);
+    return plain(NAME, LABEL, {
+      error: `「${picked.label}」是自动计算的指标（${DERIVED_AGG_LABEL[picked.derived.agg]} · 来自「${source?.label ?? '已删除的指标'}」），不能手动记录`,
+      hint: '要记原始读数，去记它的来源指标；要换成手输指标请用 create_measure_type 新建一个',
+    });
+  }
 
   const rawValues = args['values'];
   if (!Array.isArray(rawValues) || rawValues.length === 0) {
@@ -2485,6 +2590,13 @@ async function planUpdateMeasureType(args: Args): Promise<PrepareResult> {
       candidates: hits.slice(0, 20).map((t) => ({ id: t.id, label: t.label })),
     });
   }
+  // 自动计算的指标走另一个工具：改它的 label/单位没问题，但每日记录、分项、
+  // 算法这些边界不同，混在一个工具里模型很容易把两种指标当成一种
+  if (picked.derived) {
+    return plain(NAME, LABEL, {
+      error: `「${picked.label}」是自动计算的指标，要用 update_derived_metric 改`,
+    });
+  }
 
   const labelText = readText(args, 'label');
   if (labelText.given && (labelText.value === null || labelText.value.length > MAX_MEASURE_LABEL)) {
@@ -2605,6 +2717,379 @@ async function planUpdateMeasureType(args: Args): Promise<PrepareResult> {
           label: `改指标 ${picked.label}`,
           payload: {
             metric: after ? measureTypeBrief(after, null) : null,
+            ...(ignored.length > 0 ? { ignored } : {}),
+            note_msg: '已经改好',
+          },
+        };
+      },
+    },
+  };
+}
+
+// —— 自动计算指标 ——
+
+/** 派生指标当前值的紧凑写法，用在确认卡和工具结果里 */
+function derivedValueText(
+  type: Pick<MeasureType, 'label' | 'unit' | 'decimals' | 'components'>,
+  computed: { values: Record<string, number> },
+): string {
+  const parts = type.components
+    .map((c) => {
+      const v = computed.values[c.key];
+      if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+      const n = v.toFixed(type.decimals);
+      return c.label.trim() === '' ? n : `${c.label} ${n}`;
+    })
+    .filter((s): s is string => s !== null);
+  if (parts.length === 0) return '（还没有可算的记录）';
+  return `${parts.join(' / ')}${type.unit ? ` ${type.unit}` : ''}`;
+}
+
+/** 与 repo 里一致的临时 type：用于在落库前预览「建好之后会算成什么」 */
+function previewDerivedType(
+  label: string,
+  unit: string,
+  decimals: number,
+  source: MeasureType,
+  agg: DerivedAgg,
+  keys: string[],
+): Pick<MeasureType, 'label' | 'unit' | 'decimals' | 'components' | 'derived'> {
+  const single = keys.length === 1;
+  return {
+    label,
+    unit,
+    decimals,
+    components: single
+      ? [{ key: SINGLE_COMPONENT_KEY, label: '' }]
+      : keys.map((key, i) => ({
+          key: `c${i + 1}`,
+          label: source.components.find((c) => c.key === key)?.label ?? `第 ${i + 1} 项`,
+        })),
+    derived: { sourceTypeId: source.id, agg, componentKeys: keys },
+  };
+}
+
+const CREATE_DERIVED_FIELDS = ['label', 'source', 'agg', 'components', 'unit', 'category', 'decimals'];
+
+async function planCreateDerivedMetric(args: Args): Promise<PrepareResult> {
+  const NAME = 'create_derived_metric';
+  const LABEL = '建自动指标';
+  const labelText = readText(args, 'label');
+  if (!labelText.given || labelText.value === null) {
+    return plain(NAME, LABEL, { error: '必须给 label（新指标名）' });
+  }
+  const label = labelText.value;
+  if (label.length > MAX_MEASURE_LABEL) {
+    return plain(NAME, LABEL, {
+      error: `指标名太长（${label.length} 字），最多 ${MAX_MEASURE_LABEL} 字`,
+    });
+  }
+
+  const sourceQ = readString(args, 'source');
+  if (sourceQ === null) return plain(NAME, LABEL, { error: '必须给 source（来源指标）' });
+  const types = await listMeasureTypes(true);
+  const source = pickMeasureType(sourceQ, types);
+  if (!source) {
+    const ql = sourceQ.toLowerCase();
+    const hits = types.filter((t) => t.label.toLowerCase().includes(ql));
+    return plain(NAME, LABEL, {
+      error:
+        (hits.length > 1
+          ? `「${sourceQ}」匹配到多个指标，挑一个用它的 id 重试`
+          : `库里没有叫做「${sourceQ}」的指标`) + '。不带 metric 调 get_measurements 可以看完整清单',
+      candidates: hits.slice(0, 20).map((t) => ({ id: t.id, label: t.label })),
+    });
+  }
+  if (source.derived) {
+    return plain(NAME, LABEL, {
+      error: `来源指标「${source.label}」本身是自动计算的，暂不支持再基于它计算`,
+    });
+  }
+  if (source.isArchived) {
+    return plain(NAME, LABEL, {
+      error: `来源指标「${source.label}」已归档，先取消归档`,
+    });
+  }
+
+  const agg = readEnum(args, 'agg', DERIVED_AGGS);
+  if (agg === null) return plain(NAME, LABEL, { error: '必须给 agg（算法）' });
+  if (agg === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的算法。可选：${DERIVED_AGGS.join('、')}` });
+  }
+
+  const compArg = readComponentLabels(args, 'components');
+  if (typeof compArg === 'string') return plain(NAME, LABEL, { error: compArg });
+  const keys: string[] = [];
+  if (compArg) {
+    for (const name of compArg) {
+      const key = matchComponent(name, source, source.components.length === 1);
+      if (!key) {
+        return plain(NAME, LABEL, {
+          error: `来源指标「${source.label}」里没有分项「${name}」`,
+          components: source.components.map((c) => ({ key: c.key, label: c.label })),
+        });
+      }
+      if (keys.includes(key)) {
+        return plain(NAME, LABEL, { error: `分项「${name}」被取了两次` });
+      }
+      keys.push(key);
+    }
+  } else {
+    for (const c of source.components) keys.push(c.key);
+  }
+
+  const unit = readText(args, 'unit').value ?? source.unit;
+  const category = readEnum(args, 'category', MEASURE_CATEGORIES);
+  if (category === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的分类。可选：${MEASURE_CATEGORIES.join('、')}` });
+  }
+  const decimals = readDecimals(args);
+  if (decimals === 'bad') return plain(NAME, LABEL, { error: 'decimals 只能是 0、1、2' });
+
+  const dup = types.find((t) => t.label.trim().toLowerCase() === label.toLowerCase());
+  if (dup) {
+    return plain(NAME, LABEL, {
+      error: `已经有一个叫「${dup.label}」的指标${dup.derived ? '（自动计算的）' : ''}`,
+      existing: { id: dup.id, label: dup.label, isDerived: Boolean(dup.derived) },
+      hint: dup.derived
+        ? '要改它用 update_derived_metric'
+        : '要用 update_measure_type 改它，或者换一个名字',
+    });
+  }
+
+  const cat: MeasureCategory = category ?? source.category;
+  const dec = decimals ?? source.decimals;
+  const preview = previewDerivedType(label, unit, dec, source, agg, keys);
+  const computed = computeDerived(preview, await listMeasures());
+  const keyNames = keys.map((k) => source.components.find((c) => c.key === k)?.label ?? k);
+
+  const ignored = extraFields(args, CREATE_DERIVED_FIELDS);
+  const rows: WriteRow[] = [
+    { label: '名称', value: label },
+    { label: '计算方式', value: `${DERIVED_AGG_LABEL[agg]} · 来自「${source.label}」` },
+    { label: '取用分项', value: keyNames.join(' / ') },
+    { label: '单位', value: unit === '' ? '（无）' : unit },
+    { label: '小数位', value: String(dec) },
+    { label: '分类', value: MEASURE_CATEGORY_LABEL[cat] },
+    { label: '当前算得', value: derivedValueText(preview, computed) },
+  ];
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '建自动指标',
+      label: `建自动指标 ${label}（${DERIVED_AGG_LABEL[agg]} · 来自「${source.label}」）`,
+      rows,
+      ...(ignored.length > 0 ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        // 卡挂着的时候同名指标可能刚被建出来，再查一次
+        const again = (await listMeasureTypes(true)).find(
+          (t) => t.label.trim().toLowerCase() === label.toLowerCase(),
+        );
+        if (again) {
+          return {
+            ok: false,
+            label: `建自动指标 ${label}`,
+            payload: { error: `同名指标「${again.label}」已经存在，没有再建一个` },
+          };
+        }
+        const res = await createDerivedMeasureType({
+          label,
+          unit,
+          category: cat,
+          decimals: dec,
+          sourceTypeId: source.id,
+          agg,
+          componentKeys: keys,
+        });
+        if (!res.ok) {
+          return { ok: false, label: `建自动指标 ${label}`, payload: { error: res.error } };
+        }
+        const nowComputed = computeDerived(res.type, await listMeasures());
+        return {
+          label: `建自动指标 ${res.type.label}`,
+          payload: {
+            created: measureTypeBrief(res.type, nowComputed.latestDate),
+            definition: describeDerived(res.type, source),
+            currentValue: derivedValueText(res.type, nowComputed),
+            sourceRecordCount: nowComputed.sourceCount,
+            ...(ignored.length > 0 ? { ignored } : {}),
+            note_msg: '已经写进指标库；这个指标的数值是算出来的，不能手动记录',
+          },
+        };
+      },
+    },
+  };
+}
+
+const UPDATE_DERIVED_FIELDS = [
+  'metric',
+  'agg',
+  'label',
+  'unit',
+  'category',
+  'decimals',
+  'archived',
+  'componentLabels',
+];
+
+async function planUpdateDerivedMetric(args: Args): Promise<PrepareResult> {
+  const NAME = 'update_derived_metric';
+  const LABEL = '改自动指标';
+  const q = readString(args, 'metric');
+  if (q === null) return plain(NAME, LABEL, { error: '必须给 metric（指标名或指标 id）' });
+
+  const types = await listMeasureTypes(true);
+  const picked = pickMeasureType(q, types);
+  if (!picked) {
+    const ql = q.toLowerCase();
+    const hits = types.filter((t) => t.label.toLowerCase().includes(ql));
+    return plain(NAME, LABEL, {
+      error:
+        (hits.length > 1 ? `「${q}」匹配到多个指标，挑一个用它的 id 重试` : `库里没有叫做「${q}」的指标`),
+      candidates: hits.slice(0, 20).map((t) => ({ id: t.id, label: t.label })),
+    });
+  }
+  const def = picked.derived;
+  if (!def) {
+    return plain(NAME, LABEL, {
+      error: `「${picked.label}」不是自动计算的指标，普通指标用 update_measure_type 改`,
+    });
+  }
+  const source = types.find((t) => t.id === def.sourceTypeId);
+
+  const agg = readEnum(args, 'agg', DERIVED_AGGS);
+  if (agg === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的算法。可选：${DERIVED_AGGS.join('、')}` });
+  }
+  const labelText = readText(args, 'label');
+  if (labelText.given && (labelText.value === null || labelText.value.length > MAX_MEASURE_LABEL)) {
+    return plain(NAME, LABEL, { error: `指标名不能为空，也不能超过 ${MAX_MEASURE_LABEL} 字` });
+  }
+  const unitText = readText(args, 'unit');
+  const category = readEnum(args, 'category', MEASURE_CATEGORIES);
+  if (category === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的分类。可选：${MEASURE_CATEGORIES.join('、')}` });
+  }
+  const decimals = readDecimals(args);
+  if (decimals === 'bad') return plain(NAME, LABEL, { error: 'decimals 只能是 0、1、2' });
+
+  const boolField = (key: string): boolean | null | 'bad' => {
+    const raw = args[key];
+    if (raw === undefined || raw === null) return null;
+    return typeof raw === 'boolean' ? raw : 'bad';
+  };
+  const archived = boolField('archived');
+  if (archived === 'bad') return plain(NAME, LABEL, { error: 'archived 要传 true 或 false' });
+
+  const comps = readComponentLabels(args, 'componentLabels');
+  if (typeof comps === 'string') return plain(NAME, LABEL, { error: comps });
+  if (comps !== null && comps.length !== picked.components.length) {
+    return plain(NAME, LABEL, {
+      error: `「${picked.label}」现在有 ${picked.components.length} 个分项，componentLabels 给了 ${comps.length} 个`,
+      components: picked.components.map((c) => ({ key: c.key, label: c.label })),
+    });
+  }
+
+  const patch: Parameters<typeof updateMeasureType>[1] = {};
+  const rows: WriteRow[] = [];
+  const compChanges: { key: string; label: string }[] = [];
+
+  const nextAgg: DerivedAgg = agg ?? def.agg;
+  if (agg !== null && agg !== def.agg) {
+    const oldType = previewDerivedType(picked.label, picked.unit, picked.decimals, source ?? picked, def.agg, def.componentKeys);
+    const newType = previewDerivedType(picked.label, picked.unit, picked.decimals, source ?? picked, agg, def.componentKeys);
+    const measures = await listMeasures();
+    rows.push({
+      label: '计算方式',
+      from: DERIVED_AGG_LABEL[def.agg],
+      value: DERIVED_AGG_LABEL[agg],
+    });
+    rows.push({
+      label: '当前算得',
+      from: derivedValueText(oldType, computeDerived(oldType, measures)),
+      value: derivedValueText(newType, computeDerived(newType, measures)),
+    });
+  }
+  if (labelText.given && labelText.value !== null && labelText.value !== picked.label) {
+    patch.label = labelText.value;
+    rows.push({ label: '名称', from: picked.label, value: labelText.value });
+  }
+  if (unitText.given) {
+    const next = unitText.value ?? '';
+    if (next !== picked.unit) {
+      patch.unit = next;
+      rows.push({
+        label: '单位',
+        from: picked.unit === '' ? '（无）' : picked.unit,
+        value: next === '' ? '（无）' : next,
+      });
+    }
+  }
+  if (category !== null && category !== picked.category) {
+    patch.category = category;
+    rows.push({
+      label: '分类',
+      from: MEASURE_CATEGORY_LABEL[picked.category],
+      value: MEASURE_CATEGORY_LABEL[category],
+    });
+  }
+  if (decimals !== null && decimals !== picked.decimals) {
+    patch.decimals = decimals;
+    rows.push({ label: '小数位', from: String(picked.decimals), value: String(decimals) });
+  }
+  if (archived !== null && archived !== picked.isArchived) {
+    patch.isArchived = archived;
+    rows.push({
+      label: '状态',
+      from: picked.isArchived ? '已归档' : '正常',
+      value: archived ? '已归档' : '正常',
+    });
+  }
+  if (comps !== null) {
+    comps.forEach((next, i) => {
+      const c = picked.components[i];
+      if (!c || next === c.label) return;
+      compChanges.push({ key: c.key, label: next });
+      rows.push({
+        label: `分项 ${i + 1}`,
+        from: c.label === '' ? '（空）' : c.label,
+        value: next,
+      });
+    });
+  }
+
+  if (rows.length === 0) {
+    return plain(NAME, LABEL, { error: '没有任何一项要改（给的值和现在都一样）' });
+  }
+
+  const ignored = extraFields(args, UPDATE_DERIVED_FIELDS);
+  const changed = rows.map((r) => r.label).join('、');
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: `修改自动指标 ${picked.label}`,
+      label: `改自动指标 ${picked.label}（${changed}）`,
+      rows,
+      ...(ignored.length > 0 ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        const again = (await listMeasureTypes(true)).find((t) => t.id === picked.id);
+        if (!again?.derived) {
+          return { ok: false, label: LABEL, payload: { error: '这个指标已经不在了，没有改' } };
+        }
+        await updateMeasureType(picked.id, patch);
+        if (nextAgg !== again.derived.agg) await setDerivedAgg(picked.id, nextAgg);
+        for (const c of compChanges) await renameComponentLabel(picked.id, c.key, c.label);
+        const after = (await listMeasureTypes(true)).find((t) => t.id === picked.id);
+        const computed = after ? computeDerived(after, await listMeasures()) : null;
+        return {
+          label: `改自动指标 ${picked.label}`,
+          payload: {
+            metric: after ? measureTypeBrief(after, computed?.latestDate ?? null) : null,
+            currentValue:
+              after && computed ? derivedValueText(after, computed) : '（算不出来）',
             ...(ignored.length > 0 ? { ignored } : {}),
             note_msg: '已经改好',
           },
@@ -2928,6 +3413,8 @@ const WRITE_PLANS: Record<string, (args: Args) => Promise<PrepareResult>> = {
   upsert_measure: planUpsertMeasure,
   create_measure_type: planCreateMeasureType,
   update_measure_type: planUpdateMeasureType,
+  create_derived_metric: planCreateDerivedMetric,
+  update_derived_metric: planUpdateDerivedMetric,
   create_goal: planCreateGoal,
   update_goal_status: planUpdateGoalStatus,
 };
@@ -2941,6 +3428,8 @@ const WRITE_LABELS: Record<string, string> = {
   upsert_measure: '补录身体指标',
   create_measure_type: '新增指标',
   update_measure_type: '修改指标',
+  create_derived_metric: '建自动指标',
+  update_derived_metric: '改自动指标',
   create_goal: '新建目标',
   update_goal_status: '修改目标状态',
 };

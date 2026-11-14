@@ -46,6 +46,7 @@ import {
   type BackupFile,
   type BodyMetric,
   type DateStr,
+  type DerivedAgg,
   type Exercise,
   type Goal,
   type ID,
@@ -61,6 +62,7 @@ import {
   type WorkoutSession,
 } from './types';
 import { CALIPER_METHOD, caliperBodyFat, resolveCaliper } from '../lib/bodyFat';
+import { computeDerived } from '../lib/derivedMetrics';
 
 /**
  * 全部数据读写的唯一入口。
@@ -870,6 +872,105 @@ export async function createMeasureType(input: MeasureTypeInput): Promise<Measur
   return fresh;
 }
 
+export interface DerivedMeasureInput {
+  label: string;
+  /** 省略 = 沿用源指标的单位 */
+  unit?: string;
+  /** 省略 = 沿用源指标的分类 */
+  category?: MeasureCategory;
+  /** 省略 = 沿用源指标的小数位 */
+  decimals?: number;
+  sourceTypeId: ID;
+  agg: DerivedAgg;
+  /** 源指标的分项 key，按派生指标的分项顺序。省略 = 源指标的全部分项 */
+  componentKeys?: string[];
+  /** 派生指标的分项名。省略 = 沿用源分项名 */
+  componentLabels?: string[];
+}
+
+export type DerivedCreateResult =
+  | { ok: true; type: MeasureType }
+  | { ok: false; error: string };
+
+/**
+ * 建一个自动计算的指标。
+ *
+ * 校验全部放在这里而不是只放在界面/AI 工具里：这个函数是唯一的落库入口，
+ * 界面、AI 的确认卡、导入备份的脚本将来都可能走到它。
+ */
+export async function createDerivedMeasureType(
+  input: DerivedMeasureInput,
+): Promise<DerivedCreateResult> {
+  const label = input.label.trim();
+  if (label === '') return { ok: false, error: '指标名不能为空' };
+
+  const all = await listMeasureTypes(true);
+  const dup = all.find((t) => t.label.trim().toLowerCase() === label.toLowerCase());
+  if (dup) return { ok: false, error: `已经有一个叫「${dup.label}」的指标` };
+
+  const source = all.find((t) => t.id === input.sourceTypeId);
+  if (!source) return { ok: false, error: '来源指标不存在' };
+  if (source.derived) {
+    return { ok: false, error: '来源指标本身是自动计算的，暂不支持再基于它计算' };
+  }
+  if (source.isArchived) {
+    return { ok: false, error: `来源指标「${source.label}」已归档，取消归档后再试` };
+  }
+
+  const keys = input.componentKeys ?? source.components.map((c) => c.key);
+  if (keys.length === 0) return { ok: false, error: '至少要取一个分项' };
+  if (new Set(keys).size !== keys.length) return { ok: false, error: '取用的分项重复了' };
+  for (const key of keys) {
+    if (!source.components.some((c) => c.key === key)) {
+      return { ok: false, error: `来源指标「${source.label}」里没有这个分项` };
+    }
+  }
+  if (input.componentLabels && input.componentLabels.length !== keys.length) {
+    return { ok: false, error: '分项名的个数必须和取用的分项数一致' };
+  }
+
+  // 只取一个分项时按单值指标存（key=value、label 为空），
+  // 这样所有读写路径仍然统一按 key 取值，不必到处判断「有没有分项」
+  const single = keys.length === 1;
+  const components: MeasureComponent[] = single
+    ? singleComponent()
+    : keys.map((key, i) => {
+        const src = source.components.find((c) => c.key === key);
+        const name = input.componentLabels?.[i]?.trim() || src?.label || `第 ${i + 1} 项`;
+        return { key: componentKey(i), label: name };
+      });
+
+  const t = now();
+  const fresh: MeasureType = {
+    id: newId(),
+    label,
+    unit: (input.unit ?? source.unit).trim(),
+    components,
+    decimals: clampDecimals(input.decimals ?? source.decimals),
+    category: input.category ?? source.category,
+    // 自动计算的指标没有「当天要填的格子」，永远不进每日记录
+    isTracked: false,
+    isArchived: false,
+    sortOrder: all.length,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+    derived: { sourceTypeId: source.id, agg: input.agg, componentKeys: keys },
+  };
+  await db.measureTypes.add(fresh);
+  return { ok: true, type: fresh };
+}
+
+/** 换算法（最大值 ↔ 平均值……）。定义不存在时什么也不做 */
+export async function setDerivedAgg(id: ID, agg: DerivedAgg): Promise<void> {
+  const type = await getMeasureType(id);
+  if (!type?.derived) return;
+  await db.measureTypes.update(id, {
+    derived: { ...type.derived, agg },
+    updatedAt: now(),
+  });
+}
+
 /**
  * 位置式 key：c1、c2……
  * 不从用户输入的文字派生 —— 用户把「左手」打成「左乎」，key 就成了「左乎」，
@@ -914,6 +1015,10 @@ export async function renameComponentLabel(typeId: ID, key: string, label: strin
 }
 
 export async function setMeasureTypeTracked(id: ID, isTracked: boolean): Promise<void> {
+  const type = await getMeasureType(id);
+  // 自动计算的指标没有「当天要填的格子」。界面本来就不给这个按钮，
+  // 这里再挡一道，免得以后某个新入口把它塞进每日记录
+  if (!type || (type.derived && isTracked)) return;
   await db.measureTypes.update(id, { isTracked, updatedAt: now() });
 }
 
@@ -921,6 +1026,17 @@ export async function setMeasureTypeTracked(id: ID, isTracked: boolean): Promise
 export async function deleteMeasureType(id: ID): Promise<{ ok: boolean; reason?: string }> {
   if (isSeedId(id)) {
     return { ok: false, reason: '内置指标不能删除。如果不想用了，可以归档。' };
+  }
+  // 有自动计算的指标靠它取数时不能删 —— 删了那些指标就永远算不出东西，
+  // 而且界面上只会显示「来源指标已不存在」，用户很难自己把因果连起来
+  const dependents = (await listMeasureTypes(true)).filter(
+    (t) => t.id !== id && t.derived?.sourceTypeId === id,
+  );
+  if (dependents.length > 0) {
+    return {
+      ok: false,
+      reason: `「${dependents.map((t) => t.label).join('」「')}」要靠这个指标计算，删掉它就没有来源了。建议改为归档。`,
+    };
   }
   const used = await db.measures.where('typeId').equals(id).count();
   if (used > 0) {
@@ -967,6 +1083,13 @@ export async function upsertMeasure(
   typeId: ID,
   values: Record<string, number | null>,
 ): Promise<Measure | undefined> {
+  // 自动计算指标的值是算出来的，落一条手输记录只会在详情页产生一份
+  // 和计算结果打架的「历史」。界面上没有入口，这里兜住任何别的调用方
+  const type = await getMeasureType(typeId);
+  if (type?.derived) {
+    throw new Error(`「${type.label}」是自动计算出来的指标，不能手动记录`);
+  }
+
   const kept: Record<string, number> = {};
   for (const [key, v] of Object.entries(values)) {
     if (typeof v === 'number' && Number.isFinite(v)) kept[key] = v;
@@ -1928,6 +2051,34 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
     });
   }
 
+  // —— 自动计算的指标 ——
+  // 值是现算的，不落库。归档的不列：归档就是「不想再看了」，塞进上下文只会
+  // 让模型拿一个用户已经放下的数去做建议
+  const derivedMetrics: AIContextSnapshot['derivedMetrics'] = [];
+  for (const t of measureTypes) {
+    if (!t.derived || t.isArchived) continue;
+    const source = typeById.get(t.derived.sourceTypeId);
+    const computed = computeDerived(t, measures);
+    derivedMetrics.push({
+      label: t.label,
+      unit: t.unit,
+      decimals: t.decimals,
+      agg: t.derived.agg,
+      sourceLabel: source?.label ?? '已删除的指标',
+      parts: t.components
+        .map((c) => ({
+          label: t.components.length > 1 ? c.label : '',
+          value: computed.values[c.key],
+        }))
+        .filter(
+          (p): p is { label: string; value: number } =>
+            typeof p.value === 'number' && Number.isFinite(p.value),
+        ),
+      latestSourceDate: computed.latestDate,
+      sourceRecordCount: computed.sourceCount,
+    });
+  }
+
   // —— 目标 ——
   // 当前值就地算，不共用 GoalsScreen 里的 useMetricReadings —— 那是个 hook，
   // 拿不到这里来用。两边的口径保持一致：口径一散，模型看到的和界面上
@@ -1970,6 +2121,7 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
     records,
     sessions: sessionLog,
     measures: measureLog,
+    derivedMetrics,
     goals: goals.map((g) => ({
       title: g.title,
       metric: g.metric,

@@ -95,6 +95,7 @@ const {
   listMeasures,
   listMeasuresByType,
   createMeasureType,
+  createDerivedMeasureType,
   getSettings,
   updateSettings,
   upsertMeasure,
@@ -1157,6 +1158,79 @@ async function main() {
       rootEl.querySelector('input[aria-label="静息心率"]') !== null,
     );
     await clickDialogButton('关闭');
+  });
+
+  console.log('\n▸ 自动计算指标');
+  await step('自动计算指标', async () => {
+    const src = await createMeasureType({
+      label: '晨间握力',
+      unit: 'kg',
+      category: 'training',
+      decimals: 1,
+      componentLabels: ['左手', '右手'],
+    });
+    await upsertMeasure('2026-08-10', src.id, { c1: 60, c2: 62 });
+    await upsertMeasure('2026-08-20', src.id, { c1: 64, c2: 61 });
+    const res = await createDerivedMeasureType({
+      label: '历史最大握力',
+      sourceTypeId: src.id,
+      agg: 'max',
+    });
+    check('自动计算指标创建成功', res.ok, res.ok ? undefined : res.error);
+
+    // 身体页：「其他指标」里要出现，而且是现算的值
+    await waitFor(() => has('历史最大握力'));
+    check('身体页列出了自动计算指标', has('历史最大握力'), text().slice(0, 300));
+    check('身体页显示现算的最大值', has('左手 64.0 · 右手 62.0 kg'), text().slice(0, 400));
+    const bodyRow = [...rootEl.querySelectorAll('.row')].find((r) =>
+      r.textContent?.includes('历史最大握力'),
+    );
+    check('身体页那一行带「计算」标记', bodyRow?.textContent?.includes('计算') ?? false);
+
+    // 指标库：同样的行，但没有「＋ 每日」开关
+    await click('指标库');
+    await waitFor(() => has('历史最大握力'));
+    const libRow = [...rootEl.querySelectorAll('.row')].find((r) =>
+      r.textContent?.includes('历史最大握力'),
+    );
+    check('指标库那一行带「计算」标记', libRow?.textContent?.includes('计算') ?? false);
+    check(
+      '自动计算指标没有「加入每日记录」按钮',
+      libRow?.querySelector('button[aria-label^="加入每日记录"]') == null,
+    );
+
+    // 详情页：算法 + 来源 + 不能手输
+    await clickAria('查看 历史最大握力');
+    check('进入自动计算指标详情', headerTitle() === '历史最大握力', `实际「${headerTitle()}」`);
+    check('详情页显示两个分项的最大值', has('64.0') && has('62.0'), text().slice(0, 300));
+    check('详情页写出算法与来源', has('全历史最大值') && has('来自「晨间握力」'), text().slice(0, 400));
+    check('详情页说明不能手动填写', has('不能手动填写'), text().slice(0, 400));
+    check(
+      '详情页没有「记录」入口',
+      ![...rootEl.querySelectorAll('.header button')].some((b) => b.textContent === '记录'),
+      text().slice(0, 200),
+    );
+
+    // 换算法：编辑弹层里选平均值，存完详情页跟着变
+    await clickExactButton('编辑');
+    check('编辑弹层里有「计算方式」', dialogOpen() && has('计算方式'));
+    await clickDialogButton('全历史平均值');
+    await clickDialogButton('保存');
+    const meanShown = await waitFor(() => has('全历史平均值'), 1500);
+    check('换算法后详情页跟着变', meanShown, text().slice(0, 400));
+    check('平均值按全部记录算', has('62.0') && has('61.5'), text().slice(0, 400));
+    eq(
+      '算法落库',
+      (await listMeasureTypes(true)).find((t) => t.label === '历史最大握力')?.derived?.agg,
+      'mean',
+    );
+
+    await click('‹');
+    check('返回指标库', headerTitle() === '指标库', `实际「${headerTitle()}」`);
+    await click('‹');
+    check('再返回落在身体页', headerTitle() === '身体', `实际「${headerTitle()}」`);
+    await waitFor(() => has('62.0'), 1500);
+    check('身体页的值也跟着算法换成了平均', has('左手 62.0 · 右手 61.5 kg'), text().slice(0, 400));
   });
 
   console.log('\n▸ 历史数据：单项编辑');
@@ -2324,7 +2398,7 @@ async function main() {
 
     // 第一次出站：带上了工具表，但还没有任何结果
     const tools = calls[0]?.body.tools as { type: string; function: { name: string } }[] | undefined;
-    eq('第一次出站就带上了工具表（7 读 + 10 写）', tools?.length, 17);
+    eq('第一次出站就带上了工具表（7 读 + 12 写）', tools?.length, 19);
     check('工具表里有 get_workouts', (tools ?? []).some((t) => t.function?.name === 'get_workouts'));
     check('写工具也在里面', (tools ?? []).some((t) => t.function?.name === 'create_exercise'));
     // 工具定义是每次请求都发出去的东西，Key 绝不能混进来
@@ -2916,6 +2990,49 @@ async function main() {
     );
     eq('按模型说的加进了每日记录', newMetric.isTracked, true);
     eq('单位落的是毫米', newMetric.unit, 'mm');
+
+    // ── 建自动计算指标：卡上要写出算法、来源和当前算得的值 ──
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_derived_metric',
+          name: 'create_derived_metric',
+          args: JSON.stringify({ label: 'AI 最大握力', source: '晨间握力', agg: 'max' }),
+        },
+      ]),
+    );
+    queue.push(() => answer('自动计算的指标建好了。'));
+
+    const morningSrc = (await listMeasureTypes(true)).find((t) => t.label === '晨间握力')!;
+    const derivedTypesBefore = (await listMeasureTypes(true)).length;
+    await typeIntoTextarea('输入消息', '再建一个自动取历史最大值的握力指标');
+    await click('发送');
+    const derivedCardOk = await waitFor(
+      () => has('确认写入') && cardText().includes('AI 最大握力'),
+    );
+    check('自动计算指标的确认卡弹出来了', derivedCardOk, text().slice(-300));
+    check('卡标题是「建自动指标」', has('建自动指标'), text().slice(-300));
+    check(
+      '卡上写清了算法与来源',
+      cardText().includes('全历史最大值') && cardText().includes('晨间握力'),
+      cardText(),
+    );
+    check('卡上给出当前算得的值', cardText().includes('64.0'), cardText());
+    eq(
+      '弹卡之后、点确认之前，指标库一行都没多',
+      (await listMeasureTypes(true)).length,
+      derivedTypesBefore,
+    );
+
+    await clickExactButton('确认写入');
+    const derivedOk = await waitForAsync(async () =>
+      (await listMeasureTypes(true)).some((t) => t.label === 'AI 最大握力'),
+    );
+    check('确认之后自动计算指标才落库', derivedOk);
+    const aiDerived = (await listMeasureTypes(true)).find((t) => t.label === 'AI 最大握力')!;
+    eq('算法按模型给的落库', aiDerived.derived?.agg, 'max');
+    eq('来源按 id 落库', aiDerived.derived?.sourceTypeId, morningSrc.id);
+    eq('自动计算的指标没被加进每日记录', aiDerived.isTracked, false);
 
     eq('没有任何一次请求是「计划外」的', unexpected, 0);
 

@@ -25,6 +25,7 @@ import {
   createAIProvider,
   createAIThread,
   createExercise,
+  createDerivedMeasureType,
   createGoal,
   createMeasureType,
   deleteAIProvider,
@@ -77,6 +78,7 @@ import {
   renameComponentLabel,
   resolveTrackedExerciseIds,
   setActiveProvider,
+  setDerivedAgg,
   setExerciseArchived,
   setMeasureTypeTracked,
   setTrackedExerciseIds,
@@ -182,6 +184,7 @@ import {
   resolveCaliper,
 } from '../src/lib/bodyFat';
 import { AVATAR_MAX_INPUT_BYTES, AVATAR_SIZE, fileToAvatarDataUrl, squareCrop } from '../src/lib/avatar';
+import { computeDerived, describeDerived } from '../src/lib/derivedMetrics';
 import {
   DEFAULT_THEME,
   THEMES,
@@ -211,8 +214,10 @@ import {
   GOAL_STATUS_LABEL,
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
+  type DerivedAgg,
   type Exercise,
   type Goal,
+  type Measure,
   type MeasureType,
   type MuscleGroup,
   type SessionStatus,
@@ -993,6 +998,167 @@ async function main() {
   const allMeasures = await listMeasures();
   check('指标记录能整表读出', allMeasures.length >= 2);
 
+  // ─────────────────────────────────────────────
+  // 自动计算的指标
+  // ─────────────────────────────────────────────
+  console.log('\n▸ 自动计算指标');
+  const source = await createMeasureType({
+    label: '训练日握力',
+    unit: 'kg',
+    category: 'training',
+    decimals: 1,
+    componentLabels: ['左手', '右手'],
+  });
+  await upsertMeasure('2026-09-01', source.id, { c1: 50, c2: 60 });
+  await upsertMeasure('2026-09-05', source.id, { c1: 55, c2: 58 });
+  await upsertMeasure('2026-09-10', source.id, { c1: 52, c2: 56 });
+
+  /** 类型可能已经不存在（比如被删了），算不出来就是空结果 */
+  const deriveSnapshot = (type: MeasureType | null | undefined, rows: Measure[]) =>
+    type ? computeDerived(type, rows) : { values: {}, dates: {}, sourceCount: 0, latestDate: null };
+
+  const mk = (agg: DerivedAgg, srcRows = sourceRows) =>
+    computeDerived(
+      {
+        components: [
+          { key: 'c1', label: '左手' },
+          { key: 'c2', label: '右手' },
+        ],
+        derived: { sourceTypeId: source.id, agg, componentKeys: ['c1', 'c2'] },
+      },
+      srcRows,
+    );
+
+  const sourceRows = await listMeasuresByType(source.id);
+  eq('来源指标有 3 条记录', sourceRows.length, 3);
+
+  const maxed = mk('max');
+  eq('最大值（左手）', maxed.values['c1'], 55);
+  eq('最大值（右手）', maxed.values['c2'], 60);
+  eq('最大值取自最早达到那天', maxed.dates['c1'], '2026-09-05');
+  eq('参与计算的记录数', maxed.sourceCount, 3);
+  eq('最近一条来源日期', maxed.latestDate, '2026-09-10');
+
+  const mined = mk('min');
+  eq('最小值（左手）', mined.values['c1'], 50);
+  eq('最小值（右手）', mined.values['c2'], 56);
+
+  const latested = mk('latest');
+  eq('最新一次（左手）', latested.values['c1'], 52);
+  eq('最新一次的日期', latested.dates['c1'], '2026-09-10');
+
+  const meaned = mk('mean');
+  near('平均值（左手）', meaned.values['c1'] ?? null, 157 / 3, 0.001);
+  eq('平均值没有单一日期', meaned.dates['c1'], null);
+
+  const summed = mk('sum');
+  eq('累计（左手）', summed.values['c1'], 157);
+  eq('累计（右手）', summed.values['c2'], 174);
+
+  // 某个分项缺值时只影响它自己。9-12 只有左手
+  await upsertMeasure('2026-09-12', source.id, { c1: 57, c2: null });
+  const withGap = mk('max', await listMeasuresByType(source.id));
+  eq('缺分项不影响有值的那个', withGap.values['c1'], 57);
+  eq('缺分项的分项保留原来的最大值', withGap.values['c2'], 60);
+  eq('有值的记录数只数真正有值的', withGap.sourceCount, 4);
+
+  // 落库：定义存进 measureTypes，值不落库
+  const derivedRes = await createDerivedMeasureType({
+    label: '历史最大握力',
+    sourceTypeId: source.id,
+    agg: 'max',
+  });
+  check('自动计算指标建得出来', derivedRes.ok, derivedRes.ok ? undefined : derivedRes.error);
+  const derivedType = derivedRes.ok ? derivedRes.type : null;
+  check('定义里记下了来源与算法', derivedType?.derived?.sourceTypeId === source.id && derivedType?.derived?.agg === 'max');
+  eq('分项沿用来源的个数', derivedType?.components.length, 2);
+  eq('分项沿用来源的名字', derivedType?.components[0]?.label, '左手');
+  eq('单位沿用来源', derivedType?.unit, 'kg');
+  eq('自动计算的指标不进每日记录', derivedType?.isTracked, false);
+  eq(
+    '自动计算指标没有自己的记录',
+    derivedType ? (await listMeasuresByType(derivedType.id)).length : -1,
+    0,
+  );
+  const computedNow = deriveSnapshot(derivedType, await listMeasures());
+  eq('落库后按定义算出左手最大值', computedNow.values['c1'], 57);
+  eq('落库后按定义算出右手最大值', computedNow.values['c2'], 60);
+
+  // 单值派生：只取一个分项
+  const singleDerived = await createDerivedMeasureType({
+    label: '最大左手',
+    sourceTypeId: source.id,
+    agg: 'max',
+    componentKeys: ['c1'],
+  });
+  check('单分项也能派生', singleDerived.ok, singleDerived.ok ? undefined : singleDerived.error);
+  eq('单分项派生是单值指标', singleDerived.ok ? singleDerived.type.components.length : -1, 1);
+  eq('单值指标的 key 是 value', singleDerived.ok ? singleDerived.type.components[0]?.key : '', 'value');
+
+  // 校验
+  const badSource = await createDerivedMeasureType({ label: '坏来源', sourceTypeId: 'nope', agg: 'max' });
+  eq('来源不存在时拒绝', badSource.ok, false);
+  const nested = await createDerivedMeasureType({
+    label: '套娃',
+    sourceTypeId: derivedType?.id ?? 'nope',
+    agg: 'max',
+  });
+  eq('不支持基于自动计算指标再计算', nested.ok, false);
+  check('拒绝时说清了原因', !nested.ok && nested.error.includes('自动计算'));
+  const badKey = await createDerivedMeasureType({
+    label: '坏分项',
+    sourceTypeId: source.id,
+    agg: 'max',
+    componentKeys: ['nope'],
+  });
+  eq('分项 key 不存在时拒绝', badKey.ok, false);
+  const dupLabel = await createDerivedMeasureType({
+    label: '历史最大握力',
+    sourceTypeId: source.id,
+    agg: 'max',
+  });
+  eq('同名指标拒绝', dupLabel.ok, false);
+
+  // 改名安全：源分项改名后计算照常（按 key 引用，不按名字）
+  if (derivedType) {
+    await renameComponentLabel(source.id, 'c1', '左握');
+    const afterRename = deriveSnapshot(await getMeasureType(derivedType.id), await listMeasures());
+    eq('改来源分项名不影响计算', afterRename.values['c1'], 57);
+    const srcNow = await getMeasureType(source.id);
+    const desc = describeDerived(
+      (await getMeasureType(derivedType.id))!,
+      srcNow,
+    );
+    check('说明里写出了算法与来源', desc.includes('全历史最大值') && desc.includes('训练日握力'), desc);
+  }
+
+  // 不能手输、不能进每日记录
+  if (derivedType) {
+    let threw = false;
+    try {
+      await upsertMeasure('2026-09-13', derivedType.id, { c1: 99 });
+    } catch {
+      threw = true;
+    }
+    check('自动计算的指标不能手动记录', threw);
+    await setMeasureTypeTracked(derivedType.id, true);
+    eq('自动计算的指标不会被加进每日记录', (await getMeasureType(derivedType.id))?.isTracked, false);
+  }
+
+  // 被引用的来源不能删 —— 删了派生指标就永远算不出来
+  const delSource = await deleteMeasureType(source.id);
+  eq('被自动计算指标引用的来源不能删', delSource.ok, false);
+  check('拒绝时点名了靠它计算的指标', (delSource.reason ?? '').includes('历史最大握力'), delSource.reason);
+
+  // 换算法
+  if (derivedType) {
+    await setDerivedAgg(derivedType.id, 'mean');
+    eq('换算法写回定义', (await getMeasureType(derivedType.id))?.derived?.agg, 'mean');
+    const meanNow = deriveSnapshot(await getMeasureType(derivedType.id), await listMeasures());
+    near('换算法后按平均值算', meanNow.values['c1'] ?? null, (50 + 55 + 52 + 57) / 4, 0.001);
+    await setDerivedAgg(derivedType.id, 'max');
+  }
+
   console.log('\n▸ 目标进度');
   const baseGoal: Omit<Goal, 'id' | 'createdAt' | 'updatedAt' | 'deletedAt'> = {
     title: '增重 3kg', metric: 'weight', exerciseId: null,
@@ -1051,9 +1217,9 @@ async function main() {
   check('备份包含训练记录', backup.data.sets.length > 0);
   eq('备份包含身体数据', backup.data.bodyMetrics.length, 3);
   check('备份包含指标定义', backup.data.measureTypes.length >= 14);
-  // 3 条 = 握力 9/02、握力 9/09（已软删除）、自建指标 9/03。
-  // 软删除的那条也必须在备份里，理由同上
-  eq('备份包含指标记录（含软删除的）', backup.data.measures.length, 3);
+  // 软删除的那条也必须在备份里，理由同上。按库里的总行数比，
+  // 不写死数字 —— 每加一组测试数据都要回来改一次的话，这条就没人维护了
+  eq('备份包含指标记录（含软删除的）', backup.data.measures.length, await db.measures.count());
   eq('备份的 schemaVersion 是 3', backup.schemaVersion, 3);
   check(
     '已软删除的记录也一并导出',
@@ -2150,6 +2316,7 @@ async function main() {
     records: [],
     sessions: [],
     measures: [],
+    derivedMetrics: [],
     goals: [],
     totalSessions: 0,
   };
@@ -2223,6 +2390,21 @@ async function main() {
         ],
       },
     ],
+    derivedMetrics: [
+      {
+        label: '历史最大握力',
+        unit: 'kg',
+        decimals: 1,
+        agg: 'max',
+        sourceLabel: '当日握力',
+        parts: [
+          { label: '左手', value: 54 },
+          { label: '右手', value: 56 },
+        ],
+        latestSourceDate: '2026-09-20',
+        sourceRecordCount: 12,
+      },
+    ],
     goals: [
       {
         title: '卧推上到 100',
@@ -2248,6 +2430,14 @@ async function main() {
   // 占比按组数算而不是容量：自重动作的容量恒为 0
   check('训练量按肌群给了组数占比', richCtx.includes('背 29%'));
   check('其他指标带上了分项', richCtx.includes('最大握力：左手 53.0 / 右手 48.0 kg'));
+  // 自动计算的指标要标清算法和来源，否则模型会说成「9 月 20 日测出 56kg」
+  check(
+    '自动计算的指标写清了算法与来源',
+    richCtx.includes(
+      '历史最大握力：左手 54.0 / 右手 56.0 kg（全历史最大值，来自「当日握力」的 12 条记录，最近一条 09-20）',
+    ),
+    richCtx,
+  );
   check('目标写出了还差多少', richCtx.includes('还差 7.5kg'));
   // 防幻觉的关键：明确告诉模型它没看到什么
   check('说明段点出了没有列出的训练次数', richCtx.includes('还有 48 次训练没有列出'));
@@ -2970,7 +3160,7 @@ async function main() {
   );
   // 读、写分两张表：写的那张必须每一个都走确认卡，所以这个划分要能精确断言
   eq('只读工具 7 个', AI_READ_TOOLS.length, 7);
-  eq('写工具 10 个', AI_WRITE_TOOLS.length, 10);
+  eq('写工具 12 个', AI_WRITE_TOOLS.length, 12);
   eq('发给模型的是两张表合起来', AI_TOOLS.length, AI_READ_TOOLS.length + AI_WRITE_TOOLS.length);
   check(
     'isWriteTool 认得出每一个写工具',
@@ -3761,6 +3951,136 @@ async function main() {
     'c1:胸围,c2:腹围,c3:腿围',
   );
   eq('移出每日记录写进去了', skinAfter?.isTracked, false);
+
+  // —— create_derived_metric / update_derived_metric ——
+  // 来源用前面那组「训练日握力」：4 条记录（左 50/55/52/57，右 60/58/56/无）
+  const dmCount = (await listMeasureTypes(true)).length;
+  const dmIntent = asConfirm(
+    await prepareWrite('create_derived_metric', {
+      label: '测试历史最大握力',
+      source: '训练日握力',
+      agg: 'max',
+    }),
+  );
+  eq(
+    '卡上写出算法与来源',
+    cardRow(dmIntent.rows, '计算方式')?.value,
+    '全历史最大值 · 来自「训练日握力」',
+  );
+  eq('卡上列出取用的分项', cardRow(dmIntent.rows, '取用分项')?.value, '左握 / 右手');
+  check(
+    '卡上给出当前算得（不是让用户自己猜）',
+    String(cardRow(dmIntent.rows, '当前算得')?.value).includes('57.0'),
+    String(cardRow(dmIntent.rows, '当前算得')?.value),
+  );
+  eq('弹卡这一刻指标库没变', (await listMeasureTypes(true)).length, dmCount);
+  const dmApplied = await dmIntent.apply();
+  check('确认后建出来了', dmApplied.ok !== false, JSON.stringify(dmApplied.payload));
+  eq('指标库多了一行', (await listMeasureTypes(true)).length, dmCount + 1);
+  const dmType = (await listMeasureTypes(true)).find((t) => t.label === '测试历史最大握力');
+  eq('落库：算法', dmType?.derived?.agg, 'max');
+  eq('落库：来源按 id 记', dmType?.derived?.sourceTypeId, source.id);
+  eq('落库：不进每日记录', dmType?.isTracked, false);
+
+  const dmNested = asPlain(
+    await prepareWrite('create_derived_metric', {
+      label: '套娃指标',
+      source: '测试历史最大握力',
+      agg: 'max',
+    }),
+  );
+  check(
+    '拒绝基于自动计算的指标再算',
+    !dmNested.ok && String(dmNested.body['error']).includes('自动计算'),
+  );
+  const dmBadAgg = asPlain(
+    await prepareWrite('create_derived_metric', {
+      label: '中位数握力',
+      source: '训练日握力',
+      agg: 'median',
+    }),
+  );
+  check(
+    '算法只能是那五种（没有 median）',
+    !dmBadAgg.ok && String(dmBadAgg.body['error']).includes('max'),
+  );
+  const dmBadComp = asPlain(
+    await prepareWrite('create_derived_metric', {
+      label: '坏分项',
+      source: '训练日握力',
+      agg: 'max',
+      components: ['胸'],
+    }),
+  );
+  check(
+    '分项对不上时不弹卡',
+    !dmBadComp.ok && String(dmBadComp.body['error']).includes('胸'),
+  );
+  const dmDup = asPlain(
+    await prepareWrite('create_derived_metric', {
+      label: '测试历史最大握力',
+      source: '训练日握力',
+      agg: 'max',
+    }),
+  );
+  check(
+    '同名时指向 update_derived_metric',
+    !dmDup.ok && String(dmDup.body['hint']).includes('update_derived_metric'),
+  );
+  const dmNoSource = asPlain(
+    await prepareWrite('create_derived_metric', {
+      label: '没有来源',
+      source: '并不存在的指标',
+      agg: 'max',
+    }),
+  );
+  check('来源不存在时把候选列出来', !dmNoSource.ok);
+
+  // 自动计算的指标不能被别的写工具当成普通指标
+  const upDerived = asPlain(
+    await prepareWrite('upsert_measure', {
+      date: '2026-09-14',
+      metric: '测试历史最大握力',
+      values: [{ component: '左手', value: 99 }],
+    }),
+  );
+  check(
+    'upsert_measure 拒绝写自动计算的指标',
+    !upDerived.ok && String(upDerived.body['error']).includes('自动计算'),
+  );
+  const umDerived = asPlain(
+    await prepareWrite('update_measure_type', { metric: '测试历史最大握力', label: '随便改' }),
+  );
+  check(
+    'update_measure_type 指向 update_derived_metric',
+    !umDerived.ok && String(umDerived.body['error']).includes('update_derived_metric'),
+  );
+
+  const udWrong = asPlain(
+    await prepareWrite('update_derived_metric', { metric: '皮褶厚度', agg: 'max' }),
+  );
+  check(
+    '对普通指标用这个工具时指回 update_measure_type',
+    !udWrong.ok && String(udWrong.body['error']).includes('update_measure_type'),
+  );
+  const udIntent = asConfirm(
+    await prepareWrite('update_derived_metric', {
+      metric: '测试历史最大握力',
+      agg: 'mean',
+      label: '测试平均握力',
+    }),
+  );
+  eq(
+    '改算法那行带旧值',
+    `${cardRow(udIntent.rows, '计算方式')?.from}→${cardRow(udIntent.rows, '计算方式')?.value}`,
+    '全历史最大值→全历史平均值',
+  );
+  const udApplied = await udIntent.apply();
+  check('确认后改好了', udApplied.ok !== false, JSON.stringify(udApplied.payload));
+  const udType = (await listMeasureTypes(true)).find((t) => t.label === '测试平均握力');
+  eq('算法改成平均值', udType?.derived?.agg, 'mean');
+  const udComputed = udType ? computeDerived(udType, await listMeasures()) : null;
+  near('改完后确实按平均值算', udComputed?.values['c1'] ?? null, (50 + 55 + 52 + 57) / 4, 0.001);
 
   // —— create_goal ——
   const goalCount = (await listGoals(true)).length;

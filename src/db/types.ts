@@ -179,6 +179,40 @@ export interface MeasureType extends BaseEntity {
   /** 内置指标：可改名、可归档，但不允许删除 */
   isSeed?: boolean;
   sortOrder: number;
+  /**
+   * 自动计算指标的定义。有这个字段的指标**数值不可手输**，
+   * 每次打开都按源指标的历史现算（和 BMI、皮褶体脂同一个口径：派生的量不落库）。
+   * 没有这个字段（或为 null）= 普通指标。
+   */
+  derived?: DerivedMeasure | null;
+}
+
+/**
+ * 自动计算的算法。v1 **只支持这几种固定聚合**，刻意不做任意公式：
+ * 表达式语言要配一个沙箱、一个解析器和一份错误提示，代价远大于收益，
+ * 而「从历史里取最大值」这类需求用这五个动词就够覆盖。
+ */
+export type DerivedAgg = 'max' | 'min' | 'latest' | 'mean' | 'sum';
+
+/**
+ * 自动计算指标的定义。
+ *
+ * 源用 id + 分项 key 引用，**不用名字** —— 用户随时会把「最大握力」改名成
+ * 「当日握力」，按名字引用的话改名那一刻所有计算就悄悄断了。
+ * key 是位置式/语义式且不可改的，改名不影响。
+ *
+ * 值永远是算出来的，不存副本：改一条历史记录，最大握力立刻跟着变，
+ * 不会出现「两个地方各说各的」。
+ */
+export interface DerivedMeasure {
+  /** 数据来源指标。必须存在、未归档、且本身不是自动计算的（v1 不支持嵌套） */
+  sourceTypeId: ID;
+  agg: DerivedAgg;
+  /**
+   * 派生指标第 i 个分项 ← 源指标的哪个分项 key。
+   * 长度与派生指标 components 一致（单分项时是 ['value'] 之类的一对一）。
+   */
+  componentKeys: string[];
 }
 
 /**
@@ -453,6 +487,17 @@ export const MEASURE_CATEGORY_LABEL: Record<MeasureCategory, string> = {
 
 /** 指标分类的全部取值。理由同 MUSCLE_GROUPS —— AI 工具的 enum 也从这里取 */
 export const MEASURE_CATEGORIES: MeasureCategory[] = ['training', 'cardio', 'girth', 'blood', 'other'];
+
+export const DERIVED_AGG_LABEL: Record<DerivedAgg, string> = {
+  max: '全历史最大值',
+  min: '全历史最小值',
+  latest: '最新一次的值',
+  mean: '全历史平均值',
+  sum: '全历史累计',
+};
+
+/** 自动计算的算法全集。AI 工具的 enum 从这取，别再写第二份 */
+export const DERIVED_AGGS: DerivedAgg[] = ['max', 'min', 'latest', 'mean', 'sum'];
 
 export const GOAL_METRIC_LABEL: Record<GoalMetric, string> = {
   weight: '体重',

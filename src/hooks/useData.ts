@@ -34,6 +34,7 @@ import {
   type TrainingStats,
 } from '../db/repo';
 import { startOfWeek } from '../lib/date';
+import { computeDerived, type DerivedComputed } from '../lib/derivedMetrics';
 
 /**
  * 所有读取都走 useLiveQuery：Dexie 在相关表变更时会自动重跑查询。
@@ -118,6 +119,21 @@ export function useLatestMeasureByType(): Map<ID, Measure> | undefined {
     // listMeasures 已按日期升序，后写的覆盖先写的，留下的就是最新那条
     for (const m of all) latest.set(m.typeId, m);
     return latest;
+  }, []);
+}
+
+/**
+ * 每个自动计算指标的当前值。查询跟着 measures 表走 —— 改了任何一条历史记录，
+ * Dexie 都会让这里重算，界面上不会留下一个过期数字。
+ */
+export function useDerivedValues(): Map<ID, DerivedComputed> | undefined {
+  return useLiveQuery(async () => {
+    const [types, all] = await Promise.all([listMeasureTypes(true), listMeasures()]);
+    const map = new Map<ID, DerivedComputed>();
+    for (const t of types) {
+      if (t.derived) map.set(t.id, computeDerived(t, all));
+    }
+    return map;
   }, []);
 }
 

@@ -10,6 +10,7 @@ import { CaliperHelpSheet } from '../components/CaliperHelpSheet';
 import { useCaliper } from '../hooks/useCaliper';
 import {
   useBodyMetrics,
+  useDerivedValues,
   useLatestMeasureByType,
   useMeasureTypes,
   useSettings,
@@ -65,6 +66,7 @@ export function BodyScreen() {
   const settings = useSettings();
   const measureTypes = useMeasureTypes();
   const latestMeasures = useLatestMeasureByType();
+  const derivedValues = useDerivedValues();
   /**
    * 打开的是哪一张弹层、开在哪一天。null = 关着。
    *
@@ -88,8 +90,13 @@ export function BodyScreen() {
     [metrics],
   );
 
-  const tracked = useMemo(
-    () => (measureTypes ?? []).filter((t) => t.isTracked),
+  /**
+   * 「其他指标」里列什么：已加入每日记录的，加上自动计算的。
+   * 自动计算的指标虽然不在每日记录里，但它们是「我现在最大能拉多少」这类
+   * 一眼要看的数，藏在指标库里就失去了意义。
+   */
+  const listed = useMemo(
+    () => (measureTypes ?? []).filter((t) => t.isTracked || t.derived),
     [measureTypes],
   );
 
@@ -144,7 +151,11 @@ export function BodyScreen() {
   // 一条记录都没有才算空。要等查询真的回来再判断，否则首帧会闪一下空态 ——
   // 加载中是 undefined，那时候说「你还没记过」是错的
   const loaded = metrics !== undefined && latestMeasures !== undefined;
-  const nothingAtAll = loaded && (metrics?.length ?? 0) === 0 && (latestMeasures?.size ?? 0) === 0;
+  const nothingAtAll =
+    loaded &&
+    (metrics?.length ?? 0) === 0 &&
+    (latestMeasures?.size ?? 0) === 0 &&
+    listed.length === 0;
 
   const deltaTone = (d?: number) => {
     if (d === undefined) return 'dim' as const;
@@ -329,13 +340,14 @@ export function BodyScreen() {
             {/* 其他指标紧跟最新数据，不放到页面最底下 ——
                 只记握力、还没记过体重的人，翻到最底才能看见自己记的东西 */}
             <div className="section-label">其他指标</div>
-            {tracked.length > 0 ? (
+            {listed.length > 0 ? (
               <div className="card card--flush">
-                {tracked.map((t) => (
+                {listed.map((t) => (
                   <MeasureRow
                     key={t.id}
                     type={t}
                     latest={latestMeasures?.get(t.id)?.values}
+                    derived={t.derived ? derivedValues?.get(t.id)?.values : undefined}
                     onTap={() => nav.push({ name: 'measure-detail', typeId: t.id })}
                   />
                 ))}
@@ -581,16 +593,21 @@ export function BodyScreen() {
 function MeasureRow({
   type,
   latest,
+  derived,
   onTap,
 }: {
   type: MeasureType;
   latest: Record<string, number> | undefined;
+  /** 自动计算指标的当前值。有它就不用 latest（那种指标没有自己的记录） */
+  derived?: Record<string, number> | undefined;
   onTap: () => void;
 }) {
   const multi = type.components.length > 1;
+  // 行宽有限，自动计算的指标只给分项数值：单位放最后，标记靠标题上的「计算」
+  const values = derived ?? latest;
   const parts = type.components
     .map((c) => {
-      const v = latest?.[c.key];
+      const v = values?.[c.key];
       if (typeof v !== 'number' || !Number.isFinite(v)) return null;
       const n = v.toFixed(type.decimals);
       return multi ? `${componentLabel(type, c.key)} ${n}` : n;
@@ -600,9 +617,20 @@ function MeasureRow({
   return (
     <button className="row row--tap" style={{ width: '100%', textAlign: 'left' }} onClick={onTap}>
       <div className="row__main">
-        <div className="row__title">{type.label}</div>
+        <div className="row__title">
+          {type.label}
+          {type.derived && (
+            <span className="badge" style={{ marginLeft: 6 }}>
+              计算
+            </span>
+          )}
+        </div>
         <div className="row__sub">
-          {parts.length > 0 ? `${parts.join(' · ')}${type.unit ? ` ${type.unit}` : ''}` : '还没有记录'}
+          {parts.length > 0
+            ? `${parts.join(' · ')}${type.unit ? ` ${type.unit}` : ''}`
+            : type.derived
+              ? '还没有可算的数据'
+              : '还没有记录'}
         </div>
       </div>
       <span className="row__chevron">›</span>

@@ -3,15 +3,19 @@ import {
   createMeasureType,
   deleteMeasureType,
   renameComponentLabel,
+  setDerivedAgg,
   setMeasureTypeTracked,
   updateMeasureType,
   updateSettings,
 } from '../db/repo';
 import {
+  DERIVED_AGGS,
+  DERIVED_AGG_LABEL,
   MAX_COMPONENTS,
   MEASURE_CATEGORY_LABEL,
   componentValue,
   type DateStr,
+  type DerivedAgg,
   type ID,
   type MeasureCategory,
   type MeasureType,
@@ -24,6 +28,7 @@ import { componentLabel } from '../components/BodyDaySheet';
 import { CaliperHelpSheet } from '../components/CaliperHelpSheet';
 import { DayItemSheet } from '../components/DayItemSheet';
 import {
+  useDerivedValues,
   useLatestMeasureByType,
   useMeasureTypes,
   useMeasuresOfType,
@@ -32,6 +37,7 @@ import {
 import { useNav } from '../nav';
 import { ageOn, fromDateStr, humanDay, todayStr } from '../lib/date';
 import { caliperBodyFat, matchCaliperSites, resolveCaliper } from '../lib/bodyFat';
+import { describeDerived } from '../lib/derivedMetrics';
 
 const CATEGORIES = Object.keys(MEASURE_CATEGORY_LABEL) as MeasureCategory[];
 const DECIMALS: number[] = [0, 1, 2];
@@ -82,6 +88,7 @@ export function MeasureTypesScreen() {
   const nav = useNav();
   const types = useMeasureTypes(true);
   const latest = useLatestMeasureByType();
+  const derivedValues = useDerivedValues();
   const [creating, setCreating] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
 
@@ -106,7 +113,9 @@ export function MeasureTypesScreen() {
   const trackedCount = active.filter((t) => t.isTracked).length;
 
   const row = (type: MeasureType) => {
-    const values = formatValues(type, latest?.get(type.id)?.values);
+    // 自动计算的指标没有自己的记录，值要从派生引擎里取
+    const derived = type.derived ? derivedValues?.get(type.id) : undefined;
+    const values = formatValues(type, derived ? derived.values : latest?.get(type.id)?.values);
     const summary = describe(type);
     return (
       <div className="row" key={type.id}>
@@ -120,28 +129,40 @@ export function MeasureTypesScreen() {
         >
           <div className="row__title">
             {type.label}
+            {type.derived && (
+              <span className="badge" style={{ marginLeft: 6 }}>
+                计算
+              </span>
+            )}
             {type.isArchived && (
               <span className="badge" style={{ marginLeft: 6 }}>
                 已归档
               </span>
             )}
           </div>
-          <div className="row__sub">{values ?? (summary ? `还没有记录 · ${summary}` : '还没有记录')}</div>
+          <div className="row__sub">
+            {type.derived
+              ? (values ?? '还没有可算的数据')
+              : (values ?? (summary ? `还没有记录 · ${summary}` : '还没有记录'))}
+          </div>
         </button>
-        <button
-          className="btn btn--ghost"
-          style={{
-            minHeight: 36,
-            fontSize: 14.5,
-            padding: '0 10px',
-            flexShrink: 0,
-            color: type.isTracked ? 'var(--accent)' : 'var(--text-faint)',
-          }}
-          aria-label={type.isTracked ? `移出每日记录：${type.label}` : `加入每日记录：${type.label}`}
-          onClick={() => void setMeasureTypeTracked(type.id, !type.isTracked)}
-        >
-          {type.isTracked ? '✓ 每日' : '＋ 每日'}
-        </button>
+        {/* 自动计算的指标不进每日记录，没有这个开关 */}
+        {!type.derived && (
+          <button
+            className="btn btn--ghost"
+            style={{
+              minHeight: 36,
+              fontSize: 14.5,
+              padding: '0 10px',
+              flexShrink: 0,
+              color: type.isTracked ? 'var(--accent)' : 'var(--text-faint)',
+            }}
+            aria-label={type.isTracked ? `移出每日记录：${type.label}` : `加入每日记录：${type.label}`}
+            onClick={() => void setMeasureTypeTracked(type.id, !type.isTracked)}
+          >
+            {type.isTracked ? '✓ 每日' : '＋ 每日'}
+          </button>
+        )}
       </div>
     );
   };
@@ -167,6 +188,12 @@ export function MeasureTypesScreen() {
           点「＋ 每日」把指标放进每天的记录弹层，之后记身体数据时顺手就能填。
           只是偶尔看一眼的，不加也不影响在这里查历史。
         </div>
+        {active.some((t) => t.derived) && (
+          <div style={{ fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.7, padding: '0 2px' }}>
+            带「计算」标记的指标不是手输的：每次打开都按来源指标的历史现算，
+            改了历史记录它会立刻跟着变。
+          </div>
+        )}
 
         {groups.map(([category, list]) => (
           <div key={category}>
@@ -230,6 +257,9 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
   const type = (types ?? []).find((t) => t.id === typeId);
   const history = measures ?? [];
   const latest = history[history.length - 1];
+
+  // 自动计算指标的值。总是先调 hook，再按 type 决定用不用 —— 早期 return 之后不能调 hook
+  const derivedValues = useDerivedValues();
 
   // 皮褶体脂：认哪个指标、这里能不能算。全都只读，写设置的只有下面那两个按钮
   const settings = useSettings();
@@ -298,6 +328,12 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
   const multi = type.components.length > 1;
   const rowsByNewest = [...history].reverse();
 
+  const derived = type.derived;
+  const derivedComputed = derived ? derivedValues?.get(type.id) : undefined;
+  const derivedSource = derived
+    ? (types ?? []).find((t) => t.id === derived.sourceTypeId)
+    : undefined;
+
   const isCaliper = caliper?.type.id === type.id;
   // 能不能当皮褶计算器：三个分项、且部位名能对上三处。
   // 知道性别就只认自己那一套（女性的三处和男性不是同一套部位）
@@ -315,7 +351,12 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
         sub={[MEASURE_CATEGORY_LABEL[type.category], type.unit].filter(Boolean).join(' · ')}
         onBack={() => nav.back()}
         actions={
-          // 「记录」只在已加入每日记录时才给 —— 否则弹层里根本没有这个指标的输入框，
+          // 自动计算的指标没有可填的值，只给「编辑」
+          type.derived ? (
+            <button className="btn" style={{ minHeight: 36 }} onClick={() => setEditing(true)}>
+              编辑
+            </button>
+          ) : // 「记录」只在已加入每日记录时才给 —— 否则弹层里根本没有这个指标的输入框，
           // 点进去等于什么都没发生
           type.isTracked ? (
             <button
@@ -342,7 +383,95 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
           </div>
         )}
 
-        {history.length === 0 ? (
+        {derived ? (
+          <>
+            {!derivedSource && (
+              <div className="banner banner--warn">
+                <span>⚠️</span>
+                <div className="banner__body">
+                  来源指标已经不在了（可能被删除）。这个指标现在算不出值。
+                </div>
+              </div>
+            )}
+            {derivedSource?.isArchived && (
+              <div className="banner banner--warn">
+                <span>📦</span>
+                <div className="banner__body">
+                  来源指标「{derivedSource.label}」已归档，取消归档后才会重新计算。
+                </div>
+              </div>
+            )}
+
+            <div className="card">
+              <StatRow>
+                {type.components.map((c) => {
+                  const v = derivedComputed?.values[c.key];
+                  return (
+                    <Stat
+                      key={c.key}
+                      label={componentLabel(type, c.key)}
+                      value={typeof v === 'number' ? v.toFixed(type.decimals) : '—'}
+                      unit={typeof v === 'number' && type.unit ? type.unit : undefined}
+                    />
+                  );
+                })}
+              </StatRow>
+              <div
+                style={{
+                  marginTop: 12,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--border)',
+                  fontSize: 12.5,
+                  color: 'var(--text-faint)',
+                  lineHeight: 1.7,
+                }}
+              >
+                <div style={{ color: 'var(--text-dim)', fontSize: 13.5 }}>
+                  {describeDerived(type, derivedSource)}
+                </div>
+                <div style={{ marginTop: 4 }}>
+                  {derivedComputed && derivedComputed.sourceCount > 0
+                    ? `按来源的 ${derivedComputed.sourceCount} 条记录现算${
+                        derivedComputed.latestDate
+                          ? `，最近一条在 ${humanDay(derivedComputed.latestDate)}`
+                          : ''
+                      }`
+                    : '来源指标还没有记录，有值以后这里会自动出现'}
+                  。不能手动填写 —— 改了来源的历史，这里立刻跟着变。
+                </div>
+              </div>
+            </div>
+
+            {multi && (
+              <>
+                <div className="section-label">各分项</div>
+                <div className="card card--flush">
+                  {type.components.map((c) => {
+                    const d = derivedComputed?.dates[c.key];
+                    const v = derivedComputed?.values[c.key];
+                    const sub = d
+                      ? `取自 ${humanDay(d)}`
+                      : derivedComputed && derivedComputed.sourceCount > 0
+                        ? `按全部 ${derivedComputed.sourceCount} 条记录计算`
+                        : '还没有可算的记录';
+                    return (
+                      <div className="row" key={c.key}>
+                        <div className="row__main">
+                          <div className="row__title">{componentLabel(type, c.key)}</div>
+                          <div className="row__sub">{sub}</div>
+                        </div>
+                        <span className="num" style={{ fontWeight: 600 }}>
+                          {typeof v === 'number' ? v.toFixed(type.decimals) : '—'}
+                          {typeof v === 'number' && type.unit ? ` ${type.unit}` : ''}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </>
+        ) : history.length === 0 ? (
           <Empty
             icon="trend"
             title="还没有记录"
@@ -554,33 +683,37 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
         )}
 
         <div style={{ marginTop: 24, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <button
-            className="btn btn--block"
-            onClick={() => void setMeasureTypeTracked(type.id, !type.isTracked)}
-          >
-            {type.isTracked ? '移出每日记录' : '加入每日记录'}
-          </button>
-          {/* 皮褶计算器的指定/取消。自动认到的类型不给按钮 —— 已经是了 */}
-          {explicitCaliper ? (
+          {!type.derived && (
             <button
               className="btn btn--block"
-              onClick={() => void updateSettings({ caliperTypeId: undefined })}
+              onClick={() => void setMeasureTypeTracked(type.id, !type.isTracked)}
             >
-              恢复自动识别皮褶指标
+              {type.isTracked ? '移出每日记录' : '加入每日记录'}
             </button>
-          ) : (
-            canBeCaliper &&
-            !isCaliper && (
+          )}
+          {/* 皮褶计算器的指定/取消。自动认到的类型不给按钮 —— 已经是了。
+              自动计算的指标也不能当皮褶来源，它自己没有读数 */}
+          {!type.derived &&
+            (explicitCaliper ? (
               <button
                 className="btn btn--block"
-                onClick={() => void updateSettings({ caliperTypeId: type.id })}
+                onClick={() => void updateSettings({ caliperTypeId: undefined })}
               >
-                设为皮褶体脂计算器
+                恢复自动识别皮褶指标
               </button>
-            )
-          )}
+            ) : (
+              canBeCaliper &&
+              !isCaliper && (
+                <button
+                  className="btn btn--block"
+                  onClick={() => void updateSettings({ caliperTypeId: type.id })}
+                >
+                  设为皮褶体脂计算器
+                </button>
+              )
+            ))}
           <button className="btn btn--block" onClick={() => setEditing(true)}>
-            编辑名称与单位
+            {type.derived ? '编辑名称、单位与算法' : '编辑名称与单位'}
           </button>
           <button
             className="btn btn--block"
@@ -661,6 +794,7 @@ function MeasureTypeEditor({
   const [category, setCategory] = useState<MeasureCategory>(initial?.category ?? 'other');
   const [decimals, setDecimals] = useState<number>(initial?.decimals ?? 1);
   const [count, setCount] = useState<number>(initial?.components.length ?? 1);
+  const [agg, setAgg] = useState<DerivedAgg>(initial?.derived?.agg ?? 'max');
   const [componentLabels, setComponentLabels] = useState<string[]>(() => {
     const init = ['', '', '', ''];
     initial?.components.forEach((c, i) => {
@@ -682,6 +816,9 @@ function MeasureTypeEditor({
     if (initial) {
       void (async () => {
         await updateMeasureType(initial.id, { label, unit, category, decimals });
+        if (initial.derived && agg !== initial.derived.agg) {
+          await setDerivedAgg(initial.id, agg);
+        }
         for (let i = 0; i < initial.components.length; i++) {
           const c = initial.components[i];
           if (!c) continue;
@@ -743,6 +880,19 @@ function MeasureTypeEditor({
         onChange={setCategory}
         labels={MEASURE_CATEGORY_LABEL}
       />
+
+      {/* 自动计算的指标在这里换算法。来源指标刻意不让换 —— 换了来源等于换了一个
+          指标，历史用户的认知会断，不如新建一个 */}
+      {initial?.derived && (
+        <ChipGroup
+          label="计算方式"
+          options={DERIVED_AGGS}
+          value={agg}
+          onChange={setAgg}
+          labels={DERIVED_AGG_LABEL}
+          hint="数值按来源指标的现有记录现算，不能手输。改了来源的历史，这里立刻跟着变。"
+        />
+      )}
 
       {editing ? (
         <div style={{ marginBottom: 16 }}>
