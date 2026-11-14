@@ -25,6 +25,14 @@
   --red: #ff5c5c;
   --red-dim: #3d1a1a;
 
+  /* 下面 5 个是给「写死的颜色」找的令牌：主题切换必须覆盖到它们，
+     否则浅色主题里会冒出深色主题的遮罩和淡蓝字 */
+  --scrim: rgba(0, 0, 0, 0.55);
+  --badge-accent-text: #b9cdff;
+  --banner-accent-text: #cfdcff;
+  --banner-warn-text: #ffd79a;
+  --gold-ink: #1a1200;
+
   /* 圆角整体收敛一档。全屏统一的大圆角是"AI 味"的招牌之一 */
   --radius: 12px;
   --radius-sm: 10px;
@@ -45,6 +53,142 @@
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+}
+
+/* ── 主题 ────────────────────────────────────────────────
+   上面 :root 那一套就是「黑曜」，一个字都没动 —— 现有观感必须保持原样。
+   每套主题必须覆盖 THEME_TOKENS 里的全部颜色令牌（src/lib/theme.ts），
+   smoke 会逐块比对，漏一个就红。
+
+   顺序有讲究：主题块写在 :root 之后，靠「同优先级、后者胜」覆盖。
+   不要把默认值也搬进 [data-theme='obsidian']，那样没设属性时反而没底。 */
+
+[data-theme='mist'] {
+  --bg: #eef1f5;
+  --surface: #ffffff;
+  --surface-2: #e6eaf0;
+  --surface-3: #dae0e8;
+  --border: #d4dae2;
+  --border-strong: #b6bfca;
+
+  --text: #1b2430;
+  --text-dim: #55616f;
+  --text-faint: #8a95a2;
+
+  --accent: #3f6fb5;
+  --accent-dim: #dbe6f6;
+  --accent-ink: #ffffff;
+
+  --gold: #9a6516;
+  --gold-dim: #f3e5cd;
+  --green: #1f7f5c;
+  --green-dim: #d8eee5;
+  --red: #b83f3f;
+  --red-dim: #f7dcdc;
+
+  --scrim: rgba(24, 34, 48, 0.38);
+  --badge-accent-text: #2a5590;
+  --banner-accent-text: #234a80;
+  --banner-warn-text: #7a4e0d;
+  --gold-ink: #ffffff;
+
+  color-scheme: light;
+}
+
+[data-theme='neon'] {
+  --bg: #0a0710;
+  --surface: #150f1f;
+  --surface-2: #1d1529;
+  --surface-3: #271b35;
+  --border: #2e2340;
+  --border-strong: #4a3963;
+
+  --text: #f6eaff;
+  --text-dim: #b49ac9;
+  --text-faint: #7d6695;
+
+  --accent: #ff3fa4;
+  --accent-dim: #4a1030;
+  --accent-ink: #ffffff;
+
+  --gold: #ffd166;
+  --gold-dim: #4a3410;
+  --green: #3cf0c0;
+  --green-dim: #0f3a32;
+  --red: #ff5470;
+  --red-dim: #45121f;
+
+  --scrim: rgba(0, 0, 0, 0.6);
+  --badge-accent-text: #ffa8d3;
+  --banner-accent-text: #ffd0e8;
+  --banner-warn-text: #ffe2a3;
+  --gold-ink: #1a1200;
+
+  color-scheme: dark;
+}
+
+[data-theme='terracotta'] {
+  --bg: #f7f0e8;
+  --surface: #fffaf4;
+  --surface-2: #f0e6db;
+  --surface-3: #e7d9ca;
+  --border: #e3d5c6;
+  --border-strong: #c9b49f;
+
+  --text: #33241a;
+  --text-dim: #6f5747;
+  --text-faint: #9c8270;
+
+  --accent: #c05a2e;
+  --accent-dim: #f2d9cb;
+  --accent-ink: #ffffff;
+
+  --gold: #9a6a12;
+  --gold-dim: #f3e5c7;
+  --green: #4f7a3c;
+  --green-dim: #dfeacb;
+  --red: #b03a2e;
+  --red-dim: #f4d6d0;
+
+  --scrim: rgba(60, 38, 24, 0.4);
+  --badge-accent-text: #8e3c17;
+  --banner-accent-text: #7a3313;
+  --banner-warn-text: #6f4a08;
+  --gold-ink: #ffffff;
+
+  color-scheme: light;
+}
+
+[data-theme='polar'] {
+  --bg: #000000;
+  --surface: #0a0a0a;
+  --surface-2: #121212;
+  --surface-3: #1b1b1b;
+  --border: #232323;
+  --border-strong: #3a3a3a;
+
+  --text: #f5f2ea;
+  --text-dim: #a09a8c;
+  --text-faint: #6d6659;
+
+  --accent: #e0b558;
+  --accent-dim: #3a2d10;
+  --accent-ink: #0a0a0a;
+
+  --gold: #ffd479;
+  --gold-dim: #43340f;
+  --green: #6bd39a;
+  --green-dim: #10301f;
+  --red: #ff6b5e;
+  --red-dim: #3a1512;
+
+  --scrim: rgba(0, 0, 0, 0.7);
+  --badge-accent-text: #f2d190;
+  --banner-accent-text: #f7e0ae;
+  --banner-warn-text: #ffe1a6;
+  --gold-ink: #1a1200;
+
+  color-scheme: dark;
 }
 
 /* ── 基础 ──────────────────────────────────────────────── */
@@ -388,7 +532,7 @@ select {
 
 .badge--accent {
   background: var(--accent-dim);
-  color: #b9cdff;
+  color: var(--badge-accent-text);
 }
 
 .badge--green {
@@ -443,12 +587,12 @@ select {
 
 .banner--accent {
   background: var(--accent-dim);
-  color: #cfdcff;
+  color: var(--banner-accent-text);
 }
 
 .banner--warn {
   background: var(--gold-dim);
-  color: #ffd79a;
+  color: var(--banner-warn-text);
 }
 
 .banner__body {
@@ -559,7 +703,7 @@ select {
 .sheet-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.55);
+  background: var(--scrim);
   z-index: 100;
   animation: fade-in 0.18s ease;
 }
@@ -1177,4 +1321,48 @@ select {
   min-height: 96px;
   resize: none;
   line-height: 1.6;
+}
+
+/* ── 头像 ──────────────────────────────────────────────── */
+.avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.avatar--large {
+  width: 112px;
+  height: 112px;
+}
+
+/* 没有头像时的占位：同样的圆，中间一个淡淡的图形位 */
+.avatar-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-faint);
+}
+
+/* 主题选择页的色点 */
+.theme-swatches {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.theme-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+}
+
+/* 主题卡片选中态：左缘一条主色竖线，比整块描边安静 */
+.theme-card--active {
+  border-color: var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
 }

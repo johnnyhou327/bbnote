@@ -13,6 +13,30 @@ export function todayStr(): DateStr {
 }
 
 /**
+ * 按生日算到 `on` 这一天的周岁。生日没填、格式不对、日期不存在、生日在未来 → null。
+ *
+ * 2 月 29 日出生的人：非闰年**3 月 1 日**才长一岁（2 月 28 日不算）。
+ * 所以这里只比较 (月, 日) 元组，不把 2/29 补成 2/28 —— 补了会在平年提前一天。
+ */
+export function ageOn(birthday: DateStr, on: Date): number | null {
+  const [ys, ms, ds] = birthday.split('-');
+  const y = Number(ys);
+  const m = Number(ms);
+  const d = Number(ds);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (y < 1900 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  // 校验这一天真实存在（2 月 30 日这种手输/脏数据不该被当成 3 月 2 日）
+  const birth = new Date(y, m - 1, d);
+  if (birth.getFullYear() !== y || birth.getMonth() !== m - 1 || birth.getDate() !== d) return null;
+
+  const tm = on.getMonth() + 1;
+  const td = on.getDate();
+  let age = on.getFullYear() - y;
+  if (tm < m || (tm === m && td < d)) age -= 1;
+  return age >= 0 ? age : null;
+}
+
+/**
  * 备份文件名 `bbnote-backup-YYYY-MM-DD.json`。
  *
  * 必须走 `toDateStr`（本地日期），不能图省事写 `toISOString().slice(0, 10)` ——

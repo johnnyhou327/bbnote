@@ -5,6 +5,7 @@ import {
   renameComponentLabel,
   setMeasureTypeTracked,
   updateMeasureType,
+  updateSettings,
 } from '../db/repo';
 import {
   MAX_COMPONENTS,
@@ -20,10 +21,17 @@ import { AppIcon } from '../components/icons';
 import { Legend, LineChart, type LineSeries } from '../components/charts/LineChart';
 import { seriesColor } from '../components/charts/chartUtils';
 import { componentLabel } from '../components/BodyDaySheet';
+import { CaliperHelpSheet } from '../components/CaliperHelpSheet';
 import { DayItemSheet } from '../components/DayItemSheet';
-import { useLatestMeasureByType, useMeasureTypes, useMeasuresOfType } from '../hooks/useData';
+import {
+  useLatestMeasureByType,
+  useMeasureTypes,
+  useMeasuresOfType,
+  useSettings,
+} from '../hooks/useData';
 import { useNav } from '../nav';
-import { fromDateStr, humanDay, todayStr } from '../lib/date';
+import { ageOn, fromDateStr, humanDay, todayStr } from '../lib/date';
+import { caliperBodyFat, matchCaliperSites, resolveCaliper } from '../lib/bodyFat';
 
 const CATEGORIES = Object.keys(MEASURE_CATEGORY_LABEL) as MeasureCategory[];
 const DECIMALS: number[] = [0, 1, 2];
@@ -217,10 +225,46 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [showTable, setShowTable] = useState(false);
+  const [showCaliperHelp, setShowCaliperHelp] = useState(false);
 
   const type = (types ?? []).find((t) => t.id === typeId);
   const history = measures ?? [];
   const latest = history[history.length - 1];
+
+  // 皮褶体脂：认哪个指标、这里能不能算。全都只读，写设置的只有下面那两个按钮
+  const settings = useSettings();
+  const sex = settings?.sex ?? null;
+  const age = settings?.birthday ? ageOn(settings.birthday, new Date()) : null;
+  const caliper = useMemo(
+    () => resolveCaliper(types ?? [], { sex, caliperTypeId: settings?.caliperTypeId }),
+    [types, sex, settings?.caliperTypeId],
+  );
+  const caliperEstimate = useMemo(() => {
+    if (!caliper || caliper.type.id !== typeId || !sex || age === null) return null;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const row = history[i];
+      if (!row) continue;
+      const values = caliper.keys.map((k) => row.values[k]);
+      if (values.some((v) => typeof v !== 'number' || !(v > 0))) continue;
+      const pct = caliperBodyFat(
+        [values[0] as number, values[1] as number, values[2] as number],
+        age,
+        sex,
+      );
+      if (pct !== null) {
+        return {
+          date: row.date,
+          pct,
+          sitesMm: [values[0] as number, values[1] as number, values[2] as number] as [
+            number,
+            number,
+            number,
+          ],
+        };
+      }
+    }
+    return null;
+  }, [caliper, typeId, sex, age, history]);
 
   /** 每个分项一条线。某分项一次都没填过就不画它 —— 图例里挂一条空线只会让人困惑 */
   const series = useMemo((): LineSeries[] => {
@@ -253,6 +297,16 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
 
   const multi = type.components.length > 1;
   const rowsByNewest = [...history].reverse();
+
+  const isCaliper = caliper?.type.id === type.id;
+  // 能不能当皮褶计算器：三个分项、且部位名能对上三处。
+  // 知道性别就只认自己那一套（女性的三处和男性不是同一套部位）
+  const canBeCaliper =
+    type.components.length === 3 &&
+    (sex
+      ? matchCaliperSites(type, sex) !== null
+      : matchCaliperSites(type, 'male') !== null || matchCaliperSites(type, 'female') !== null);
+  const explicitCaliper = settings?.caliperTypeId === type.id;
 
   return (
     <>
@@ -339,6 +393,51 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
               >
                 最近一次 {latest ? humanDay(latest.date) : '—'} · 累计记录 {history.length} 次
               </div>
+
+              {isCaliper && (
+                <div
+                  style={{
+                    marginTop: 12,
+                    paddingTop: 10,
+                    borderTop: '1px solid var(--border)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--text-faint)' }}>
+                        皮褶体脂（估算）
+                      </div>
+                      <div
+                        className="num"
+                        style={{
+                          fontSize: 22,
+                          fontWeight: 700,
+                          marginTop: 2,
+                          color: caliperEstimate ? 'var(--accent)' : 'var(--text-faint)',
+                        }}
+                      >
+                        {caliperEstimate ? `≈ ${caliperEstimate.pct.toFixed(1)}%` : '—'}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: 'var(--text-dim)', marginTop: 2 }}>
+                        {caliperEstimate
+                          ? `${humanDay(caliperEstimate.date)} · 按 ${
+                              caliper?.matchedSex === 'male' ? '男' : '女'
+                            }性三处法现算，不写回体脂率`
+                          : !sex || age === null
+                            ? '先在 设置 › 个人 填性别和生日'
+                            : '录满三处皮褶读数才会有估算'}
+                      </div>
+                    </div>
+                    <button
+                      className="btn btn--ghost"
+                      style={{ minHeight: 34, fontSize: 13.5 }}
+                      onClick={() => setShowCaliperHelp(true)}
+                    >
+                      怎么算的 ›
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="section-label">趋势</div>
@@ -461,6 +560,25 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
           >
             {type.isTracked ? '移出每日记录' : '加入每日记录'}
           </button>
+          {/* 皮褶计算器的指定/取消。自动认到的类型不给按钮 —— 已经是了 */}
+          {explicitCaliper ? (
+            <button
+              className="btn btn--block"
+              onClick={() => void updateSettings({ caliperTypeId: undefined })}
+            >
+              恢复自动识别皮褶指标
+            </button>
+          ) : (
+            canBeCaliper &&
+            !isCaliper && (
+              <button
+                className="btn btn--block"
+                onClick={() => void updateSettings({ caliperTypeId: type.id })}
+              >
+                设为皮褶体脂计算器
+              </button>
+            )
+          )}
           <button className="btn btn--block" onClick={() => setEditing(true)}>
             编辑名称与单位
           </button>
@@ -494,6 +612,15 @@ export function MeasureDetailScreen({ typeId }: { typeId: ID }) {
           onDateChange={setSheetDate}
           target={{ kind: 'measure', typeId: type.id }}
           onClose={() => setSheetDate(null)}
+        />
+      )}
+
+      {showCaliperHelp && sex && (
+        <CaliperHelpSheet
+          sex={sex}
+          age={age}
+          sitesMm={caliperEstimate?.sitesMm}
+          onClose={() => setShowCaliperHelp(false)}
         />
       )}
 

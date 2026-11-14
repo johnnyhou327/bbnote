@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 import { bootstrap } from './db/repo';
 import { detectNative, setNative } from './lib/platform';
+import { applyTheme, getThemeId } from './lib/theme';
 import './styles/global.css';
 
 const root = document.getElementById('root');
@@ -20,6 +21,10 @@ if (!root) throw new Error('找不到 #root 挂载点');
  */
 async function boot(): Promise<void> {
   setNative(await detectNative());
+
+  // index.html 的内联脚本已经把 data-theme 挂上了（防首帧闪色）；
+  // 这里再走一遍是补上 meta theme-color、状态栏和 localStorage 的规范化
+  applyTheme(getThemeId());
 
   try {
     await bootstrap();

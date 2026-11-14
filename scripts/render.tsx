@@ -56,6 +56,12 @@ class RO {
 setGlobal('ResizeObserver', RO);
 (dom.window as unknown as Record<string, unknown>).ResizeObserver = RO;
 
+// 主题偏好和头像都靠这两样。Node 里没有 localStorage/FileReader 全局，
+// 和上面补 ResizeObserver 一样，补的是「浏览器能力」而不是本项目代码。
+// 不补的话：applyTheme 会静默 catch 掉而主题永远不落盘；头像会读不出文件
+setGlobal('localStorage', dom.window.localStorage);
+setGlobal('FileReader', dom.window.FileReader);
+
 const matchMedia = (query: string) => ({
   matches: false,
   media: query,
@@ -87,6 +93,10 @@ const {
   listMeasureTypes,
   listSessions,
   listMeasures,
+  listMeasuresByType,
+  createMeasureType,
+  getSettings,
+  updateSettings,
   upsertMeasure,
   listSetsBySession,
   updateSession,
@@ -102,7 +112,8 @@ const {
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
 const { MUSCLE_GROUP_LABEL } = await import('../src/db/types');
-const { todayStr, humanDay } = await import('../src/lib/date');
+const { todayStr, humanDay, ageOn } = await import('../src/lib/date');
+const { caliperBodyFat } = await import('../src/lib/bodyFat');
 // 序号怎么数只有一处实现（lib/sessionLabel）—— 测试也用它，不另写一套数法
 const { buildSessionLabels } = await import('../src/lib/sessionLabel');
 // 平台标志的写入口。不在这里自己拼 '__bbnote_isNative' 字符串 ——
@@ -1417,6 +1428,96 @@ async function main() {
     check('退回身体页', headerTitle() === '身体', `实际落在「${headerTitle()}」`);
   });
 
+  console.log('\n▸ 皮褶体脂计算器');
+  await step('皮褶体脂计算器', async () => {
+    // 用户在手机上建的就是「一个指标、三个分项（胸/腹/腿、mm）」，照那个形状造一份。
+    // 年龄不写死：出生日期固定，年龄随运行当天变，期望值必须由 ageOn 现算
+    const caliperType = await createMeasureType({
+      label: '皮脂钳',
+      unit: 'mm',
+      category: 'other',
+      decimals: 0,
+      componentLabels: ['胸', '腹', '腿'],
+    });
+    const birthday = '1999-03-02';
+    await updateSettings({ birthday, sex: 'male' });
+    const age = ageOn(birthday, new Date())!;
+    const expected = caliperBodyFat([5, 8, 9], age, 'male')!;
+    const expectText = `≈ ${expected.toFixed(1)}%`;
+
+    await clickTab('身体');
+    await clickExactButton('记录');
+    const blockOk = await waitFor(
+      () => rootEl.querySelector('input[aria-label="皮脂钳 胸"]') !== null,
+    );
+    check('每日记录里有皮褶三处', blockOk, text().slice(-400));
+    check(
+      '三处输入框按男性部位命名',
+      ['胸', '腹', '大腿'].every(
+        (s) => rootEl.querySelector(`input[aria-label="皮脂钳 ${s}"]`) !== null,
+      ),
+    );
+    check('不满三处时不给数字', !has(expectText));
+
+    await typeInto('皮脂钳 胸', '5');
+    await typeInto('皮脂钳 腹', '8');
+    check('填两处时仍然不给数字', !has(expectText), text().slice(-200));
+    await typeInto('皮脂钳 大腿', '9');
+    const liveOk = await waitFor(() => has(expectText));
+    check('三处填满就实时算出体脂率', liveOk, text().slice(-300));
+
+    await clickDialogButton('保存');
+    check('保存后弹层关闭', !dialogOpen());
+    const saved = (await listMeasuresByType(caliperType.id)).find(
+      (m) => m.date === todayStr(),
+    );
+    check(
+      '三处读数一起落库',
+      saved?.values.c1 === 5 && saved?.values.c2 === 8 && saved?.values.c3 === 9,
+      JSON.stringify(saved?.values),
+    );
+
+    // 身体页：估算卡挂回来，值由库里那条记录现算
+    check('身体页出现皮褶体脂卡', has('皮褶体脂（估算）'), text().slice(0, 400));
+    check('身体页显示推算值', has(expectText), text().slice(0, 400));
+    check(
+      '卡上带日期和三处读数',
+      has('胸 5 · 腹 8 · 大腿 9 mm'),
+      text().slice(0, 400),
+    );
+
+    await click('怎么算的');
+    const helpOk = await waitFor(() => has('皮褶体脂怎么算的'));
+    check('计算说明打开了', helpOk, text().slice(-300));
+    check(
+      '说明里写全了公式与常数',
+      has('1.10938') && has('495') && has('D − 450') && has('Jackson-Pollock'),
+      text().slice(-800),
+    );
+    check('说明里强调单位是毫米', has('毫米'), text().slice(-600));
+    check(
+      '说明里用当前这组数演算了一遍',
+      has('5 + 8 + 9 = 22 mm') && has(`${expected.toFixed(1)}%`),
+      text().slice(-600),
+    );
+    await clickDialogButton('关闭');
+    check('说明能关掉', !dialogOpen());
+
+    // 缺性别/生日时给提示，不给假数字
+    await act(async () => {
+      await updateSettings({ sex: null });
+    });
+    await settle();
+    check('缺性别时卡上给提示而不是数字', !has(expectText) && has('先在 设置 › 个人 填性别和生日'), text().slice(0, 500));
+    check('提示旁边有「去设置」', has('去设置'));
+
+    // 收尾：把资料清掉，别把性别/生日留给后面的用例（皮褶类型本身留着，不影响别的断言）
+    await act(async () => {
+      await updateSettings({ sex: 'male', birthday: null });
+    });
+    await settle();
+  });
+
   console.log('\n▸ 进步页');
   await step('进步页', async () => {
     await clickTab('进步');
@@ -1674,6 +1775,112 @@ async function main() {
     await render(createElement(App));
     check('翻回网页模式后提示又出现', has('添加到主屏幕'));
     check('网页模式下仍是 Safari 那套说辞', has('长期不打开后清除'));
+  });
+
+  console.log('\n▸ 个人资料、头像与主题');
+  await step('个人资料、头像与主题', async () => {
+    // ── 生日 / 性别 ──
+    const birthday = '1999-03-02';
+    await typeInto('生日', birthday);
+    const age = ageOn(birthday, new Date());
+    check(
+      '填了生日就显示现算的年龄',
+      age !== null && has(`年龄 ${age} 岁`),
+      text().slice(0, 300),
+    );
+    eq('生日落库了', (await getSettings()).birthday, birthday);
+
+    await clickAria('性别 男');
+    eq('性别落库了', (await getSettings()).sex, 'male');
+    eq(
+      '选中的芯片标了 aria-pressed',
+      rootEl.querySelector('[aria-label="性别 男"]')?.getAttribute('aria-pressed'),
+      'true',
+    );
+
+    // ── 头像 ──
+    // 文件输入在头像页，而不是设置页：设置页那个 input[type=file] 是备份导入
+    check('设置页显示头像还没设置', has('头像') && has('未设置'), text().slice(0, 200));
+    await click('头像');
+    check('进入头像页', headerTitle() === '头像', `实际「${headerTitle()}」`);
+    check(
+      '没头像时是占位',
+      rootEl.querySelector('[aria-label="还没有头像"]') !== null,
+    );
+    const fileInput = rootEl.querySelector(
+      'input[aria-label="选择头像图片"]',
+    ) as HTMLInputElement | null;
+    check('头像页有文件选择框', fileInput !== null);
+    const file = new dom.window.File(['tiny-png'], 'a.png', { type: 'image/png' });
+    Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });
+    await act(async () => {
+      fileInput!.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+    const pickedOk = await waitForAsync(async () => !!(await getSettings()).avatarDataUrl);
+    check('选图之后头像存进设置', pickedOk);
+    check('头像页显示出这张图', rootEl.querySelector('img.avatar') !== null);
+    check('写了「当前头像」', has('当前头像'));
+
+    await clickAria('返回');
+    check('设置页读到已设置的头像', has('已设置'), text().slice(0, 200));
+    check(
+      '设置页那一行也显示了缩略图',
+      rootEl.querySelector('img.avatar[alt="当前头像"]') !== null,
+    );
+    await click('头像');
+    await clickExactButton('移除头像');
+    const clearedOk = await waitForAsync(async () => (await getSettings()).avatarDataUrl === null);
+    check('移除头像后清空', clearedOk);
+    check(
+      '移除后回到占位',
+      rootEl.querySelector('[aria-label="还没有头像"]') !== null,
+    );
+
+    // ── 主题 ──
+    await clickAria('返回');
+    check('设置页写着当前主题', has('当前：黑曜'), text().slice(0, 300));
+    await click('主题');
+    check('进入主题页', headerTitle() === '主题', `实际「${headerTitle()}」`);
+    eq(
+      '主题页有五张卡',
+      rootEl.querySelectorAll('[aria-label^="主题 "]').length,
+      5,
+    );
+    check(
+      '五套主题名字都在',
+      ['黑曜', '晨雾', '霓虹', '赤陶', '极夜'].every((n) => has(n)),
+      text().slice(0, 400),
+    );
+    await clickAria('主题 晨雾');
+    eq(
+      '点一下就换了主题',
+      dom.window.document.documentElement.dataset['theme'],
+      'mist',
+    );
+    eq(
+      '偏好写进了 localStorage',
+      dom.window.localStorage.getItem('bbnote.theme'),
+      'mist',
+    );
+    await clickAria('返回');
+    check('回到设置页显示新主题', has('当前：晨雾'), text().slice(0, 300));
+
+    // 复原：后面的步骤按默认主题跑
+    await click('主题');
+    await clickAria('主题 黑曜');
+    eq(
+      '换回默认主题',
+      dom.window.document.documentElement.dataset['theme'],
+      'obsidian',
+    );
+    await clickAria('返回');
+
+    // 收尾：性别/生日不留给后面的用例
+    await act(async () => {
+      await updateSettings({ sex: null, birthday: null });
+    });
+    await settle();
+    eq('性别已清空', (await getSettings()).sex, null);
   });
 
   console.log('\n▸ 备份导出与导入');
@@ -2117,7 +2324,7 @@ async function main() {
 
     // 第一次出站：带上了工具表，但还没有任何结果
     const tools = calls[0]?.body.tools as { type: string; function: { name: string } }[] | undefined;
-    eq('第一次出站就带上了工具表（7 读 + 8 写）', tools?.length, 15);
+    eq('第一次出站就带上了工具表（7 读 + 10 写）', tools?.length, 17);
     check('工具表里有 get_workouts', (tools ?? []).some((t) => t.function?.name === 'get_workouts'));
     check('写工具也在里面', (tools ?? []).some((t) => t.function?.name === 'create_exercise'));
     // 工具定义是每次请求都发出去的东西，Key 绝不能混进来
@@ -2654,6 +2861,62 @@ async function main() {
     // 收尾：手写的那一次软删掉（连它的组一起），别影响后面的步骤
     await deleteSession(appendSecondId);
 
+    // ── 建身体指标：同样是先弹卡 ──
+    // 这一条对应用户报的原话：「AI 建不了指标，只能自己回指标页手建」
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_new_metric',
+          name: 'create_measure_type',
+          args: JSON.stringify({
+            label: '皮褶厚度',
+            unit: 'mm',
+            category: 'other',
+            decimals: 0,
+            components: ['胸', '腹', '腿'],
+            tracked: true,
+          }),
+        },
+      ]),
+    );
+    queue.push(() => answer('指标建好了。'));
+
+    const metricTypesBefore = (await listMeasureTypes(true)).length;
+    await typeIntoTextarea('输入消息', '帮我建一个皮褶厚度指标，胸腹腿三项，单位毫米，加进每日记录');
+    await click('发送');
+    const metricCardOk = await waitFor(
+      () => has('确认写入') && cardText().includes('皮褶厚度'),
+    );
+    check('建指标的确认卡弹出来了', metricCardOk, text().slice(-300));
+    // 卡标题在 .chat__confirm 之外，只能按整页找
+    check('卡标题是「新增指标」', has('新增指标'), text().slice(-300));
+    check('卡上列了三个分项', cardText().includes('胸 / 腹 / 腿'), cardText());
+    check(
+      '卡上说明会加入每日记录',
+      cardText().includes('每日记录') && cardText().includes('加入'),
+      cardText(),
+    );
+    check('卡上说明了确认前不会写', cardText().includes('没有点确认之前'), cardText());
+    eq(
+      '弹卡之后、点确认之前，指标库一行都没多',
+      (await listMeasureTypes(true)).length,
+      metricTypesBefore,
+    );
+
+    await clickExactButton('确认写入');
+    const metricOk = await waitForAsync(async () =>
+      (await listMeasureTypes(true)).some((t) => t.label === '皮褶厚度'),
+    );
+    check('确认之后指标才出现在库里', metricOk);
+    const newMetric = (await listMeasureTypes(true)).find((t) => t.label === '皮褶厚度')!;
+    eq(
+      '分项名按模型给的落库',
+      newMetric.components.map((c) => c.label).join('/'),
+      '胸/腹/腿',
+    );
+    eq('按模型说的加进了每日记录', newMetric.isTracked, true);
+    eq('单位落的是毫米', newMetric.unit, 'mm');
+
     eq('没有任何一次请求是「计划外」的', unexpected, 0);
 
     // 收尾：把进行中那次丢掉、退回列表。留着 in_progress 会让后面的步骤
@@ -2778,9 +3041,9 @@ async function main() {
     const { muscleIntensity, muscleLoadWindow } = await import('../src/lib/calc');
     const {
       ANTERIOR_SHAPES,
-      HEAT_RAMP,
+      heatRamp,
       MUSCLE_TO_GROUP,
-      NEUTRAL_FILL,
+      neutralFill,
       NEUTRAL_MUSCLE_KEYS,
       POSTERIOR_SHAPES,
       heatColorOf,
@@ -2924,7 +3187,7 @@ async function main() {
     eq(
       '头颈用中性色，不参与统计',
       [...new Set(NEUTRAL_MUSCLE_KEYS.map(fillOf))].join('/'),
-      NEUTRAL_FILL,
+      neutralFill(),
     );
 
     // 档位同时挂在 data-level 上，测试和后续排查都不必靠颜色反推
@@ -2932,8 +3195,8 @@ async function main() {
     eq('臀的档位是 none', levelAttrs('gluteal').join(','), 'none');
     eq('头的档位是 neutral', levelAttrs('head').join(','), 'neutral');
 
-    eq('图例五档各一行', rootEl.querySelectorAll('.bodyfig__legend-item').length, HEAT_RAMP.length);
-    const missingLegend = HEAT_RAMP.filter((s) => !has(s.label) || !has(s.hint));
+    eq('图例五档各一行', rootEl.querySelectorAll('.bodyfig__legend-item').length, heatRamp().length);
+    const missingLegend = heatRamp().filter((s) => !has(s.label) || !has(s.hint));
     check(
       '图例把五档的名字和区间都写出来了',
       missingLegend.length === 0,
@@ -2959,7 +3222,7 @@ async function main() {
     eq(
       '图例始终在场（不跟表格二选一）',
       rootEl.querySelectorAll('.bodyfig__legend-item').length,
-      HEAT_RAMP.length,
+      heatRamp().length,
     );
     eq('两张图也始终在场', rootEl.querySelectorAll('svg.bodyfig__svg').length, 2);
 

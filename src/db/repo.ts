@@ -22,6 +22,7 @@ import {
 } from '../lib/calc';
 import {
   addDays,
+  ageOn,
   fromDateStr,
   recentDayRange,
   recentWeekStarts,
@@ -59,6 +60,7 @@ import {
   type WorkoutExercise,
   type WorkoutSession,
 } from './types';
+import { CALIPER_METHOD, caliperBodyFat, resolveCaliper } from '../lib/bodyFat';
 
 /**
  * 全部数据读写的唯一入口。
@@ -842,6 +844,8 @@ export interface MeasureTypeInput {
    * 只收名字、不收 key —— key 由这里分配，界面碰不到它
    */
   componentLabels?: string[];
+  /** 新建时直接加入每日记录。默认 false —— 库里的指标不一定都要天天记 */
+  isTracked?: boolean;
 }
 
 export async function createMeasureType(input: MeasureTypeInput): Promise<MeasureType> {
@@ -855,7 +859,7 @@ export async function createMeasureType(input: MeasureTypeInput): Promise<Measur
     components: labels.length > 0 ? labels.map((label, i) => ({ key: componentKey(i), label: label.trim() })) : singleComponent(),
     decimals: clampDecimals(input.decimals),
     category: input.category,
-    isTracked: false,
+    isTracked: input.isTracked ?? false,
     isArchived: false,
     sortOrder: all.length,
     createdAt: t,
@@ -1762,6 +1766,35 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
   const heightCm = settings.heightCm ?? lastWith('heightCm')?.value ?? null;
   const trend = weightTrend(metrics);
 
+  // —— 资料与皮褶估算 ——
+  // 年龄永远现算，和界面同一个口径；皮褶值也是派生量，不落库
+  const sex = settings.sex ?? null;
+  const ageYears = settings.birthday ? ageOn(settings.birthday, new Date()) : null;
+  const caliperMatch = resolveCaliper(measureTypes, { sex, caliperTypeId: settings.caliperTypeId });
+  let caliper: AIContextSnapshot['caliper'] = null;
+  if (caliperMatch && sex && ageYears !== null) {
+    const rows = measures
+      .filter((m) => m.typeId === caliperMatch.type.id)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    for (const row of rows) {
+      const values = caliperMatch.keys.map((k) => row.values[k]);
+      if (values.some((v) => typeof v !== 'number' || !(v > 0))) continue;
+      const pct = caliperBodyFat(
+        [values[0] as number, values[1] as number, values[2] as number],
+        ageYears,
+        sex,
+      );
+      if (pct === null) continue;
+      caliper = {
+        date: row.date,
+        typeLabel: caliperMatch.type.label,
+        bodyFatPct: pct,
+        method: CALIPER_METHOD,
+      };
+      break;
+    }
+  }
+
   const weightLog = metrics
     .filter((m) => typeof m.weightKg === 'number' && (m.weightKg ?? 0) > 0)
     .slice(-AI_CONTEXT_LIMITS.weightLog)
@@ -1926,6 +1959,9 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
     heightCm,
     weight: weightRec,
     bodyFat: fatRec,
+    sex,
+    ageYears,
+    caliper,
     bmi: weightRec && heightCm ? bmi(weightRec.value, heightCm) : null,
     weightDelta28Kg: trend.delta28 ?? null,
     weightPerWeekKg: trend.perWeek ?? null,

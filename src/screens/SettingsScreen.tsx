@@ -5,8 +5,9 @@ import type { BackupFile } from '../db/types';
 import { ConfirmSheet, Header } from '../components/ui';
 import { useSettings } from '../hooks/useData';
 import { useNav } from '../nav';
-import { backupFilename, humanDay } from '../lib/date';
+import { ageOn, backupFilename, humanDay, todayStr } from '../lib/date';
 import { isNative } from '../lib/platform';
+import { themeMeta, useThemeId } from '../lib/theme';
 import { APP_VERSION } from '../lib/version';
 
 /** 是否以主屏幕 App 的形式运行。这直接决定了数据会不会被 Safari 清掉 */
@@ -88,6 +89,8 @@ interface StorageInfo {
 export function SettingsScreen() {
   const nav = useNav();
   const settings = useSettings();
+  const themeId = useThemeId();
+  const age = settings?.birthday ? ageOn(settings.birthday, new Date()) : null;
   const standalone = useStandalone();
   const native = isNative();
   const [storage, setStorage] = useState<StorageInfo>({});
@@ -183,6 +186,68 @@ export function SettingsScreen() {
 
         <div className="section-label">个人</div>
         <div className="card card--flush">
+          <button
+            className="row row--tap"
+            style={{ width: '100%', textAlign: 'left' }}
+            onClick={() => nav.push({ name: 'avatar' })}
+          >
+            <div className="row__main">
+              <div className="row__title">头像</div>
+              <div className="row__sub">{settings?.avatarDataUrl ? '已设置' : '未设置'}</div>
+            </div>
+            {settings?.avatarDataUrl ? (
+              <img className="avatar" src={settings.avatarDataUrl} alt="当前头像" />
+            ) : (
+              <span className="row__chevron">›</span>
+            )}
+          </button>
+        </div>
+
+        <div className="card card--flush" style={{ marginTop: 10 }}>
+          <div className="field">
+            <div className="field__label">生日</div>
+            <input
+              className="input"
+              type="date"
+              min="1900-01-01"
+              max={todayStr()}
+              aria-label="生日"
+              value={settings?.birthday ?? ''}
+              onChange={(e) => void updateSettings({ birthday: e.target.value || null })}
+            />
+            <span className="field__suffix" style={{ color: 'var(--text-dim)' }}>
+              {age === null ? '—' : `年龄 ${age} 岁`}
+            </span>
+          </div>
+          <div className="field">
+            <div className="field__label">
+              性别
+              <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginTop: 2 }}>
+                体脂公式和部分分析要用
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {(['male', 'female'] as const).map((s) => (
+                <button
+                  key={s}
+                  className="btn"
+                  aria-pressed={settings?.sex === s}
+                  aria-label={s === 'male' ? '性别 男' : '性别 女'}
+                  style={{
+                    minHeight: 40,
+                    fontSize: 14.5,
+                    padding: '0 14px',
+                    background: settings?.sex === s ? 'var(--accent)' : 'var(--surface-2)',
+                    borderColor: settings?.sex === s ? 'var(--accent)' : 'var(--border)',
+                    color: settings?.sex === s ? 'var(--accent-ink)' : 'var(--text)',
+                  }}
+                  onClick={() => void updateSettings({ sex: s })}
+                >
+                  {s === 'male' ? '男' : '女'}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="field">
             <div className="field__label">身高</div>
             <input
@@ -215,6 +280,21 @@ export function SettingsScreen() {
             />
             <span className="field__suffix">秒</span>
           </div>
+        </div>
+
+        <div className="section-label">外观</div>
+        <div className="card card--flush">
+          <button
+            className="row row--tap"
+            style={{ width: '100%', textAlign: 'left' }}
+            onClick={() => nav.push({ name: 'theme' })}
+          >
+            <div className="row__main">
+              <div className="row__title">主题</div>
+              <div className="row__sub">当前：{themeMeta(themeId).name}</div>
+            </div>
+            <span className="row__chevron">›</span>
+          </button>
         </div>
 
         <div className="section-label">AI 助手</div>

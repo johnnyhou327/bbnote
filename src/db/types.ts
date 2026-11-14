@@ -134,6 +134,14 @@ export interface BodyMetric extends BaseEntity {
 export type MeasureCategory = 'training' | 'cardio' | 'girth' | 'blood' | 'other';
 
 /**
+ * 生理性别。和生日一起存在「设置 › 个人」里。
+ *
+ * 皮褶体脂的三处法男女**不是同一套部位、也不是同一组常数**
+ * （见 src/lib/bodyFat.ts），所以这个字段不是装饰。
+ */
+export type Sex = 'male' | 'female';
+
+/**
  * 指标的一项子值。
  *
  * key 创建之后不可变 —— 已记录的数值是按 key 存的，改了 key 那些值就成了孤儿。
@@ -321,6 +329,21 @@ export interface AppSettings {
    * smoke.ts 里那些按行号写死的断言。代价是换设备后回到默认三项。
    */
   trackedExerciseIds?: ID[];
+  /** 生日。年龄永远由它现算（见 lib/date.ts 的 ageOn），不落库 */
+  birthday?: DateStr | null;
+  sex?: Sex | null;
+  /**
+   * 头像，一张缩到 256px 的 JPEG data URL（约 20–40KB）。
+   * 和设置里其他字段一样不进备份 —— 换设备后重选一张即可。
+   */
+  avatarDataUrl?: string | null;
+  /**
+   * 皮褶体脂认哪个指标。三态，理由同 trackedExerciseIds：
+   * - `undefined` —— 自动识别（按分项名找胸/腹/腿）
+   * - `null`      —— 用户明确关掉了，不再自动认
+   * - `ID`        —— 用户指定了某个指标
+   */
+  caliperTypeId?: ID | null;
   createdAt: Millis;
   updatedAt: Millis;
 }
@@ -427,6 +450,9 @@ export const MEASURE_CATEGORY_LABEL: Record<MeasureCategory, string> = {
   blood: '血液代谢',
   other: '其他',
 };
+
+/** 指标分类的全部取值。理由同 MUSCLE_GROUPS —— AI 工具的 enum 也从这里取 */
+export const MEASURE_CATEGORIES: MeasureCategory[] = ['training', 'cardio', 'girth', 'blood', 'other'];
 
 export const GOAL_METRIC_LABEL: Record<GoalMetric, string> = {
   weight: '体重',

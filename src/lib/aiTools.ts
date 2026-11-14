@@ -8,6 +8,9 @@ import {
   GOAL_STATUSES,
   METRIC_TYPES,
   METRIC_TYPE_LABEL,
+  MAX_COMPONENTS,
+  MEASURE_CATEGORIES,
+  MEASURE_CATEGORY_LABEL,
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
   type BodyMetric,
@@ -16,6 +19,7 @@ import {
   type Goal,
   type GoalMetric,
   type ID,
+  type MeasureCategory,
   type MeasureType,
   type MetricType,
   type MuscleGroup,
@@ -24,11 +28,13 @@ import {
   appendToSession,
   createExercise,
   createGoal,
+  createMeasureType,
   getAIContextSnapshot,
   getBodyMetricByDate,
   getExerciseHistory,
   getGoal,
   getSession,
+  getSettings,
   getTrainingStatsInRange,
   getWorkoutLogInRange,
   listBodyMetrics,
@@ -42,13 +48,16 @@ import {
   listWorkoutExercises,
   logWorkout,
   type LogWorkoutSetInput,
+  renameComponentLabel,
   updateExercise,
   updateGoal,
+  updateMeasureType,
   upsertBodyMetric,
   upsertMeasure,
 } from '../db/repo';
 import { computeRecord, goalAchieved, roundTo, weightTrend } from './calc';
-import { addDays, formatTime, fromDateStr, toDateStr, todayStr } from './date';
+import { addDays, ageOn, formatTime, fromDateStr, toDateStr, todayStr } from './date';
+import { CALIPER_METHOD, CALIPER_SITES, SEX_LABEL, caliperBodyFat, resolveCaliper } from './bodyFat';
 import type { ToolDef } from './llm';
 import { buildSessionLabels, realStartTime, type SessionLabel } from './sessionLabel';
 
@@ -255,9 +264,11 @@ const EXERCISES_PARAM = {
  * （`runTool` 里有专门的防御分支）。
  *
  * 边界是**只增不改不删**：往库里加新行的工具（`create_exercise`、`log_workout`、
- * `append_to_session`、`upsert_*`、`create_goal`）和改非历史性字段的工具
- * （动作的元数据、目标的状态）都在，而**没有任何 delete / remove / 清空类工具，
- * 也没有改或删历史组的工具** —— 训练记录只会越来越长，已有的组一行都不动。
+ * `append_to_session`、`upsert_*`、`create_goal`、`create_measure_type`）和改非历史性字段
+ * 的工具（动作的元数据、目标的状态、指标库的定义）都在，而**没有任何 delete / remove /
+ * 清空类工具，也没有改或删历史组的工具** —— 训练记录只会越来越长，已有的组一行都不动。
+ * 指标库同理：`update_measure_type` 能改名、改单位、归档，但既不能删指标、
+ * 也不能改分项的个数（历史数值挂在分项 key 上）。
  * `append_to_session` 是这条边界上新开的一个口子：它只能往已有训练里**加行**，
  * 连会话自己的标题、备注、起止时间都改不了（参数表里根本没有这些字段）。
  */
@@ -362,7 +373,7 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
   },
   {
     name: 'upsert_measure',
-    description: `${WRITE_PREFIX}补录某项身体指标某一天的值（血压、腰围、最大握力之类）。**只写列出来的分项**，该指标那天的其他分项保持原值。指标本身要先在指标页建好，这里建不了。分项名用 get_measurements 里看到的那个名字。`,
+    description: `${WRITE_PREFIX}补录某项身体指标某一天的值（血压、腰围、最大握力之类）。**只写列出来的分项**，该指标那天的其他分项保持原值。指标库里还没有这个指标时，先用 create_measure_type 建。分项名用 get_measurements 里看到的那个名字。`,
     parameters: {
       type: 'object',
       properties: {
@@ -382,6 +393,53 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
         },
       },
       required: ['date', 'metric', 'values'],
+    },
+  },
+  {
+    name: 'create_measure_type',
+    description: `${WRITE_PREFIX}往指标库里加一个新指标（例如「腰围」「血压」「皮褶」）。**先调 get_measurements 不带 metric 看完整清单查重**，同名已经存在时改用 update_measure_type。加入每日记录（tracked）的指标会出现在每天的身体记录弹层里。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        label: { type: 'string', description: '指标名，例如「腰围」，最多 30 字' },
+        unit: { type: 'string', description: '单位，例如「cm」「mmHg」。没有单位就省略' },
+        category: {
+          type: 'string',
+          enum: MEASURE_CATEGORIES,
+          description: '分类。训练/有氧之外的常用值：girth（围度）、blood（血压）、other',
+        },
+        decimals: { type: 'number', description: '保留几位小数，0–2，默认 1' },
+        components: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            '分项名，例如血压的「收缩压」「舒张压」，最多 4 个。省略 = 单值指标（最常见的用法）',
+        },
+        tracked: { type: 'boolean', description: '是否加入每日记录，默认 false' },
+      },
+      required: ['label'],
+    },
+  },
+  {
+    name: 'update_measure_type',
+    description: `${WRITE_PREFIX}改指标库里的一个已有指标：改名、改单位、改分类、改小数位、加入/移出每日记录、归档，或者改分项名。**分项的个数改不了**（历史数值挂在分项上），要增减分项只能新建一个指标。归档不是删除，历史记录都在。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        metric: { type: 'string', description: '指标名或指标 id' },
+        label: { type: 'string', description: '新的指标名' },
+        unit: { type: 'string', description: '新的单位。传空串表示去掉单位' },
+        category: { type: 'string', enum: MEASURE_CATEGORIES, description: '新的分类' },
+        decimals: { type: 'number', description: '新的小数位，0–2' },
+        tracked: { type: 'boolean', description: 'true 加入每日记录，false 移出' },
+        archived: { type: 'boolean', description: 'true 归档，false 取消归档' },
+        componentLabels: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '新的分项名，个数必须和现有分项完全一致',
+        },
+      },
+      required: ['metric'],
     },
   },
   {
@@ -902,12 +960,57 @@ async function toolGetBodyMetrics(args: Args): Promise<ToolOutcome> {
   const shown = filtered.slice(-limit);
   const trend = weightTrend(all);
 
+  // 资料与皮褶估算。年龄永远由生日现算，和界面同一个口径
+  const settings = await getSettings();
+  const sex = settings.sex ?? null;
+  const ageYears = settings.birthday ? ageOn(settings.birthday, new Date()) : null;
+  const [types, allMeasures] = await Promise.all([listMeasureTypes(true), listMeasures()]);
+  const caliperMatch = resolveCaliper(types, { sex, caliperTypeId: settings.caliperTypeId });
+  let caliper: Args | null = null;
+  if (caliperMatch && sex && ageYears !== null) {
+    const rows = allMeasures
+      .filter((m) => m.typeId === caliperMatch.type.id)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    for (let i = rows.length - 1; i >= 0 && caliper === null; i -= 1) {
+      const row = rows[i];
+      if (!row) continue;
+      const values = caliperMatch.keys.map((k) => row.values[k]);
+      if (values.some((v) => typeof v !== 'number' || !(v > 0))) continue;
+      const pct = caliperBodyFat(
+        [values[0] as number, values[1] as number, values[2] as number],
+        ageYears,
+        sex,
+      );
+      if (pct === null) continue;
+      caliper = {
+        date: row.date,
+        typeLabel: caliperMatch.type.label,
+        unit: caliperMatch.type.unit,
+        sites: Object.fromEntries(
+          caliperMatch.keys.map((k, idx) => [
+            CALIPER_SITES[caliperMatch.matchedSex].labels[idx] ?? k,
+            values[idx],
+          ]),
+        ),
+        bodyFatPct: roundTo(pct, 1),
+        method: CALIPER_METHOD,
+        note: '皮褶估算值，和手输/体脂秤的体脂率是两个来源，不要混为一谈',
+      };
+    }
+  }
+
   return {
     payload: {
       from: fromStr,
       to: toStr,
       count: filtered.length,
       ...(filtered.length > shown.length ? { omitted: filtered.length - shown.length } : {}),
+      profile: {
+        ageYears,
+        sex: sex === null ? null : SEX_LABEL[sex],
+        note: '年龄由出生日期现算。资料缺失时在 App 的「设置 › 个人」里填',
+      },
+      caliper,
       trend: {
         latestWeightKg: trend.latest?.weightKg ?? null,
         latestDate: trend.latest?.date ?? null,
@@ -2214,6 +2317,303 @@ async function planUpsertMeasure(args: Args): Promise<PrepareResult> {
  * 两条路都要：key 创建后不可变（types.ts 明说），而 label 随时能改；
  * 但模型在 get_measurements 里看到的**只有 label**，只认 key 会大面积失手。
  */
+// —— 指标库（定义） ——
+
+const MAX_MEASURE_LABEL = 30;
+const MAX_COMPONENT_LABEL = 10;
+
+/**
+ * 分项名数组：没给 → null；不合法 → 一句中文。
+ * 空数组算不合法 —— 想要单值指标就省掉这个字段，别给个空数组。
+ */
+function readComponentLabels(args: Args, key: string): string[] | string | null {
+  const v = args[key];
+  if (v === undefined || v === null) return null;
+  if (!Array.isArray(v)) return `${key} 要是一个字符串数组`;
+  if (v.length === 0) return `${key} 不能是空数组（单值指标省略这个字段）`;
+  if (v.length > MAX_COMPONENTS) return `${key} 最多 ${MAX_COMPONENTS} 个`;
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item !== 'string') return `${key} 里每一项都要是字符串`;
+    const t = item.trim();
+    if (t === '') return `${key} 里有空的分项名`;
+    if (t.length > MAX_COMPONENT_LABEL) {
+      return `分项名「${t}」太长，最多 ${MAX_COMPONENT_LABEL} 字`;
+    }
+    out.push(t);
+  }
+  return out;
+}
+
+/** 小数位：没给 → null；不是 0/1/2 → 'bad' */
+function readDecimals(args: Args): number | null | 'bad' {
+  const v = readNumber(args, 'decimals');
+  if (v === null || v === 'bad') return v;
+  return v === 0 || v === 1 || v === 2 ? v : 'bad';
+}
+
+const CREATE_MEASURE_TYPE_FIELDS = [
+  'label',
+  'unit',
+  'category',
+  'decimals',
+  'components',
+  'tracked',
+];
+
+async function planCreateMeasureType(args: Args): Promise<PrepareResult> {
+  const NAME = 'create_measure_type';
+  const LABEL = '新增指标';
+  const labelText = readText(args, 'label');
+  if (!labelText.given || labelText.value === null) {
+    return plain(NAME, LABEL, { error: '必须给 label（指标名）' });
+  }
+  const label = labelText.value;
+  if (label.length > MAX_MEASURE_LABEL) {
+    return plain(NAME, LABEL, { error: `指标名太长（${label.length} 字），最多 ${MAX_MEASURE_LABEL} 字` });
+  }
+
+  const unit = readText(args, 'unit').value ?? '';
+  const category = readEnum(args, 'category', MEASURE_CATEGORIES);
+  if (category === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的分类。可选：${MEASURE_CATEGORIES.join('、')}` });
+  }
+  const decimals = readDecimals(args);
+  if (decimals === 'bad') return plain(NAME, LABEL, { error: 'decimals 只能是 0、1、2' });
+  const components = readComponentLabels(args, 'components');
+  if (typeof components === 'string') return plain(NAME, LABEL, { error: components });
+
+  const trackedRaw = args['tracked'];
+  if (trackedRaw !== undefined && typeof trackedRaw !== 'boolean') {
+    return plain(NAME, LABEL, { error: 'tracked 要传 true 或 false' });
+  }
+  const tracked = trackedRaw === true;
+
+  const all = await listMeasureTypes(true);
+  const dup = all.find((t) => t.label.trim().toLowerCase() === label.toLowerCase());
+  if (dup) {
+    return plain(NAME, LABEL, {
+      error: `已经有一个叫「${dup.label}」的指标${dup.isArchived ? '（已归档）' : ''}`,
+      existing: { id: dup.id, label: dup.label, isArchived: dup.isArchived },
+      hint: '要用 update_measure_type 改它，或者换一个名字',
+    });
+  }
+
+  const cat: MeasureCategory = category ?? 'other';
+  const dec = decimals ?? 1;
+  const ignored = extraFields(args, CREATE_MEASURE_TYPE_FIELDS);
+  const rows: WriteRow[] = [
+    { label: '名称', value: label },
+    { label: '单位', value: unit === '' ? '（无）' : unit },
+    { label: '分类', value: MEASURE_CATEGORY_LABEL[cat] },
+    { label: '小数位', value: String(dec) },
+    { label: '分项', value: components ? components.join(' / ') : '单值' },
+    { label: '每日记录', value: tracked ? '加入' : '不加入' },
+  ];
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '新增指标',
+      label: `新增指标 ${label}`,
+      rows,
+      ...(ignored.length > 0 ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        // 卡挂着的时候同名指标可能刚被建出来。再查一次，命中就如实说没写
+        const again = (await listMeasureTypes(true)).find(
+          (t) => t.label.trim().toLowerCase() === label.toLowerCase(),
+        );
+        if (again) {
+          return {
+            ok: false,
+            label: `新增指标 ${label}`,
+            payload: {
+              error: `同名指标「${again.label}」已经存在，没有再建一个`,
+              existing: { id: again.id, label: again.label },
+            },
+          };
+        }
+        const created = await createMeasureType({
+          label,
+          unit,
+          category: cat,
+          decimals: dec,
+          ...(components !== null ? { componentLabels: components } : {}),
+          isTracked: tracked,
+        });
+        return {
+          label: `新增指标 ${created.label}`,
+          payload: {
+            created: measureTypeBrief(created, null),
+            ...(ignored.length > 0 ? { ignored } : {}),
+            note_msg: '已经写进指标库',
+          },
+        };
+      },
+    },
+  };
+}
+
+const UPDATE_MEASURE_TYPE_FIELDS = [
+  'metric',
+  'label',
+  'unit',
+  'category',
+  'decimals',
+  'tracked',
+  'archived',
+  'componentLabels',
+];
+
+async function planUpdateMeasureType(args: Args): Promise<PrepareResult> {
+  const NAME = 'update_measure_type';
+  const LABEL = '改指标';
+  const q = readString(args, 'metric');
+  if (q === null) return plain(NAME, LABEL, { error: '必须给 metric（指标名或指标 id）' });
+
+  const types = await listMeasureTypes(true);
+  const picked = pickMeasureType(q, types);
+  if (!picked) {
+    const ql = q.toLowerCase();
+    const hits = types.filter((t) => t.label.toLowerCase().includes(ql));
+    return plain(NAME, LABEL, {
+      error:
+        (hits.length > 1
+          ? `「${q}」匹配到多个指标，挑一个用它的 id 重试`
+          : `库里没有叫做「${q}」的指标`) + '。要新建请用 create_measure_type',
+      candidates: hits.slice(0, 20).map((t) => ({ id: t.id, label: t.label })),
+    });
+  }
+
+  const labelText = readText(args, 'label');
+  if (labelText.given && (labelText.value === null || labelText.value.length > MAX_MEASURE_LABEL)) {
+    return plain(NAME, LABEL, {
+      error: `指标名不能为空，也不能超过 ${MAX_MEASURE_LABEL} 字`,
+    });
+  }
+  const unitText = readText(args, 'unit');
+  const category = readEnum(args, 'category', MEASURE_CATEGORIES);
+  if (category === 'bad') {
+    return plain(NAME, LABEL, { error: `不认识的分类。可选：${MEASURE_CATEGORIES.join('、')}` });
+  }
+  const decimals = readDecimals(args);
+  if (decimals === 'bad') return plain(NAME, LABEL, { error: 'decimals 只能是 0、1、2' });
+
+  const boolField = (key: string): boolean | null | 'bad' => {
+    const raw = args[key];
+    if (raw === undefined || raw === null) return null;
+    return typeof raw === 'boolean' ? raw : 'bad';
+  };
+  const tracked = boolField('tracked');
+  if (tracked === 'bad') return plain(NAME, LABEL, { error: 'tracked 要传 true 或 false' });
+  const archived = boolField('archived');
+  if (archived === 'bad') return plain(NAME, LABEL, { error: 'archived 要传 true 或 false' });
+
+  const comps = readComponentLabels(args, 'componentLabels');
+  if (typeof comps === 'string') return plain(NAME, LABEL, { error: comps });
+  if (comps !== null && comps.length !== picked.components.length) {
+    return plain(NAME, LABEL, {
+      error: `「${picked.label}」现在有 ${picked.components.length} 个分项，componentLabels 给了 ${comps.length} 个。分项增减只能新建一个指标`,
+      components: picked.components.map((c) => ({ key: c.key, label: c.label })),
+    });
+  }
+
+  const patch: Parameters<typeof updateMeasureType>[1] = {};
+  const rows: WriteRow[] = [];
+  const compChanges: { key: string; label: string }[] = [];
+
+  if (labelText.given && labelText.value !== null && labelText.value !== picked.label) {
+    patch.label = labelText.value;
+    rows.push({ label: '名称', from: picked.label, value: labelText.value });
+  }
+  if (unitText.given) {
+    const next = unitText.value ?? '';
+    if (next !== picked.unit) {
+      patch.unit = next;
+      rows.push({
+        label: '单位',
+        from: picked.unit === '' ? '（无）' : picked.unit,
+        value: next === '' ? '（无）' : next,
+      });
+    }
+  }
+  if (category !== null && category !== picked.category) {
+    patch.category = category;
+    rows.push({
+      label: '分类',
+      from: MEASURE_CATEGORY_LABEL[picked.category],
+      value: MEASURE_CATEGORY_LABEL[category],
+    });
+  }
+  if (decimals !== null && decimals !== picked.decimals) {
+    patch.decimals = decimals;
+    rows.push({ label: '小数位', from: String(picked.decimals), value: String(decimals) });
+  }
+  if (tracked !== null && tracked !== picked.isTracked) {
+    patch.isTracked = tracked;
+    rows.push({
+      label: '每日记录',
+      from: picked.isTracked ? '加入' : '不加入',
+      value: tracked ? '加入' : '不加入',
+    });
+  }
+  if (archived !== null && archived !== picked.isArchived) {
+    patch.isArchived = archived;
+    rows.push({
+      label: '状态',
+      from: picked.isArchived ? '已归档' : '正常',
+      value: archived ? '已归档' : '正常',
+    });
+  }
+  if (comps !== null) {
+    comps.forEach((next, i) => {
+      const c = picked.components[i];
+      if (!c || next === c.label) return;
+      compChanges.push({ key: c.key, label: next });
+      rows.push({
+        label: `分项 ${i + 1}`,
+        from: c.label === '' ? '（空）' : c.label,
+        value: next,
+      });
+    });
+  }
+
+  if (rows.length === 0) {
+    return plain(NAME, LABEL, { error: '没有任何一项要改（给的值和现在都一样）' });
+  }
+
+  const ignored = extraFields(args, UPDATE_MEASURE_TYPE_FIELDS);
+  const changed = rows.map((r) => r.label).join('、');
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: `修改指标 ${picked.label}`,
+      label: `改指标 ${picked.label}（${changed}）`,
+      rows,
+      ...(ignored.length > 0 ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        const again = (await listMeasureTypes(true)).find((t) => t.id === picked.id);
+        if (!again) {
+          return { ok: false, label: LABEL, payload: { error: '这个指标已经不在了，没有改' } };
+        }
+        await updateMeasureType(picked.id, patch);
+        for (const c of compChanges) await renameComponentLabel(picked.id, c.key, c.label);
+        const after = (await listMeasureTypes(true)).find((t) => t.id === picked.id);
+        return {
+          label: `改指标 ${picked.label}`,
+          payload: {
+            metric: after ? measureTypeBrief(after, null) : null,
+            ...(ignored.length > 0 ? { ignored } : {}),
+            note_msg: '已经改好',
+          },
+        };
+      },
+    },
+  };
+}
+
 function matchComponent(query: string, type: MeasureType, single: boolean): string | null {
   const q = query.trim();
   if (q === '') return null;
@@ -2526,6 +2926,8 @@ const WRITE_PLANS: Record<string, (args: Args) => Promise<PrepareResult>> = {
   append_to_session: planAppendToSession,
   upsert_body_metric: planUpsertBodyMetric,
   upsert_measure: planUpsertMeasure,
+  create_measure_type: planCreateMeasureType,
+  update_measure_type: planUpdateMeasureType,
   create_goal: planCreateGoal,
   update_goal_status: planUpdateGoalStatus,
 };
@@ -2537,6 +2939,8 @@ const WRITE_LABELS: Record<string, string> = {
   append_to_session: '追加到已有训练',
   upsert_body_metric: '补录身体数据',
   upsert_measure: '补录身体指标',
+  create_measure_type: '新增指标',
+  update_measure_type: '修改指标',
   create_goal: '新建目标',
   update_goal_status: '修改目标状态',
 };

@@ -87,6 +87,7 @@ import {
   updateMeasureType,
   updateSession,
   updateSet,
+  updateSettings,
   upsertBodyMetric,
   upsertMeasure,
 } from '../src/db/repo';
@@ -95,12 +96,14 @@ import { EXERCISE_GUIDES, guideFor } from '../src/db/exerciseNotes';
 import {
   ANTERIOR_SHAPES,
   BODY_VIEWBOX,
-  HEAT_RAMP,
+  heatColorsOf,
+  heatRamp,
   MUSCLE_TO_GROUP,
   NEUTRAL_MUSCLE_KEYS,
   POSTERIOR_SHAPES,
   SHAPE_MUSCLE_KEYS,
   heatColorOf,
+  neutralFillOf,
 } from '../src/components/bodyData';
 import type { MuscleIntensityLevel } from '../src/lib/calc';
 import {
@@ -154,6 +157,7 @@ import {
 } from '../src/lib/calc';
 import {
   addDays,
+  ageOn,
   backupFilename,
   daysBetween,
   formatTime,
@@ -165,6 +169,30 @@ import {
   todayStr,
   weekKey,
 } from '../src/lib/date';
+import {
+  CALIPER_SITES,
+  JP3,
+  SEX_LABEL,
+  SIRI,
+  caliperBodyFat,
+  caliperBreakdown,
+  formatBodyFat,
+  jacksonPollock3,
+  matchCaliperSites,
+  resolveCaliper,
+} from '../src/lib/bodyFat';
+import { AVATAR_MAX_INPUT_BYTES, AVATAR_SIZE, fileToAvatarDataUrl, squareCrop } from '../src/lib/avatar';
+import {
+  DEFAULT_THEME,
+  THEMES,
+  THEME_STORAGE_KEY,
+  THEME_TOKENS,
+  getThemeId,
+  isThemeId,
+  resolveTheme,
+  themeMeta,
+} from '../src/lib/theme';
+import { chartPaletteOf } from '../src/components/charts/chartUtils';
 import {
   AI_READ_TOOLS,
   AI_TOOLS,
@@ -185,6 +213,7 @@ import {
   MUSCLE_GROUP_LABEL,
   type Exercise,
   type Goal,
+  type MeasureType,
   type MuscleGroup,
   type SessionStatus,
   type SetEntry,
@@ -792,17 +821,17 @@ async function main() {
 
   console.log('\n▸ 人体图：色阶');
 
-  eq('色阶五档', HEAT_RAMP.length, 5);
-  eq('色阶档位与 calc 的五个一致', HEAT_RAMP.map((s) => s.level).join(','), 'none,low,near,in,over');
-  eq('五档颜色互不相同', new Set(HEAT_RAMP.map((s) => s.color)).size, 5);
+  eq('色阶五档', heatRamp().length, 5);
+  eq('色阶档位与 calc 的五个一致', heatRamp().map((s) => s.level).join(','), 'none,low,near,in,over');
+  eq('五档颜色互不相同', new Set(heatRamp().map((s) => s.color)).size, 5);
   eq(
     '查不到的档位回落到「未练到」而不是抛异常',
     heatColorOf('没这个档位' as MuscleIntensityLevel),
-    HEAT_RAMP[0]!.color,
+    heatRamp()[0]!.color,
   );
   eq(
     '每一档都有区间文案（图例和表格共用）',
-    HEAT_RAMP.every((s) => s.label.length > 0 && s.hint.length > 0),
+    heatRamp().every((s) => s.label.length > 0 && s.hint.length > 0),
     true,
   );
   // 名字现在只有一个出处（MUSCLE_LEVEL_LABEL），色阶从这里取。这条守着它别被
@@ -810,13 +839,13 @@ async function main() {
   // 「图例说达标、表格说够量」，而两个词分别看都合理，没人会发现
   eq(
     '色阶的档位名字就是 calc 里那一份',
-    HEAT_RAMP.map((s) => s.label).join(','),
-    HEAT_RAMP.map((s) => MUSCLE_LEVEL_LABEL[s.level]).join(','),
+    heatRamp().map((s) => s.label).join(','),
+    heatRamp().map((s) => MUSCLE_LEVEL_LABEL[s.level]).join(','),
   );
   eq(
     '五个档位都有说法',
     Object.keys(MUSCLE_LEVEL_LABEL).length,
-    HEAT_RAMP.length,
+    heatRamp().length,
   );
 
   /** WCAG 相对亮度 */
@@ -836,7 +865,7 @@ async function main() {
     return (hi + 0.05) / (lo + 0.05);
   };
 
-  const ratios = HEAT_RAMP.map((s) => contrastOnCard(s.color));
+  const ratios = heatRamp().map((s) => contrastOnCard(s.color));
   // 顺序色阶的定义就是「颜色深浅能读作数值大小」。这四条都从色号现算，
   // 改色号时它直接告诉你有没有把色阶改散
   check(
@@ -1224,6 +1253,194 @@ async function main() {
   // 标签表多一个键 → 那个肌群永远不会出现在任何按 MUSCLE_GROUPS 排列的列表里；
   // 少一个键 → 渲染时 MUSCLE_GROUP_LABEL[g] 是 undefined，屏幕上出现一片空白格。
   // 两种都不会编译报错。
+  console.log('\n▸ 个人资料：年龄');
+  // 生日当天才长一岁。写成 `getFullYear() - y` 会在生日当天多算一年，
+  // 而体脂公式里的年龄差一岁约差 0.1 个百分点 —— 不多，但没必要错
+  eq('生日前一天还是 26 岁', ageOn('1999-06-15', new Date(2026, 5, 14)), 26);
+  eq('生日当天满 27', ageOn('1999-06-15', new Date(2026, 5, 15)), 27);
+  eq('生日之后是 27', ageOn('1999-06-15', new Date(2026, 5, 16)), 27);
+  eq('2/29 生日：平年 2/28 还不长岁', ageOn('2000-02-29', new Date(2026, 1, 28)), 25);
+  eq('2/29 生日：平年 3/1 长一岁', ageOn('2000-02-29', new Date(2026, 2, 1)), 26);
+  eq('2/29 生日：闰年当天长一岁', ageOn('2000-02-29', new Date(2028, 1, 29)), 28);
+  eq('出生当天是 0 岁', ageOn('2026-11-14', new Date(2026, 10, 14)), 0);
+  eq('未来生日返回 null', ageOn('2030-01-01', new Date(2026, 0, 1)), null);
+  eq('月份不合法返回 null', ageOn('1999-13-01', new Date(2026, 0, 1)), null);
+  eq('不存在的闰日返回 null', ageOn('2001-02-29', new Date(2026, 0, 1)), null);
+  eq('年份早于 1900 返回 null', ageOn('1899-12-31', new Date(2026, 0, 1)), null);
+  eq('乱写的串返回 null', ageOn('不是我', new Date(2026, 0, 1)), null);
+
+  // 四个新设置字段要能存进去、读得回来。它们不是索引字段，所以不需要升 Dexie 版本，
+  // 但「写进去读不回来」是设置类 bug 最常见的样子
+  await updateSettings({
+    birthday: '1999-06-15',
+    sex: 'male',
+    avatarDataUrl: 'data:image/png;base64,AAAA',
+    caliperTypeId: null,
+  });
+  const sAfter = await getSettings();
+  eq('生日落库', sAfter.birthday, '1999-06-15');
+  eq('性别落库', sAfter.sex, 'male');
+  eq('头像落库', sAfter.avatarDataUrl, 'data:image/png;base64,AAAA');
+  eq('皮褶开关落库（null = 明确关掉）', sAfter.caliperTypeId, null);
+  await updateSettings({ birthday: null, sex: null, avatarDataUrl: null, caliperTypeId: undefined });
+  const sReset = await getSettings();
+  eq('生日可以清空', sReset.birthday, null);
+  eq('性别可以清空', sReset.sex, null);
+  eq('头像可以移除', sReset.avatarDataUrl, null);
+  eq('皮褶开关回到自动识别（undefined）', sReset.caliperTypeId, undefined);
+
+  console.log('\n▸ 皮褶体脂（Jackson-Pollock 三处法 + Siri）');
+  // 公式常数一个都不能动。这三条用公开算例钉死：改一个数字这里就红
+  near('男（胸+腹+腿）22mm / 27 岁', jacksonPollock3(22, 27, 'male'), 6.214, 0.005);
+  near('女（三头+上髂+腿）50mm / 30 岁', jacksonPollock3(50, 30, 'female'), 20.7914, 0.005);
+  eq('常数逐字来自公开论文', `${JP3.male.a}/${JP3.female.a}/${SIRI.numerator}/${SIRI.offset}`, '1.10938/1.0994921/495/450');
+  const bd = caliperBreakdown(22, 27, 'male');
+  near('中间量：身体密度', bd?.density ?? null, 1.085017, 0.000001);
+  eq('三处读数按和算，结果与和公式一致', caliperBodyFat([5, 8, 9], 27, 'male'), jacksonPollock3(22, 27, 'male'));
+  eq('展示格式一位小数', formatBodyFat(6.214), '6.2%');
+  // 值域守卫：单位错了（把 cm 当 mm）、年龄离谱、算出来不在人体范围
+  eq('和为 0 不算', jacksonPollock3(0, 27, 'male'), null);
+  eq('和为负不算', jacksonPollock3(-5, 27, 'male'), null);
+  eq('年龄 9 岁不算', jacksonPollock3(22, 9, 'male'), null);
+  eq('年龄 101 岁不算', jacksonPollock3(22, 101, 'male'), null);
+  eq('皮褶厚到算出负数体脂也不算', jacksonPollock3(2000, 27, 'male'), null);
+  eq('NaN 不算', jacksonPollock3(Number.NaN, 27, 'male'), null);
+  eq('男女标签', `${SEX_LABEL.male}/${SEX_LABEL.female}`, '男/女');
+  eq('男女部位确实不是同一套', CALIPER_SITES.male.labels.join('/') !== CALIPER_SITES.female.labels.join('/'), true);
+
+  // —— 认哪个指标是皮褶记录 ——
+  const mkType = (
+    id: string,
+    label: string,
+    labels: string[],
+    extra: Partial<MeasureType> = {},
+  ): MeasureType => ({
+    id,
+    label,
+    unit: 'mm',
+    components: labels.length > 0 ? labels.map((l, i) => ({ key: `c${i + 1}`, label: l })) : [{ key: 'value', label: '' }],
+    decimals: 0,
+    category: 'other',
+    isTracked: false,
+    isArchived: false,
+    sortOrder: 0,
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+    ...extra,
+  });
+  const calType = mkType('cal1', '皮脂钳', ['胸', '腹', '腿']);
+  eq('男 胸/腹/腿 三处认得出，顺序是 胸→腹→腿', matchCaliperSites(calType, 'male')?.join(','), 'c1,c2,c3');
+  eq('同一组部位套女性三处法认不出（不是近似，是错）', matchCaliperSites(calType, 'female'), null);
+  const femType = mkType('cal2', '皮褶', ['三头肌', '上髂', '大腿']);
+  eq('女性的三头/上髂/腿也认得出', matchCaliperSites(femType, 'female')?.join(','), 'c1,c2,c3');
+  eq('两个分项的不认', matchCaliperSites(mkType('cal3', 'x', ['胸', '腹']), 'male'), null);
+  eq('四个分项的不认', matchCaliperSites(mkType('cal4', 'x', ['胸', '腹', '腿', '背']), 'male'), null);
+  eq('部位对不上的不认', matchCaliperSites(mkType('cal5', 'x', ['腰围', '臀围', '大腿']), 'male'), null);
+
+  eq('自动认出用户那种「皮脂钳」', resolveCaliper([calType], { sex: 'male' })?.type.id, 'cal1');
+  eq('没填性别也能先按男性认出（只是算不出数）', resolveCaliper([calType], {})?.matchedSex, 'male');
+  eq('自动查找时忽略已归档的', resolveCaliper([{ ...calType, isArchived: true }], { sex: 'male' }), null);
+  eq('明确关掉（null）时不再自动认', resolveCaliper([calType], { sex: 'male', caliperTypeId: null }), null);
+  eq('明确指定时用指定那一个', resolveCaliper([calType, femType], { sex: 'male', caliperTypeId: 'cal1' })?.type.id, 'cal1');
+  eq('指定的类型对不上任何性别的三处 → 不认', resolveCaliper([mkType('cal6', 'x', ['一', '二', '三'])], { sex: 'male', caliperTypeId: 'cal6' }), null);
+  const dupA = mkType('dupA', '围度三处', ['胸', '腹', '腿'], { sortOrder: 0 });
+  const dupB = mkType('dupB', '皮褶厚度', ['胸', '腹', '腿'], { sortOrder: 5 });
+  eq('多个候选时优先名字带「皮脂/皮褶」的', resolveCaliper([dupA, dupB], { sex: 'male' })?.type.id, 'dupB');
+
+  console.log('\n▸ 头像');
+  const cropWide = squareCrop(400, 300);
+  eq('横向图居中裁正方形（左边裁掉 50）', `${cropWide.sx},${cropWide.sy},${cropWide.side}`, '50,0,300');
+  const cropTall = squareCrop(300, 400);
+  eq('纵向图居中裁正方形（上边裁掉 50）', `${cropTall.sx},${cropTall.sy},${cropTall.side}`, '0,50,300');
+  eq('头像边长', AVATAR_SIZE, 256);
+  const notImage = await fileToAvatarDataUrl(new File(['x'], 'a.txt', { type: 'text/plain' }));
+  check('非图片直接拒绝', !notImage.ok && notImage.error.includes('图片'), JSON.stringify(notImage));
+  const tooBig = await fileToAvatarDataUrl(
+    new File([new Uint8Array(AVATAR_MAX_INPUT_BYTES + 1)], 'a.png', { type: 'image/png' }),
+  );
+  check('超过 8MB 直接拒绝', !tooBig.ok && tooBig.error.includes('8MB'), JSON.stringify(tooBig));
+  // Node 里没有 FileReader、也没有 canvas：兜底路径读不出来，会明确报错而不是挂住
+  const noDecode = await fileToAvatarDataUrl(new File(['x'], 'a.png', { type: 'image/png' }));
+  check('没有解码能力时不会吞掉错误', !noDecode.ok, JSON.stringify(noDecode));
+
+  console.log('\n▸ 主题');
+  eq('五套主题', THEMES.length, 5);
+  eq('默认还是黑曜', DEFAULT_THEME, 'obsidian');
+  eq('主题 id 互不相同', new Set(THEMES.map((t) => t.id)).size, THEMES.length);
+  check('每套主题都有名字和一句调性', THEMES.every((t) => t.name.length > 0 && t.tagline.length > 0));
+  eq('极夜是纯黑', themeMeta('polar').themeColor, '#000000');
+  check('isThemeId 认得出全部主题', THEMES.every((t) => isThemeId(t.id)));
+  check('isThemeId 不认乱写的', !isThemeId('nope') && !isThemeId(null) && !isThemeId(3));
+  // Node 里没有 localStorage，getThemeId 必须安全地回落到默认主题
+  eq('没有 localStorage 时回到默认主题（不能抛）', getThemeId(), DEFAULT_THEME);
+  eq('不认识的主题名回落默认', resolveTheme('nope'), DEFAULT_THEME);
+
+  // CSS 里 :root 与每个 [data-theme] 块的令牌集合必须**完全一致**：
+  // 少一个的后果是那套主题里某个部件保持上一套的颜色，肉眼很难发现
+  const themeCss = readFileSync('src/styles/global.css', 'utf8');
+  const cssBlock = (selector: string): string => {
+    const start = themeCss.indexOf(selector);
+    if (start < 0) return '';
+    const open = themeCss.indexOf('{', start);
+    const close = themeCss.indexOf('}', open);
+    return open >= 0 && close > open ? themeCss.slice(open + 1, close) : '';
+  };
+  const tokensIn = (block: string): string[] =>
+    [...block.matchAll(/--([a-z0-9-]+)\s*:/g)].map((m) => m[1]!).sort();
+  const rootTokens = tokensIn(cssBlock(':root'));
+  const expectedTokens = [...THEME_TOKENS].sort();
+  eq('THEME_TOKENS 共 23 个', expectedTokens.length, 23);
+  // :root 里还有布局类令牌（半径、安全区），颜色令牌是它的子集；
+  // 每个主题块则应当**恰好**是这 23 个 —— 多出来的没人用，少了就是漏改
+  check(
+    ':root 定义了全部颜色令牌',
+    expectedTokens.every((t) => rootTokens.includes(t)),
+    expectedTokens.filter((t) => !rootTokens.includes(t)).join(','),
+  );
+  for (const t of THEMES) {
+    const block = cssBlock(`[data-theme='${t.id}']`);
+    check(`主题「${t.name}」有 CSS 块`, block.length > 0);
+    eq(`主题「${t.name}」覆盖全部令牌`, tokensIn(block).join(','), expectedTokens.join(','));
+  }
+  // 地址栏底色必须等于该主题的 --bg，否则 iOS 状态栏和页面之间会有一条色差
+  const bgOf = (id: string) => cssBlock(`[data-theme='${id}']`).match(/--bg:\s*(#[0-9a-fA-F]{3,8})/)?.[1];
+  check(
+    '每套主题的 themeColor 就是它的 --bg',
+    THEMES.filter((t) => t.id !== DEFAULT_THEME).every((t) => bgOf(t.id) === t.themeColor),
+    THEMES.map((t) => `${t.id}:${bgOf(t.id)}/${t.themeColor}`).join(' '),
+  );
+  // 图表与人体图的配色是具体 hex 表（SVG 表现属性里 var() 不可靠），
+  // 每套主题都必须有自己的、合法的值，不能漏一套掉回黑曜
+  const hexRe = /^#[0-9a-fA-F]{3,8}$/;
+  for (const t of THEMES) {
+    const pal = chartPaletteOf(t.id);
+    check(
+      `主题「${t.name}」的图表配色齐全`,
+      Object.values(pal).every((v) => hexRe.test(v)),
+      JSON.stringify(pal),
+    );
+    check(
+      `主题「${t.name}」的四条曲线颜色互不相同`,
+      new Set([pal.series1, pal.series2, pal.series3, pal.series4]).size === 4,
+    );
+    const colors = heatColorsOf(t.id);
+    check(
+      `主题「${t.name}」的色阶五档齐全且合法`,
+      ['none', 'low', 'near', 'in', 'over'].every((lv) => hexRe.test(colors[lv as MuscleIntensityLevel])),
+      JSON.stringify(colors),
+    );
+    check(`主题「${t.name}」的中性色是合法 hex`, hexRe.test(neutralFillOf(t.id)));
+  }
+  // 防闪：首帧前的内联脚本必须认得每一套主题，否则刷新时先闪一下黑曜
+  const indexHtml = readFileSync('index.html', 'utf8');
+  check(
+    'index.html 的内联主题脚本覆盖全部主题 id',
+    THEMES.every((t) => indexHtml.includes(`'${t.id}'`)),
+    THEMES.map((t) => t.id).filter((id) => !indexHtml.includes(`'${id}'`)).join(','),
+  );
+  check('index.html 读的是同一个 localStorage 键', indexHtml.includes(THEME_STORAGE_KEY));
+
   console.log('\n▸ 肌群常量');
   eq(
     'MUSCLE_GROUPS 与标签表覆盖同一组肌群',
@@ -1922,6 +2139,9 @@ async function main() {
     heightCm: null,
     weight: null,
     bodyFat: null,
+    sex: null,
+    ageYears: null,
+    caliper: null,
     bmi: null,
     weightDelta28Kg: null,
     weightPerWeekKg: null,
@@ -1958,6 +2178,9 @@ async function main() {
     heightCm: 175,
     weight: { value: 69.8, date: '2026-09-20' },
     bodyFat: { value: 18.2, date: '2026-09-20' },
+    sex: 'male',
+    ageYears: 27,
+    caliper: { date: '2026-09-20', typeLabel: '皮褶', bodyFatPct: 6.2, method: 'JP3+Siri' },
     bmi: 22.8,
     weightDelta28Kg: -1.4,
     weightPerWeekKg: -0.35,
@@ -2015,6 +2238,11 @@ async function main() {
   const richCtx = formatAIContext(richSnap);
   check('写出体重和它的日期', richCtx.includes('最新体重 69.8kg（09-20）'));
   check('写出 BMI', richCtx.includes('BMI 22.8'));
+  // 皮褶估算和手输的体脂率必须并排出现、各自标清来源 —— 否则模型会把
+  // 6.2% 和 18.2% 当成同一种数，然后据此给出离谱的建议
+  check('皮褶估算单独一行并标了「估算」', richCtx.includes('皮褶估算体脂 6.2%（09-20，JP3+Siri，估算值）'));
+  check('手输的体脂率还在', richCtx.includes('体脂 18.2%（09-20）'));
+  check('写出年龄与性别', richCtx.includes('性别 男，年龄 27 岁'));
   check('写出近 28 天的体重速率', richCtx.includes('平均每周 -0.35kg'));
   check('个人纪录带动作名与重量', richCtx.includes('杠铃深蹲：最重 100kg×5'));
   // 占比按组数算而不是容量：自重动作的容量恒为 0
@@ -2057,6 +2285,46 @@ async function main() {
   check('真实快照生成的上下文不为空', realCtx.length > 100);
   check('真实快照也在长度上限内', realCtx.length <= MAX_CONTEXT_CHARS, `实际 ${realCtx.length}`);
   check('真实快照认得出库里的训练次数', realSnap.totalSessions > 0);
+
+  // —— 资料与皮褶估算进入模型上下文 ——
+  // 「生日/性别/皮褶」是这一轮新加的三样数据，模型看不到就等于没加
+  await updateSettings({ birthday: '1999-06-15', sex: 'male', caliperTypeId: undefined });
+  const calfType = await createMeasureType({
+    label: '皮褶原卷',
+    unit: 'mm',
+    category: 'other',
+    decimals: 0,
+    componentLabels: ['胸', '腹', '腿'],
+  });
+  await upsertMeasure('2026-10-13', calfType.id, { c1: 5, c2: 8, c3: 9 });
+
+  const calSnap = await getAIContextSnapshot();
+  eq('快照带上了性别', calSnap.sex, 'male');
+  eq('快照按生日现算年龄', calSnap.ageYears, ageOn('1999-06-15', new Date()));
+  eq('快照认出了皮褶指标', calSnap.caliper?.typeLabel, '皮褶原卷');
+  eq('快照里皮褶估算的日期', calSnap.caliper?.date, '2026-10-13');
+  near('快照里皮褶估算的值', calSnap.caliper?.bodyFatPct ?? null, 6.214, 0.01);
+  const calCtx = formatAIContext(calSnap);
+  check('上下文里写明了这是估算值', calCtx.includes('皮褶估算体脂') && calCtx.includes('估算值'));
+
+  const bmRun = await runTool('get_body_metrics', {});
+  const bmJson = JSON.parse(bmRun.json) as {
+    profile: { ageYears: number | null; sex: string | null };
+    caliper: { bodyFatPct: number; sites: Record<string, number>; method: string } | null;
+  };
+  eq('get_body_metrics 带上年龄', bmJson.profile.ageYears, calSnap.ageYears);
+  eq('get_body_metrics 带上性别', bmJson.profile.sex, '男');
+  check('get_body_metrics 返回皮褶估算', bmJson.caliper !== null);
+  eq('估算里三处读数都给了', Object.values(bmJson.caliper?.sites ?? {}).join(','), '5,8,9');
+  check('估算里写明了公式来源', (bmJson.caliper?.method ?? '').includes('Jackson-Pollock'));
+
+  // 关掉皮褶计算器（null）之后，快照和工具都不再给估算 —— 这是「不猜」的凭据
+  await updateSettings({ caliperTypeId: null });
+  const offSnap = await getAIContextSnapshot();
+  eq('明确关掉后快照不再给皮褶估算', offSnap.caliper, null);
+  const offRun = JSON.parse((await runTool('get_body_metrics', {})).json) as { caliper: unknown };
+  eq('明确关掉后工具也不再给', offRun.caliper, null);
+  await updateSettings({ birthday: null, sex: null, caliperTypeId: undefined });
 
   // 安全回归：这个 JSON 会被用户「存储到 iCloud Drive」。
   // 任何人日后把 aiProviders 加进备份，这一条立刻变红
@@ -2702,7 +2970,7 @@ async function main() {
   );
   // 读、写分两张表：写的那张必须每一个都走确认卡，所以这个划分要能精确断言
   eq('只读工具 7 个', AI_READ_TOOLS.length, 7);
-  eq('写工具 8 个', AI_WRITE_TOOLS.length, 8);
+  eq('写工具 10 个', AI_WRITE_TOOLS.length, 10);
   eq('发给模型的是两张表合起来', AI_TOOLS.length, AI_READ_TOOLS.length + AI_WRITE_TOOLS.length);
   check(
     'isWriteTool 认得出每一个写工具',
@@ -2850,11 +3118,12 @@ async function main() {
     return { ok: r.result.ok, body: JSON.parse(r.result.json) as Record<string, unknown> };
   };
   /**
-   * 七张表各有多少行。写工具的每一条断言都拿它做「有没有动过」的凭据。
+   * 八张表各有多少行。写工具的每一条断言都拿它做「有没有动过」的凭据。
    *
    * **sets 和 workoutExercises 必须在里面**：`append_to_session` 写的正是这两张表，
    * 而其余写工具一张都不碰它们。少了这两个计数，「弹卡这一刻库里一个字节都没变」
    * 对追加类写操作就是一句空话 —— 它数的那五张表本来就不会变。
+   * **measureTypes 同理**：`create_measure_type` / `update_measure_type` 只碰指标定义表。
    */
   const libCounts = async () =>
     [
@@ -2865,6 +3134,7 @@ async function main() {
       (await listGoals(true)).length,
       await db.sets.count(),
       await db.workoutExercises.count(),
+      (await listMeasureTypes(true)).length,
     ].join('/');
   const cardRow = (rows: { label: string; value: string; from?: string }[], label: string) =>
     rows.find((r) => r.label === label);
@@ -3284,7 +3554,7 @@ async function main() {
   eq(
     '只多了 2 组和 1 个动作块，会话一行都没多（没新建训练）',
     apCountsAfter.map((n, i) => n - (apwCountsBefore[i] ?? 0)).join(','),
-    '0,0,0,0,0,2,1',
+    '0,0,0,0,0,2,1,0',
   );
 
   const apwDayAfter = await getWorkoutLogInRange(
@@ -3402,6 +3672,96 @@ async function main() {
   );
   check('把唯一一个分项清空也拦下', !waistNull.ok);
 
+  // —— create_measure_type / update_measure_type ——
+  // 「指标本身要先在指标页建好」这句话在这一轮被拆掉了：模型现在能建/改指标。
+  // 边界没变 —— 能建、能改、能归档，但没有删除，也不能增减分项
+  const mtCountBefore = (await listMeasureTypes(true)).length;
+  const mtNoLabel = asPlain(await prepareWrite('create_measure_type', { unit: 'cm' }));
+  check('建指标缺名字时不弹卡', !mtNoLabel.ok && String(mtNoLabel.body['error']).includes('label'));
+  const mtLong = asPlain(await prepareWrite('create_measure_type', { label: 'X'.repeat(31) }));
+  check('指标名过长时报出来', !mtLong.ok && String(mtLong.body['error']).includes('30'));
+  const mtBadCat = asPlain(await prepareWrite('create_measure_type', { label: '新指标', category: 'body' }));
+  check('分类乱填时列出可选值', !mtBadCat.ok && String(mtBadCat.body['error']).includes('other'));
+  const mtBadDec = asPlain(await prepareWrite('create_measure_type', { label: '新指标', decimals: 3 }));
+  check('小数位只收 0/1/2', !mtBadDec.ok);
+  const mtTooMany = asPlain(
+    await prepareWrite('create_measure_type', { label: '新指标', components: ['a', 'b', 'c', 'd', 'e'] }),
+  );
+  check('分项最多 4 个', !mtTooMany.ok && String(mtTooMany.body['error']).includes('4'));
+  const mtEmptyComp = asPlain(await prepareWrite('create_measure_type', { label: '新指标', components: [] }));
+  check('空的分项数组不算单值指标', !mtEmptyComp.ok);
+  const mtDup = asPlain(await prepareWrite('create_measure_type', { label: '腰围' }));
+  check(
+    '同名指标不弹卡，回既有 id 并提示改用 update',
+    !mtDup.ok && JSON.stringify(mtDup.body).includes(seedId('waist')),
+    JSON.stringify(mtDup.body).slice(0, 200),
+  );
+  eq('一串 reject 之后指标库没多一行', (await listMeasureTypes(true)).length, mtCountBefore);
+
+  const skinIntent = asConfirm(
+    await prepareWrite('create_measure_type', {
+      label: '皮褶',
+      unit: 'mm',
+      category: 'other',
+      decimals: 0,
+      components: ['胸', '腹', '腿'],
+      tracked: true,
+    }),
+  );
+  eq('卡上列出名称', cardRow(skinIntent.rows, '名称')?.value, '皮褶');
+  eq('卡上列出分项', cardRow(skinIntent.rows, '分项')?.value, '胸 / 腹 / 腿');
+  eq('卡上说明会加入每日记录', cardRow(skinIntent.rows, '每日记录')?.value, '加入');
+  eq('弹卡这一刻指标库一个字节都没变', (await listMeasureTypes(true)).length, mtCountBefore);
+  const skinCreated = await skinIntent.apply();
+  check('确认后写入了指标库', skinCreated.ok !== false, JSON.stringify(skinCreated.payload));
+  const skinType = (await listMeasureTypes(true)).find((t) => t.label === '皮褶');
+  eq('落库：单位', skinType?.unit, 'mm');
+  eq('落库：分类', skinType?.category, 'other');
+  eq('落库：小数位', skinType?.decimals, 0);
+  eq('落库：三个分项', skinType?.components.map((c) => c.label).join('/'), '胸/腹/腿');
+  eq('落库：加入每日记录', skinType?.isTracked, true);
+  eq('指标库多了一行', (await listMeasureTypes(true)).length, mtCountBefore + 1);
+
+  const mtNoChange = asPlain(await prepareWrite('update_measure_type', { metric: '皮褶', decimals: 0 }));
+  check('没有任何改动时不弹卡', !mtNoChange.ok && String(mtNoChange.body['error']).includes('没有任何'));
+  const mtUnknown = asPlain(await prepareWrite('update_measure_type', { metric: '不存在的指标', label: 'x' }));
+  check(
+    '指标对不上时提示用 create_measure_type',
+    !mtUnknown.ok && String(mtUnknown.body['error']).includes('create_measure_type'),
+  );
+  const mtCompMismatch = asPlain(
+    await prepareWrite('update_measure_type', { metric: '皮褶', componentLabels: ['胸', '腹'] }),
+  );
+  check(
+    '分项个数变了时拒绝（历史值会成孤儿）',
+    !mtCompMismatch.ok && String(mtCompMismatch.body['error']).includes('3'),
+  );
+
+  const mtIntent = asConfirm(
+    await prepareWrite('update_measure_type', {
+      metric: '皮褶',
+      label: '皮褶厚度',
+      componentLabels: ['胸围', '腹围', '腿围'],
+      tracked: false,
+    }),
+  );
+  eq(
+    '改名那行带旧值',
+    `${cardRow(mtIntent.rows, '名称')?.from}→${cardRow(mtIntent.rows, '名称')?.value}`,
+    '皮褶→皮褶厚度',
+  );
+  eq('没变的归档状态不出现在卡上', cardRow(mtIntent.rows, '状态'), undefined);
+  eq('弹卡这一刻还没改', (await listMeasureTypes(true)).find((t) => t.id === skinType?.id)?.label, '皮褶');
+  await mtIntent.apply();
+  const skinAfter = (await listMeasureTypes(true)).find((t) => t.id === skinType?.id);
+  eq('改名写进去了', skinAfter?.label, '皮褶厚度');
+  eq(
+    '分项名逐项改了，key 不变（历史数值还挂在原 key 上）',
+    skinAfter?.components.map((c) => `${c.key}:${c.label}`).join(','),
+    'c1:胸围,c2:腹围,c3:腿围',
+  );
+  eq('移出每日记录写进去了', skinAfter?.isTracked, false);
+
   // —— create_goal ——
   const goalCount = (await listGoals(true)).length;
   const badDir = asPlain(
@@ -3417,7 +3777,7 @@ async function main() {
   );
   check('非动作类指标带 exercise 时拒绝', !exOnWeight.ok);
   const backDate = asPlain(
-    await prepareWrite('create_goal', { title: '体重目标', metric: 'weight', startValue: 80, targetValue: 70, startDate: '2026-12-01', targetDate: '2026-11-01' }),
+    await prepareWrite('create_goal', { title: '体重目标', metric: 'weight', startValue: 80, targetValue: 70, startDate: '2099-12-01', targetDate: '2099-11-01' }),
   );
   check('目标日期早于开始日期时拒绝', !backDate.ok && String(backDate.body['error']).includes('早于'));
   const pastDate = asPlain(

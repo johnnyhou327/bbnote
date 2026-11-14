@@ -295,7 +295,7 @@ export function LineChart({
             lineHeight: 1.5,
             pointerEvents: 'none',
             whiteSpace: 'nowrap',
-            boxShadow: '0 6px 20px rgba(0,0,0,0.45)',
+            boxShadow: '0 6px 20px var(--scrim)',
             zIndex: 5,
           }}
         >

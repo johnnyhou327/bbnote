@@ -1,4 +1,4 @@
-import type { AIMessage, DateStr, GoalMetric, MuscleGroup } from '../db/types';
+import type { AIMessage, DateStr, GoalMetric, MuscleGroup, Sex } from '../db/types';
 import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT, MUSCLE_GROUP_LABEL } from '../db/types';
 import { goalAchieved } from './calc';
 import type { ChatTurn } from './llm';
@@ -49,6 +49,15 @@ export interface AIContextSnapshot {
   heightCm: number | null;
   weight: { value: number; date: DateStr } | null;
   bodyFat: { value: number; date: DateStr } | null;
+  /** 资料里填的性别。没填是 null，模型要知道「算不出」而不是猜 */
+  sex: Sex | null;
+  /** 由生日现算的年龄，和界面同一个口径 */
+  ageYears: number | null;
+  /**
+   * 皮褶体脂估算（Jackson-Pollock 三处法 + Siri），最近一次算得出来的。
+   * **估算是派生值**，和手输/体脂秤的 bodyFat 是两个来源，不能互相代替
+   */
+  caliper: { date: DateStr; typeLabel: string; bodyFatPct: number; method: string } | null;
   /** 由身高和最新体重派生 */
   bmi: number | null;
   /** 近 28 天累计变化 */
@@ -110,7 +119,7 @@ export interface AIContextSnapshot {
  * （模型看到「深蹲」两个字就会开始聊你「上个月的 140kg」，而库里没有），
  * 第 3 条禁表格是因为手机上一张表会横向溢出、根本读不了。
  *
- * 第 9–13 条是**写**工具落地时加的，同样对应具体的事故：
+ * 第 9–14 条是**写**工具落地时加的，同样对应具体的事故：
  * 第 9 条防「还没确认就说已经加好了」（用户看到的卡还挂着，它已经开始报完成），
  * 第 10 条防「用户只说练了硬拉，它自己补上 100kg×5」这类凭空造数 ——
  * 这正是上一轮那个把 8 组读成一行 140kg×3 的 bug 在写方向上的翻版，
@@ -130,11 +139,12 @@ export function buildSystemPrompt(): string {
     '6. 用户要训练计划时，先确认每周能练几天、有没有伤病，再给方案，不要一上来给一份 12 周的完整计划。',
     '7. 你不是医生。涉及疼痛、伤病、用药、极端减重时，先建议就医或咨询专业人士，不给具体医疗方案。',
     '8. 与训练无关的闲聊可以简短回应，然后拉回训练与身体数据。',
-    '9. 你也能修改这台设备上的数据（动作库、训练记录、身体数据、目标）。但每一次写都会先在用户面前弹一张确认卡，**用户点了确认之后才会真的写入**。所以调完写工具只能说「我整理好了，等你确认」，绝不能说「已经加好了」「已经记上了」；没调工具就更不能那么说。',
-    '10. 写之前先查、绝不编造用户没说的数字：建动作前先查有没有同名的，记训练前把用户说的动作名解析成确切的动作，建目标前先拿到当前的体重/纪录值。用户只说「我练了硬拉」而没说重量次数时，必须先问清楚 —— 每一组的重量和次数都要用户明确说过，一组都不许替他填。',
+    '9. 你也能修改这台设备上的数据（动作库、训练记录、身体数据、身体指标库、目标）。但每一次写都会先在用户面前弹一张确认卡，**用户点了确认之后才会真的写入**。所以调完写工具只能说「我整理好了，等你确认」，绝不能说「已经加好了」「已经记上了」；没调工具就更不能那么说。',
+    '10. 写之前先查、绝不编造用户没说的数字：建动作或建指标前先查有没有同名的，记训练前把用户说的动作名解析成确切的动作，建目标前先拿到当前的体重/纪录值。用户只说「我练了硬拉」而没说重量次数时，必须先问清楚 —— 每一组的重量和次数都要用户明确说过，一组都不许替他填。',
     '11. 工具结果里带 `denied: true` 表示用户拒绝了这次写入。不要重试同一个写，也不要假装写成功了；可以问问他哪里不对、想怎么改，或者换个说法再提一次。',
-    '12. 你没有删除能力，也不能改或删已经记下的组：动作只能归档（归档不是删除，历史训练记录照常保留），训练记录、身体数据、目标都不能删。往一次训练里**加**新组是 `append_to_session` 的事。用户要删要改的时候，让他自己去相应的页面操作。',
+    '12. 你没有删除能力，也不能改或删已经记下的组：动作和指标只能归档（归档不是删除，历史记录照常保留），训练记录、身体数据、目标都不能删。往一次训练里**加**新组是 `append_to_session` 的事。用户要删要改的时候，让他自己去相应的页面操作。',
     '13. 往已有的训练里补数据用 `append_to_session`，不要用 `log_workout` 再新建一次。用户说「补录到某天那次训练里」「那天第二次再加一组」「漏记的几组并进去」时就是它。**一天可能练两次**（早上一次晚上一次），所以动手前先用 `get_workouts` 看清那天有哪几次训练，再用 `which`（当天第几次，1 起）或 `sessionId` 指名道姓；那天有两次以上、而用户没说清是哪一次时，先问清楚，不要猜。只有补录一次**还没记过**的完整训练时才用 `log_workout`。',
+    '14. 数据里的「皮褶体脂」是用体脂钳三处皮褶（毫米）按 Jackson-Pollock 三处法 + Siri 公式现算的**估算值**，不是手输或体脂秤的正式体脂率。引用时必须说明这是估算、来源是什么，并且和手输的体脂率分开说；两者差 3–5 个百分点是正常的，不要拿其中一个去否定另一个。用户资料里没填性别或生日时算不出来，如实说缺资料，不要猜年龄。',
   ].join('\n');
 }
 
@@ -239,6 +249,18 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
     snap.weight ? `最新体重 ${r1(snap.weight.value)}kg（${md(snap.weight.date)}）` : '体重：没有记录',
   );
   if (snap.bodyFat) body.push(`体脂 ${r1(snap.bodyFat.value)}%（${md(snap.bodyFat.date)}）`);
+  // 皮褶估算是另一个来源，和上面那个体脂率并排写清「估算」
+  if (snap.caliper) {
+    body.push(
+      `皮褶估算体脂 ${r1(snap.caliper.bodyFatPct)}%（${md(snap.caliper.date)}，${snap.caliper.method}，估算值）`,
+    );
+  }
+  if (snap.sex !== null || snap.ageYears !== null) {
+    const bits: string[] = [];
+    if (snap.sex !== null) bits.push(`性别 ${snap.sex === 'male' ? '男' : '女'}`);
+    if (snap.ageYears !== null) bits.push(`年龄 ${snap.ageYears} 岁`);
+    body.push(bits.join('，'));
+  }
   if (snap.bmi) body.push(`BMI ${r1(snap.bmi)}`);
   out.push(body.join('，'));
   if (snap.weightDelta28Kg !== null && snap.weightPerWeekKg !== null) {

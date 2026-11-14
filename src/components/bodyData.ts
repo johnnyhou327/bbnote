@@ -31,6 +31,7 @@
  */
 import type { MuscleGroup } from '../db/types';
 import { MUSCLE_LEVEL_LABEL, type MuscleIntensityLevel } from '../lib/calc';
+import { getThemeId, type ThemeId } from '../lib/theme';
 
 /** 上游肌肉键。注意是**值**不是枚举名 —— 上游把 ABDUCTOR 的值写成了 'adductor' */
 export type MuscleKey =
@@ -378,18 +379,73 @@ export interface HeatStop {
  * 名字从 `MUSCLE_LEVEL_LABEL` 取，**不在这里再写一遍** —— 图例写「达标」而
  * 表格写「够量」是最难被发现的一类 bug，两个词分别看都合理。
  * 这里只负责颜色和区间文案（那两样是「怎么画」的事）。
+ *
+ * 颜色按主题给：人体图是 SVG，`fill` 是表现属性，`var(--x)` 在那里不保证生效
+ * （各浏览器对表现属性里的变量支持不一致），所以每套主题给一份具体色值。
  */
-export const HEAT_RAMP: HeatStop[] = [
-  { level: 'none', color: '#26262f', label: MUSCLE_LEVEL_LABEL.none, hint: '0 组/周' },
-  { level: 'low', color: '#3a63bd', label: MUSCLE_LEVEL_LABEL.low, hint: '少于 5 组/周' },
-  { level: 'near', color: '#5b8cff', label: MUSCLE_LEVEL_LABEL.near, hint: '5–10 组/周' },
-  { level: 'in', color: '#8fb0ff', label: MUSCLE_LEVEL_LABEL.in, hint: '10–20 组/周' },
-  { level: 'over', color: '#ffb340', label: MUSCLE_LEVEL_LABEL.over, hint: '超过 20 组/周' },
+const HEAT_TIERS: { level: MuscleIntensityLevel; label: string; hint: string }[] = [
+  { level: 'none', label: MUSCLE_LEVEL_LABEL.none, hint: '0 组/周' },
+  { level: 'low', label: MUSCLE_LEVEL_LABEL.low, hint: '少于 5 组/周' },
+  { level: 'near', label: MUSCLE_LEVEL_LABEL.near, hint: '5–10 组/周' },
+  { level: 'in', label: MUSCLE_LEVEL_LABEL.in, hint: '10–20 组/周' },
+  { level: 'over', label: MUSCLE_LEVEL_LABEL.over, hint: '超过 20 组/周' },
 ];
+
+const HEAT_COLORS: Record<ThemeId, Record<MuscleIntensityLevel, string>> = {
+  // 黑曜 = 原来的值，一个都没改
+  obsidian: {
+    none: '#26262f',
+    low: '#3a63bd',
+    near: '#5b8cff',
+    in: '#8fb0ff',
+    over: '#ffb340',
+  },
+  // 浅色主题上亮度要往暗里走：越练越多 = 越深
+  mist: {
+    none: '#dae0e8',
+    low: '#a9c3e0',
+    near: '#6f9ad0',
+    in: '#3f6fb5',
+    over: '#b57324',
+  },
+  neon: {
+    none: '#271b35',
+    low: '#6a2a8a',
+    near: '#ff3fa4',
+    in: '#ff8cc6',
+    over: '#5ce1e6',
+  },
+  terracotta: {
+    none: '#e7d9ca',
+    low: '#e0b49a',
+    near: '#c05a2e',
+    in: '#8e3c17',
+    over: '#9a6a12',
+  },
+  polar: {
+    none: '#1b1b1b',
+    low: '#5b4a22',
+    near: '#a8842f',
+    in: '#e0b558',
+    over: '#ffd479',
+  },
+};
+
+/** 某套主题的色阶色值。给测试断言「每套主题都齐」用 */
+export function heatColorsOf(theme: ThemeId): Record<MuscleIntensityLevel, string> {
+  return HEAT_COLORS[theme];
+}
+
+/** 当前主题的五档色阶。图例和画图都从它取，保证同一档只有一个颜色 */
+export function heatRamp(): HeatStop[] {
+  const colors = HEAT_COLORS[getThemeId()];
+  return HEAT_TIERS.map((t) => ({ ...t, color: colors[t.level] }));
+}
 
 /** 取某一档的颜色。查不到时回落到「未练到」而不是抛异常 —— 少一块色不该白屏 */
 export function heatColorOf(level: MuscleIntensityLevel): string {
-  return HEAT_RAMP.find((s) => s.level === level)?.color ?? HEAT_RAMP[0]!.color;
+  const ramp = heatRamp();
+  return ramp.find((s) => s.level === level)?.color ?? ramp[0]!.color;
 }
 
 /** 不属于任何肌群、只用来把人体画完整的键 */
@@ -414,5 +470,22 @@ export const GROUPS_ON_FIGURE: MuscleGroup[] = [
  *
  * 每一块多边形另外都描一圈 --border-strong 的细边：全部没练到时填充色和卡片底色
  * 几乎一样，没有描边的话整个人体图会糊成一团看不出形状。
+ *
+ * 也是按主题给的：浅色主题上「比 none 再暗一档」要改成「再亮一档」。
  */
-export const NEUTRAL_FILL = '#1e1e27';
+const NEUTRAL_FILLS: Record<ThemeId, string> = {
+  obsidian: '#1e1e27',
+  mist: '#e6eaf0',
+  neon: '#1d1529',
+  terracotta: '#f0e6db',
+  polar: '#121212',
+};
+
+/** 某套主题的中性填充色。给测试用 */
+export function neutralFillOf(theme: ThemeId): string {
+  return NEUTRAL_FILLS[theme];
+}
+
+export function neutralFill(): string {
+  return NEUTRAL_FILLS[getThemeId()];
+}

@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
-import { updateSettings } from '../db/repo';
+import { setMeasureTypeTracked, updateSettings } from '../db/repo';
 import type { BodyMetric, DateStr, MeasureType } from '../db/types';
 import { Empty, Header, Sheet, Stat, StatGrid, StatRow } from '../components/ui';
 import { Legend, LineChart, type LineSeries } from '../components/charts/LineChart';
 import { CHART } from '../components/charts/chartUtils';
 import { BodyDaySheet, componentLabel } from '../components/BodyDaySheet';
 import { DayItemSheet } from '../components/DayItemSheet';
+import { CaliperHelpSheet } from '../components/CaliperHelpSheet';
+import { useCaliper } from '../hooks/useCaliper';
 import {
   useBodyMetrics,
   useLatestMeasureByType,
@@ -15,6 +17,7 @@ import {
 import { useNav } from '../nav';
 import { fromDateStr, humanDay, todayStr } from '../lib/date';
 import { bmi, bmiCategory, movingAverage, weightTrend } from '../lib/calc';
+import { CALIPER_SITES } from '../lib/bodyFat';
 
 function fmtDate(ts: number): string {
   const d = new Date(ts);
@@ -77,6 +80,8 @@ export function BodyScreen() {
   const [showTable, setShowTable] = useState(false);
   const [askHeight, setAskHeight] = useState(false);
   const [showAllRecords, setShowAllRecords] = useState(false);
+  const [showCaliperHelp, setShowCaliperHelp] = useState(false);
+  const caliper = useCaliper();
 
   const withWeight = useMemo(
     () => (metrics ?? []).filter((m) => typeof m.weightKg === 'number' && (m.weightKg ?? 0) > 0),
@@ -145,6 +150,23 @@ export function BodyScreen() {
     if (d === undefined) return 'dim' as const;
     return Math.abs(d) < 0.15 ? ('dim' as const) : ('accent' as const);
   };
+
+  // 皮褶体脂卡。估算值不落库，所以这里只展示、不写回任何一张表
+  const caliperSex = caliper.match?.matchedSex ?? null;
+  const caliperSites =
+    caliper.latest && caliper.match && caliperSex
+      ? caliper.match.keys.map((key, i) => ({
+          label: CALIPER_SITES[caliperSex].labels[i] ?? '',
+          value: caliper.latest?.measure.values[key] ?? 0,
+        }))
+      : null;
+  const caliperHint = !caliper.sex
+    ? '先在 设置 › 个人 填性别和生日，才能估算。'
+    : caliper.age === null
+      ? '先在 设置 › 个人 填生日，年龄要进公式。'
+      : caliper.latest
+        ? null
+        : '三处皮褶都填了才会估算。';
 
   return (
     <>
@@ -228,6 +250,81 @@ export function BodyScreen() {
                 </button>
               )}
             </div>
+
+            {/* 皮褶体脂。没有认到皮褶指标就整卡不出现 —— 不制造空状态。
+                估算值现算不落库，所以这里没有任何写操作 */}
+            {caliper.match && (
+              <div className="card" style={{ marginTop: 12 }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13, color: 'var(--text-faint)' }}>皮褶体脂（估算）</div>
+                    <div
+                      className="num"
+                      style={{
+                        fontSize: 26,
+                        fontWeight: 700,
+                        marginTop: 2,
+                        color: caliper.latest ? 'var(--accent)' : 'var(--text-faint)',
+                      }}
+                    >
+                      {caliper.latest ? `≈ ${caliper.latest.pct.toFixed(1)}%` : '—'}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-dim)', marginTop: 3 }}>
+                      {caliper.latest && caliperSites
+                        ? `${humanDay(caliper.latest.measure.date)} · ${caliperSites
+                            .map((s) => `${s.label} ${s.value}`)
+                            .join(' · ')} mm`
+                        : `按 ${caliper.match.type.label} 的三处读数算`}
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn--ghost"
+                    style={{ minHeight: 36, fontSize: 14 }}
+                    onClick={() => setShowCaliperHelp(true)}
+                  >
+                    怎么算的 ›
+                  </button>
+                </div>
+
+                {caliperHint && (
+                  <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginTop: 8, lineHeight: 1.6 }}>
+                    {caliperHint}
+                    {(caliper.sex === null || caliper.age === null) && (
+                      <button
+                        className="btn btn--ghost"
+                        style={{ minHeight: 32, fontSize: 13, marginLeft: 6, padding: '0 8px' }}
+                        onClick={() => nav.push({ name: 'settings' })}
+                      >
+                        去设置
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+                  {!caliper.match.type.isTracked && (
+                    <button
+                      className="btn"
+                      style={{ minHeight: 38 }}
+                      onClick={() => void setMeasureTypeTracked(caliper.match!.type.id, true)}
+                    >
+                      加入每日记录
+                    </button>
+                  )}
+                  <button
+                    className="btn"
+                    style={{ minHeight: 38 }}
+                    onClick={() => setSheet({ kind: 'day', date: todayStr() })}
+                  >
+                    记录
+                  </button>
+                </div>
+
+                <div style={{ fontSize: 12, color: 'var(--text-faint)', marginTop: 10, lineHeight: 1.6 }}>
+                  这是估算值，和手输/体脂秤的体脂率并列显示，谁也不覆盖谁。
+                </div>
+              </div>
+            )}
 
             {/* 其他指标紧跟最新数据，不放到页面最底下 ——
                 只记握力、还没记过体重的人，翻到最底才能看见自己记的东西 */}
@@ -461,6 +558,19 @@ export function BodyScreen() {
         <HeightPrompt
           onClose={() => setAskHeight(false)}
           onSave={(cm) => void updateSettings({ heightCm: cm })}
+        />
+      )}
+
+      {showCaliperHelp && caliper.sex && (
+        <CaliperHelpSheet
+          sex={caliper.sex}
+          age={caliper.age}
+          sitesMm={
+            caliperSites && caliperSites.length === 3
+              ? [caliperSites[0]!.value, caliperSites[1]!.value, caliperSites[2]!.value]
+              : undefined
+          }
+          onClose={() => setShowCaliperHelp(false)}
         />
       )}
     </>

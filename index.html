@@ -17,6 +17,20 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
 
+    <!-- 首帧之前先把主题挂上：main.tsx 要等模块加载完才跑，
+         只靠它的话换过主题的人每次冷启动都会先闪一下黑曜。
+         这段必须内联，且主题 id 列表要和 src/lib/theme.ts 的 THEMES 一致
+         （smoke 有一条断言在比对）。 -->
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('bbnote.theme');
+          var ok = ['obsidian', 'mist', 'neon', 'terracotta', 'polar'];
+          if (t && ok.indexOf(t) >= 0) document.documentElement.setAttribute('data-theme', t);
+        } catch (e) {}
+      })();
+    </script>
+
     <title>bbnote</title>
   </head>
   <body>

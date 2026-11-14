@@ -3,6 +3,7 @@ import { assertNever } from './lib/assert';
 import { NavProvider, useNav } from './nav';
 import { AIChatScreen, AIThreadsScreen } from './screens/AIScreen';
 import { AIProvidersScreen } from './screens/AIProvidersScreen';
+import { AvatarScreen } from './screens/AvatarScreen';
 import { BodyScreen } from './screens/BodyScreen';
 import { ExerciseDetailScreen, ExercisesScreen } from './screens/ExercisesScreen';
 import { GoalsScreen } from './screens/GoalsScreen';
@@ -12,6 +13,7 @@ import { MeasureDetailScreen, MeasureTypesScreen } from './screens/MeasuresScree
 import { ProgressScreen } from './screens/ProgressScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { SetupScreen } from './screens/SetupScreen';
+import { ThemeScreen } from './screens/ThemeScreen';
 import { WorkoutScreen } from './screens/WorkoutScreen';
 import type { Tab } from './nav';
 
@@ -46,6 +48,10 @@ function CurrentScreen() {
       return <SessionDetailScreen sessionId={route.sessionId} />;
     case 'settings':
       return <SettingsScreen />;
+    case 'avatar':
+      return <AvatarScreen />;
+    case 'theme':
+      return <ThemeScreen />;
     case 'exercises':
       return <ExercisesScreen />;
     case 'exercise-detail':

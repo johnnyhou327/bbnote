@@ -188,7 +188,7 @@ export function BarChart({
             fontSize: 12.5,
             lineHeight: 1.5,
             pointerEvents: 'none',
-            boxShadow: '0 6px 20px rgba(0,0,0,0.45)',
+            boxShadow: '0 6px 20px var(--scrim)',
             zIndex: 5,
           }}
         >

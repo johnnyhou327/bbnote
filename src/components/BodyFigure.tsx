@@ -4,11 +4,11 @@ import {
   ANTERIOR_SHAPES,
   BODY_VIEWBOX,
   GROUPS_ON_FIGURE,
-  HEAT_RAMP,
   MUSCLE_TO_GROUP,
-  NEUTRAL_FILL,
   POSTERIOR_SHAPES,
   heatColorOf,
+  heatRamp,
+  neutralFill,
   type MuscleKey,
   type MuscleShape,
 } from './bodyData';
@@ -54,19 +54,15 @@ import {
  */
 
 /**
- * 垫底层的颜色，就是「未练到」那一档。
+ * 图例：五个档位各一行，色块 + 名字 + 区间。
  *
- * 用它而不是另挑一个灰：这两件事说的是同一句话 —— 「这块没有训练刺激」。
- * 头颈用的是另一个色（NEUTRAL_FILL），那表达的是「不参与统计」，不是「没练」，
- * 所以它必须和这个灰分得开。
+ * 「垫底层」不在这里定成模块级常量 —— 颜色按主题取，模块级求值会把
+ * 第一次读到的主题色永久冻住，切主题后人体图还是旧配色。
  */
-const BODY_BASE = heatColorOf('none');
-
-/** 图例：五个档位各一行，色块 + 名字 + 区间 */
 function Legend() {
   return (
     <div className="bodyfig__legend">
-      {HEAT_RAMP.map((stop) => (
+      {heatRamp().map((stop) => (
         <div className="bodyfig__legend-item" key={stop.level}>
           <span className="bodyfig__swatch" style={{ background: stop.color }} />
           <span className="bodyfig__legend-label">{stop.label}</span>
@@ -92,6 +88,11 @@ function BodyView({
   levelOf: (key: MuscleKey) => string;
   label: string;
 }) {
+  // 垫底层的颜色，就是「未练到」那一档。用它而不是另挑一个灰：这两件事说的是
+  // 同一句话 ——「这块没有训练刺激」。头颈用的是另一个色（neutralFill），
+  // 那表达的是「不参与统计」，不是「没练」，所以它必须和这个灰分得开。
+  // 每次渲染现取，换主题后不会停在旧配色上
+  const baseColor = heatColorOf('none');
   return (
     <svg
       className="bodyfig__svg"
@@ -115,8 +116,8 @@ function BodyView({
             <polygon
               key={`${shape.muscle}-${j}`}
               points={points}
-              fill={BODY_BASE}
-              stroke={BODY_BASE}
+              fill={baseColor}
+              stroke={baseColor}
               strokeWidth={3}
               vectorEffect="non-scaling-stroke"
               aria-hidden="true"
@@ -174,13 +175,13 @@ export function BodyFigure({
 
   const colorOf = (key: MuscleKey): string => {
     const row = rowOf(key);
-    return row ? heatColorOf(row.level) : NEUTRAL_FILL;
+    return row ? heatColorOf(row.level) : neutralFill();
   };
 
   const titleOf = (key: MuscleKey): string => {
     const row = rowOf(key);
     if (!row) return `${key}（不参与统计）`;
-    const stop = HEAT_RAMP.find((s) => s.level === row.level);
+    const stop = heatRamp().find((s) => s.level === row.level);
     return `${MUSCLE_GROUP_LABEL[row.muscle]} · ${stop?.label ?? ''} · ${row.setsPerWeek.toFixed(1)} 组/周`;
   };
 

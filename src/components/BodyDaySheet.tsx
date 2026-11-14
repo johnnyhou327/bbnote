@@ -9,10 +9,12 @@ import {
   upsertMeasure,
 } from '../db/repo';
 import { SINGLE_COMPONENT_KEY, componentValue } from '../db/types';
-import type { BodyMetric, DateStr, Measure, MeasureType } from '../db/types';
+import type { BodyMetric, DateStr, Measure, MeasureType, Sex } from '../db/types';
 import { ConfirmSheet, Sheet } from './ui';
+import { CaliperHelpSheet } from './CaliperHelpSheet';
 import { useMeasureTypes, useMeasuresByDate, useSettings } from '../hooks/useData';
-import { todayStr } from '../lib/date';
+import { ageOn, todayStr } from '../lib/date';
+import { CALIPER_SITES, caliperBodyFat, resolveCaliper, type CaliperMatch } from '../lib/bodyFat';
 
 /**
  * 「记录这一天的身体数据」弹层：体重、体脂率、身高，以及所有已加入每日记录的指标。
@@ -57,13 +59,29 @@ export function BodyDaySheet({
     return null;
   }
 
+  // 皮褶体脂：自动认/指定/关掉都在 resolveCaliper 里，这里只管把结果传下去
+  const sex = settings.sex ?? null;
+  const age = settings.birthday ? ageOn(settings.birthday, new Date()) : null;
+  const caliper = resolveCaliper(types, { sex, caliperTypeId: settings.caliperTypeId });
+
+  // 皮褶那个指标即使没加入每日记录也要出现（用户手机上它就是 isTracked: false），
+  // 否则整个弹层里看不到它、也就没法补录读数
+  const tracked = types.filter((t) => t.isTracked);
+  const formTypes =
+    caliper && !tracked.some((t) => t.id === caliper.type.id)
+      ? [...tracked, caliper.type]
+      : tracked;
+
   return (
     <DayForm
       date={initialDate}
       onDateChange={onDateChange}
       body={dayBody.row}
       measures={measures}
-      types={types.filter((t) => t.isTracked)}
+      types={formTypes}
+      caliper={caliper}
+      sex={sex}
+      age={age}
       settingsHeight={settings.heightCm ?? null}
       onClose={onClose}
     />
@@ -83,6 +101,9 @@ function DayForm({
   body,
   measures,
   types,
+  caliper,
+  sex,
+  age,
   settingsHeight,
   onClose,
 }: {
@@ -90,7 +111,11 @@ function DayForm({
   onDateChange: (date: DateStr) => void;
   body: BodyMetric | undefined;
   measures: Measure[];
+  /** 已跟踪的指标 ∪ 皮褶指标（即使它没加入每日记录） */
   types: MeasureType[];
+  caliper: CaliperMatch | null;
+  sex: Sex | null;
+  age: number | null;
   settingsHeight: number | null;
   onClose: () => void;
 }) {
@@ -100,6 +125,7 @@ function DayForm({
     settingsHeight ? String(settingsHeight) : body?.heightCm ? String(body.heightCm) : '',
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showCaliperHelp, setShowCaliperHelp] = useState(false);
   const [cells, setCells] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {};
     for (const m of measures) {
@@ -112,6 +138,25 @@ function DayForm({
     }
     return init;
   });
+
+  // 皮褶那块是单独一块，通用「其他指标」里要把它去掉，否则同一项出现两次
+  const genericTypes = caliper ? types.filter((t) => t.id !== caliper.type.id) : types;
+  const caliperLabels = caliper ? CALIPER_SITES[caliper.matchedSex].labels : null;
+  const caliperNums = caliper
+    ? caliper.keys.map((k) => toNum(cells[cellKey(caliper.type.id, k)] ?? ''))
+    : [];
+  // 三处都填了才现算。估算值只用于显示，保存时写回库里的仍然只有那三个读数
+  const caliperEstimate =
+    caliper && sex && age !== null && caliperNums.length === 3 && caliperNums.every((v) => v !== null)
+      ? caliperBodyFat([caliperNums[0]!, caliperNums[1]!, caliperNums[2]!], age, sex)
+      : null;
+  const caliperHint = !caliper
+    ? null
+    : !sex
+      ? '先在 设置 › 个人 里填性别和生日，才能估算。'
+      : age === null
+        ? '先在 设置 › 个人 里填生日，年龄要进公式。'
+        : null;
 
   const bodyCells = [weight, fat];
   const allCells = [...bodyCells, ...types.flatMap((t) => t.components.map((c) => cells[cellKey(t.id, c.key)] ?? ''))];
@@ -262,7 +307,7 @@ function DayForm({
         身高存在设置里，只需要填一次，用来算 BMI。
       </div>
 
-      {types.length > 0 && (
+      {genericTypes.length > 0 && (
         <>
           <div
             style={{
@@ -276,7 +321,7 @@ function DayForm({
           >
             其他指标
           </div>
-          {types.map((type) => (
+          {genericTypes.map((type) => (
             <div key={type.id} style={{ marginBottom: 14 }}>
               <div style={{ fontSize: 13.5, color: 'var(--text-dim)', marginBottom: 6 }}>
                 {type.label}
@@ -323,10 +368,100 @@ function DayForm({
           ))}
         </>
       )}
+
+      {/* 皮褶体脂单独一块：三项读数照常落库（upsertMeasure 走 types 里的这一项），
+          估算值只是现算出来的显示，不写进 BodyMetric.bodyFatPct */}
+      {caliper && caliperLabels && (
+        <>
+          <div
+            style={{
+              marginTop: 18,
+              marginBottom: 10,
+              paddingTop: 12,
+              borderTop: '1px solid var(--border)',
+              fontSize: 13.5,
+              color: 'var(--text-faint)',
+            }}
+          >
+            皮褶体脂 · {caliper.type.label}
+            <button
+              className="btn btn--ghost"
+              style={{ minHeight: 30, fontSize: 13, marginLeft: 8, padding: '0 8px' }}
+              onClick={() => setShowCaliperHelp(true)}
+            >
+              怎么算的 ›
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+            {caliper.keys.map((key, i) => (
+              <div key={key} style={{ flex: '1 1 calc(33% - 7px)', minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginBottom: 4 }}>
+                  {caliperLabels[i]}
+                </div>
+                <input
+                  className="input input--num"
+                  inputMode="decimal"
+                  value={cells[cellKey(caliper.type.id, key)] ?? ''}
+                  aria-label={`${caliper.type.label} ${caliperLabels[i]}`}
+                  placeholder="未测"
+                  style={{ width: '100%' }}
+                  onChange={(e) =>
+                    setCells((prev) => ({
+                      ...prev,
+                      [cellKey(caliper.type.id, key)]: e.target.value,
+                    }))
+                  }
+                />
+              </div>
+            ))}
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: 8,
+              marginTop: 10,
+              fontSize: 13.5,
+              color: caliperEstimate !== null ? 'var(--text)' : 'var(--text-faint)',
+            }}
+          >
+            <span>估算体脂</span>
+            <span
+              className="num"
+              style={{
+                fontSize: 20,
+                fontWeight: 700,
+                color: caliperEstimate !== null ? 'var(--accent)' : 'var(--text-faint)',
+              }}
+            >
+              {caliperEstimate !== null ? `≈ ${caliperEstimate.toFixed(1)}%` : '—'}
+            </span>
+          </div>
+          <div style={{ marginTop: 6, fontSize: 12, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+            {caliperHint ??
+              '单位是毫米。三处读数是正式记录，体脂率只是按公式现算的估算值（误差 ±3–5%）。'}
+          </div>
+        </>
+      )}
     </Sheet>
 
     {/* 确认框与记录弹层平级，不嵌在它里面 —— Sheet 是 fixed + z-index 定位的，
         嵌进去会落进父层的堆叠上下文，遮罩盖不住下面那张表 */}
+    {showCaliperHelp && caliper && sex && (
+      <CaliperHelpSheet
+        sex={sex}
+        age={age}
+        sitesMm={
+          caliperNums.length === 3 && caliperNums.every((v): v is number => v !== null)
+            ? [caliperNums[0]!, caliperNums[1]!, caliperNums[2]!]
+            : undefined
+        }
+        onClose={() => setShowCaliperHelp(false)}
+      />
+    )}
+
     {confirmDelete && (
       <ConfirmSheet
         title="删除这天的记录"

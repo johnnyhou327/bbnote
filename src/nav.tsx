@@ -18,6 +18,8 @@ export type Route =
   | { name: 'log'; sessionId: ID }
   | { name: 'session'; sessionId: ID }
   | { name: 'settings' }
+  | { name: 'avatar' }
+  | { name: 'theme' }
   | { name: 'exercises' }
   | { name: 'exercise-detail'; exerciseId: ID }
   | { name: 'measure-types' }
