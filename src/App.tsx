@@ -6,6 +6,7 @@ import { AIProvidersScreen } from './screens/AIProvidersScreen';
 import { AvatarScreen } from './screens/AvatarScreen';
 import { BodyScreen } from './screens/BodyScreen';
 import { ExerciseDetailScreen, ExercisesScreen } from './screens/ExercisesScreen';
+import { GoalDetailScreen } from './screens/GoalDetailScreen';
 import { GoalsScreen } from './screens/GoalsScreen';
 import { HistoryScreen, SessionDetailScreen } from './screens/HistoryScreen';
 import { LogScreen } from './screens/LogScreen';
@@ -60,6 +61,8 @@ function CurrentScreen() {
       return <MeasureTypesScreen />;
     case 'measure-detail':
       return <MeasureDetailScreen typeId={route.typeId} />;
+    case 'goal-detail':
+      return <GoalDetailScreen goalId={route.goalId} />;
     case 'ai-chat':
       return <AIChatScreen threadId={route.threadId} />;
     case 'ai-providers':

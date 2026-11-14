@@ -16,6 +16,8 @@ export interface LineSeries {
   /** 线下方 10% 透明度的同色淡染，用来把趋势托出来 */
   area?: boolean;
   width?: number;
+  /** 虚线。给「目标值」这类参考水平线用，实线会读成第三条实测序列 */
+  dash?: boolean;
 }
 
 const PAD = { top: 12, right: 16, bottom: 22, left: 42 };
@@ -27,6 +29,7 @@ export function LineChart({
   formatX,
   formatTooltip,
   emptyHint = '还没有数据',
+  xDomain,
 }: {
   series: LineSeries[];
   height?: number;
@@ -34,6 +37,12 @@ export function LineChart({
   formatX: (x: number) => string;
   formatTooltip: (x: number) => string;
   emptyHint?: string;
+  /**
+   * 固定横轴范围。默认按数据首尾，适合「有多少画多少」的常年趋势图；
+   * 目标的趋势图要的是「从开始日到截止日（或今天）」这一整段 —— 哪怕
+   * 最后一次记录在一周前，右端也停在窗口末，而不是让线提前结束。
+   */
+  xDomain?: [number, number];
 }) {
   const { ref, width } = useMeasure<HTMLDivElement>();
   const [activeX, setActiveX] = useState<number | null>(null);
@@ -54,12 +63,15 @@ export function LineChart({
     // 折线图不必从 0 起 —— 体重的有意义区间是 [63, 68] 而不是 [0, 68]，
     // 从 0 起会把全部变化压成一条看不出东西的平线
     const pad = (yMax - yMin) * 0.18 || 1;
+    const [dataMin, dataMax] = [Math.min(...xs), Math.max(...xs)];
     return {
-      xMin: Math.min(...xs),
-      xMax: Math.max(...xs),
+      xMin: xDomain ? xDomain[0] : dataMin,
+      // 单一时间点给固定范围时（目标开始当天就截止），给 1ms 的跨度会让
+      // 点贴在左边缘；退回到数据自己的单点处理（居中）
+      xMax: xDomain && xDomain[1] > xDomain[0] ? xDomain[1] : dataMax,
       yScale: niceScale(yMin - pad, yMax + pad, 4),
     };
-  }, [all]);
+  }, [all, xDomain]);
 
   const sx = (x: number) => (xMax === xMin ? PAD.left + plotW / 2 : PAD.left + ((x - xMin) / (xMax - xMin)) * plotW);
   const sy = (y: number) => {
@@ -189,6 +201,7 @@ export function LineChart({
                 fill="none"
                 stroke={color}
                 strokeWidth={s.width ?? 2}
+                strokeDasharray={s.dash ? '5 4' : undefined}
                 strokeLinejoin="round"
                 strokeLinecap="round"
               />

@@ -80,6 +80,7 @@ import {
   setActiveProvider,
   setDerivedAgg,
   setExerciseArchived,
+  setMeasureTypeOrder,
   setMeasureTypeTracked,
   setTrackedExerciseIds,
   startSession,
@@ -157,6 +158,11 @@ import {
   weeklyBuckets,
   type MuscleLoadWindow,
 } from '../src/lib/calc';
+import {
+  goalMatchesFilter,
+  goalTrendPoints,
+  goalWindow,
+} from '../src/lib/goalTrend';
 import {
   addDays,
   ageOn,
@@ -978,6 +984,42 @@ async function main() {
   eq('分项名可以改', (await getMeasureType(custom.id))?.components[0]?.label, '放松状态');
   eq('改分项名不会动 key', (await getMeasureType(custom.id))?.components[0]?.key, 'c1');
 
+  // 长按拖动排序：只把用户看见的那几项排到前面，其余项按原相对顺序接在后面。
+  // 直接给可见项写 0..n-1 而不处理其余项的话，未跟踪指标会和它们撞号，
+  // 指标库（按分类分组后仍按 sortOrder）就会莫名其妙换序
+  const orderBefore = (await listMeasureTypes(true)).map((t) => t.id);
+  await setMeasureTypeOrder([single.id, custom.id]);
+  const ordered = await listMeasureTypes(true);
+  eq(
+    '拖动的两项排到最前，顺序照传进来的',
+    ordered.slice(0, 2).map((t) => t.id).join(','),
+    `${single.id},${custom.id}`,
+  );
+  eq('没参与拖动的项一个不少', ordered.length, orderBefore.length);
+  eq(
+    '其余项保持原来的相对顺序',
+    ordered.slice(2).map((t) => t.id).join(','),
+    orderBefore.filter((id) => id !== single.id && id !== custom.id).join(','),
+  );
+  check(
+    '序号连续且从 0 开始，没有和别的项撞号',
+    ordered.every((t, i) => t.sortOrder === i),
+    ordered.map((t) => `${t.label}:${t.sortOrder}`).join(' '),
+  );
+  // 重复的 id 与认不出的 id 不能把整次排序弄乱
+  await setMeasureTypeOrder([custom.id, custom.id, 'no-such-id', single.id]);
+  eq(
+    '重复 / 不存在的 id 被忽略',
+    (await listMeasureTypes(true)).slice(0, 2).map((t) => t.id).join(','),
+    `${custom.id},${single.id}`,
+  );
+  await setMeasureTypeOrder(orderBefore);
+  eq(
+    '可以完整还原原来的顺序',
+    (await listMeasureTypes(true)).map((t) => t.id).join(','),
+    orderBefore.join(','),
+  );
+
   const seedDeleteGuard = await deleteMeasureType(grip.id);
   eq('内置指标不能删除', seedDeleteGuard.ok, false);
   check('给出了不能删除的原因', Boolean(seedDeleteGuard.reason));
@@ -1192,6 +1234,65 @@ async function main() {
   eq('减脂未达成', cut?.achieved, false);
   const cutDone = goalProgress(cutGoal, 69.5, []);
   eq('减到目标以下即达成', cutDone?.achieved, true);
+
+  console.log('\n▸ 目标趋势：窗口与筛选');
+  // 窗口止于「今天」和截止日里较早的一天。过了截止日还继续画，会让人以为
+  // 目标还在跑；没到截止日就画到截止日，右边会是一段没有数据的空尾巴
+  const gwRunning = goalWindow(
+    { startDate: '2026-09-01', targetDate: '2026-12-01' },
+    '2026-11-14',
+  );
+  eq('未到截止日：窗口止于今天', `${gwRunning.start}/${gwRunning.end}`, '2026-09-01/2026-11-14');
+  eq('未到截止日：不算已结束', gwRunning.ended, false);
+  const gwOnEnd = goalWindow(
+    { startDate: '2026-09-01', targetDate: '2026-12-01' },
+    '2026-12-01',
+  );
+  eq('截止日当天仍算窗口内', gwOnEnd.end, '2026-12-01');
+  eq('截止日当天不算已结束', gwOnEnd.ended, false);
+  const gwEnded = goalWindow(
+    { startDate: '2026-09-01', targetDate: '2026-12-01' },
+    '2027-01-02',
+  );
+  eq('过了截止日：窗口停在截止日', gwEnded.end, '2026-12-01');
+  eq('过了截止日：标为已结束', gwEnded.ended, true);
+  const gwFuture = goalWindow(
+    { startDate: '2027-01-01', targetDate: '2027-03-01' },
+    '2026-11-14',
+  );
+  eq('开始日设在未来：窗口退化成一天，不构造倒过来的区间', gwFuture.end, '2027-01-01');
+
+  // 第一个点永远是「开始日 + 创建时的起点值」；窗口外的数据不画；
+  // 同一天真有记录时用记录值覆盖快照
+  const trendHistory = [
+    { date: '2026-08-20', value: 69 },
+    { date: '2026-09-01', value: 68.4 },
+    { date: '2026-10-01', value: 70 },
+    { date: '2026-12-05', value: 75 },
+    { date: '2026-10-15', value: Number.NaN },
+  ];
+  const trendPoints = goalTrendPoints({ startValue: 68 }, trendHistory, {
+    start: '2026-09-01',
+    end: '2026-11-14',
+  });
+  eq('只留窗口内的点', trendPoints.map((p) => p.date).join(','), '2026-09-01,2026-10-01');
+  eq('同一天的真实记录覆盖起点快照', trendPoints[0]?.value, 68.4);
+  eq('窗口里的观测值原样保留', trendPoints[1]?.value, 70);
+  const anchorOnly = goalTrendPoints({ startValue: 68 }, [], {
+    start: '2026-09-01',
+    end: '2026-11-14',
+  });
+  eq('没有历史也保留起点锚点', anchorOnly.length, 1);
+  eq('锚点就是创建目标时的起点值', anchorOnly[0]?.value, 68);
+
+  // 「已达成」两套口径都要认：数据实时算出来的，和用户手动标的
+  eq('筛选：数据已到但状态还是进行中，归入已达成', goalMatchesFilter('active', true, 'achieved'), true);
+  eq('筛选：数据已到就不再算进行中', goalMatchesFilter('active', true, 'active'), false);
+  eq('筛选：用户手动标记的已达成也算', goalMatchesFilter('achieved', false, 'achieved'), true);
+  eq('筛选：手动标了已达成的不会留在进行中', goalMatchesFilter('achieved', false, 'active'), false);
+  eq('筛选：已放弃只出现在全部里', goalMatchesFilter('abandoned', false, 'active'), false);
+  eq('筛选：已放弃不属于已达成', goalMatchesFilter('abandoned', false, 'achieved'), false);
+  eq('筛选：全部包含已放弃', goalMatchesFilter('abandoned', false, 'all'), true);
 
   await createGoal(baseGoal);
 

@@ -728,6 +728,15 @@ select {
   font-size: 15px;
 }
 
+/* 长按拖动排序。按住时不能弹出系统的「拷贝 / 查询」菜单，也不能顺手
+   选中文字 —— 两种都会把拖动打断。只在这类列表上开，别的地方保留
+   正常的文字选择 */
+.reorderable .row {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 /* ── 表单 ──────────────────────────────────────────────── */
 .field {
   display: flex;

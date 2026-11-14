@@ -836,6 +836,37 @@ export async function getMeasureType(id: ID): Promise<MeasureType | undefined> {
   return t && !t.deletedAt ? t : undefined;
 }
 
+/**
+ * 按用户拖出来的顺序重写 sortOrder。
+ *
+ * 传进来的通常是身体页「其他指标」里实际看得到的那几项。不在其中的指标
+ * （没加入每日记录的、归档的）不能丢，也不能和它们撞同一个序号 —— 撞了之后
+ * 排序就退化成「谁的数组位置靠前谁在前」，指标库里会莫名其妙换序。
+ * 所以排完可见项，其余按原来的相对顺序接在后面。
+ *
+ * 只认库里真的存在、且没删除的 id：重复的去掉，认不出的忽略 ——
+ * 拖拽结束时界面用的是本地快照，中途别处删掉一项也不该让整次排序失败。
+ */
+export async function setMeasureTypeOrder(orderedIds: ID[]): Promise<void> {
+  const all = await listMeasureTypes(true);
+  const known = new Set(all.map((t) => t.id));
+  const seen = new Set<ID>();
+  const first: ID[] = [];
+  for (const id of orderedIds) {
+    if (!known.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    first.push(id);
+  }
+  for (const t of all) if (!seen.has(t.id)) first.push(t.id);
+
+  const t = now();
+  await db.transaction('rw', db.measureTypes, async () => {
+    for (let i = 0; i < first.length; i += 1) {
+      await db.measureTypes.update(first[i]!, { sortOrder: i, updatedAt: t });
+    }
+  });
+}
+
 export interface MeasureTypeInput {
   label: string;
   unit: string;

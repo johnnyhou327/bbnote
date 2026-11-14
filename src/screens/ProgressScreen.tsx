@@ -2,11 +2,13 @@ import { useMemo, useState } from 'react';
 import { DEFAULT_TRACKED_EXERCISE_IDS, MAX_TRACKED_EXERCISES, setTrackedExerciseIds } from '../db/repo';
 import { GOAL_METRIC_UNIT } from '../db/types';
 import { ExercisePicker } from '../components/ExercisePicker';
+import { Segmented } from '../components/Segmented';
 import { Empty, Header, Stat, StatRow } from '../components/ui';
 import { useBodyMetrics, useGoals, useTrackedRecords } from '../hooks/useData';
 import { useMetricReadings } from '../hooks/useMetricReadings';
 import { useNav } from '../nav';
 import { goalProgress, roundTo } from '../lib/calc';
+import { goalMatchesFilter, type GoalListFilter } from '../lib/goalTrend';
 
 /**
  * 进步 = 「我能举起多少」。
@@ -28,6 +30,11 @@ export function ProgressScreen() {
   const goals = useGoals();
   const readMetric = useMetricReadings();
   const [managing, setManaging] = useState(false);
+  /**
+   * 「目标完成情况」的筛选。默认「全部」，和加筛选之前看到的一样 ——
+   * 一个筛选控件不该一进来就替用户把东西藏掉。
+   */
+  const [goalFilter, setGoalFilter] = useState<GoalListFilter>('all');
 
   /** 最新一次体重。相对力量的分母，没有它就只能显示绝对重量 */
   const bodyweight = useMemo(() => {
@@ -68,6 +75,14 @@ export function ProgressScreen() {
         return { goal, progress: goalProgress(goal, reading.current, reading.history) };
       }),
     [goals, readMetric],
+  );
+
+  const shownGoals = useMemo(
+    () =>
+      goalRows.filter(({ goal, progress }) =>
+        goalMatchesFilter(goal.status, progress?.achieved ?? false, goalFilter),
+      ),
+    [goalRows, goalFilter],
   );
 
   return (
@@ -171,44 +186,69 @@ export function ProgressScreen() {
             </div>
           </div>
         ) : (
-          <div className="card card--flush">
-            {goalRows.map(({ goal, progress }) => {
-              const unit = GOAL_METRIC_UNIT[goal.metric];
-              const pct = progress ? Math.round(progress.ratio * 100) : null;
-              return (
-                <button
-                  key={goal.id}
-                  className="row row--tap"
-                  style={{ width: '100%', textAlign: 'left' }}
-                  onClick={() => nav.switchTab('goals')}
-                >
-                  <div className="row__main">
-                    <div className="row__title">{goal.title}</div>
-                    <div className="row__sub">
-                      {progress === null
-                        ? '还没有数据'
-                        : `现在 ${roundTo(progress.current)}${unit} · 目标 ${goal.targetValue}${unit}`}
-                    </div>
-                  </div>
-                  {progress?.achieved ? (
-                    <span className="badge badge--green">已达成</span>
-                  ) : (
-                    <span className="num" style={{ fontSize: 14.5, color: 'var(--text-dim)' }}>
-                      {pct === null ? '—' : `${pct}%`}
-                    </span>
-                  )}
-                  {/* 只显示「进行中」的目标也留着：用户还没手动改状态的那几个，
-                      数据上其实早就到了 —— 那正是这一栏要回答的问题 */}
-                  {goal.status !== 'active' && (
-                    <span className="badge" style={{ marginLeft: 6 }}>
-                      {goal.status === 'achieved' ? '已标记' : '已放弃'}
-                    </span>
-                  )}
-                  <span className="row__chevron">›</span>
-                </button>
-              );
-            })}
-          </div>
+          <>
+            <Segmented
+              label="目标筛选"
+              options={[
+                { value: 'achieved', label: '已达成' },
+                { value: 'active', label: '进行中' },
+                { value: 'all', label: '全部' },
+              ]}
+              value={goalFilter}
+              onChange={setGoalFilter}
+              small
+            />
+            {shownGoals.length === 0 ? (
+              <div className="card">
+                <div className="card__hint">
+                  {goalFilter === 'achieved'
+                    ? '还没有已达成的目标。目标的数据到了这里就会自己跳过来，不用去改状态。'
+                    : '没有进行中的目标。到「目标」标签页新建一个，或切到「全部」看看已结束的。'}
+                </div>
+              </div>
+            ) : (
+              <div className="card card--flush">
+                {shownGoals.map(({ goal, progress }) => {
+                  const unit = GOAL_METRIC_UNIT[goal.metric];
+                  const pct = progress ? Math.round(progress.ratio * 100) : null;
+                  return (
+                    <button
+                      key={goal.id}
+                      className="row row--tap"
+                      style={{ width: '100%', textAlign: 'left' }}
+                      // 点进去看图，而不是跳去目标页。用户想知道的是「这半个月
+                      // 在涨还是在平」，那在目标卡上看不到
+                      onClick={() => nav.push({ name: 'goal-detail', goalId: goal.id })}
+                    >
+                      <div className="row__main">
+                        <div className="row__title">{goal.title}</div>
+                        <div className="row__sub">
+                          {progress === null
+                            ? '还没有数据'
+                            : `现在 ${roundTo(progress.current)}${unit} · 目标 ${goal.targetValue}${unit}`}
+                        </div>
+                      </div>
+                      {progress?.achieved ? (
+                        <span className="badge badge--green">已达成</span>
+                      ) : (
+                        <span className="num" style={{ fontSize: 14.5, color: 'var(--text-dim)' }}>
+                          {pct === null ? '—' : `${pct}%`}
+                        </span>
+                      )}
+                      {/* 筛「已达成 / 进行中」时，状态徽章照旧：让用户看清
+                          这个目标是数据到了，还是他自己手动标了 */}
+                      {goal.status !== 'active' && (
+                        <span className="badge" style={{ marginLeft: 6 }}>
+                          {goal.status === 'achieved' ? '已标记' : '已放弃'}
+                        </span>
+                      )}
+                      <span className="row__chevron">›</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
 
         <div className="card__hint" style={{ marginTop: 14, lineHeight: 1.7 }}>

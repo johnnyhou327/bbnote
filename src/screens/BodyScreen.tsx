@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { setMeasureTypeTracked, updateSettings } from '../db/repo';
+import { useMemo, useState, type CSSProperties } from 'react';
+import { setMeasureTypeOrder, setMeasureTypeTracked, updateSettings } from '../db/repo';
 import type { BodyMetric, DateStr, MeasureType } from '../db/types';
 import { Empty, Header, Sheet, Stat, StatGrid, StatRow } from '../components/ui';
 import { Legend, LineChart, type LineSeries } from '../components/charts/LineChart';
@@ -8,6 +8,7 @@ import { BodyDaySheet, componentLabel } from '../components/BodyDaySheet';
 import { DayItemSheet } from '../components/DayItemSheet';
 import { CaliperHelpSheet } from '../components/CaliperHelpSheet';
 import { useCaliper } from '../hooks/useCaliper';
+import { useLongPressReorder } from '../hooks/useLongPressReorder';
 import {
   useBodyMetrics,
   useDerivedValues,
@@ -99,6 +100,23 @@ export function BodyScreen() {
     () => (measureTypes ?? []).filter((t) => t.isTracked || t.derived),
     [measureTypes],
   );
+
+  /**
+   * 「其他指标」支持长按拖动排序。顺序写回 MeasureType.sortOrder，
+   * 指标库（按分类分组后仍按 sortOrder 排）也跟着走同一份顺序。
+   * 至少两行才开 —— 一行的时候按住了也没有地方可挪。
+   */
+  const reorder = useLongPressReorder({
+    ids: listed.map((t) => t.id),
+    onCommit: (next) => void setMeasureTypeOrder(next),
+    enabled: listed.length > 1,
+  });
+  const orderedListed = useMemo(() => {
+    const byId = new Map(listed.map((t) => [t.id, t] as const));
+    return reorder.orderedIds
+      .map((id) => byId.get(id))
+      .filter((t): t is MeasureType => t !== undefined);
+  }, [listed, reorder.orderedIds]);
 
   const trend = useMemo(() => weightTrend(metrics ?? []), [metrics]);
 
@@ -339,16 +357,30 @@ export function BodyScreen() {
 
             {/* 其他指标紧跟最新数据，不放到页面最底下 ——
                 只记握力、还没记过体重的人，翻到最底才能看见自己记的东西 */}
-            <div className="section-label">其他指标</div>
+            <div
+              className="section-label"
+              style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}
+            >
+              <span>其他指标</span>
+              {listed.length > 1 && (
+                <span style={{ fontWeight: 400, fontSize: 12.5 }}>长按拖动排序</span>
+              )}
+            </div>
             {listed.length > 0 ? (
-              <div className="card card--flush">
-                {listed.map((t) => (
+              <div className="card card--flush reorderable" ref={reorder.containerRef}>
+                {orderedListed.map((t, i) => (
                   <MeasureRow
                     key={t.id}
                     type={t}
                     latest={latestMeasures?.get(t.id)?.values}
                     derived={t.derived ? derivedValues?.get(t.id)?.values : undefined}
-                    onTap={() => nav.push({ name: 'measure-detail', typeId: t.id })}
+                    dragProps={reorder.itemProps(t.id)}
+                    dragStyle={reorder.rowStyle(t.id, i)}
+                    onTap={() => {
+                      // 刚拖完松手时浏览器还会补一次 click，不吞掉就会顺手打开详情
+                      if (reorder.shouldIgnoreTap()) return;
+                      nav.push({ name: 'measure-detail', typeId: t.id });
+                    }}
                   />
                 ))}
                 <button
@@ -595,12 +627,18 @@ function MeasureRow({
   latest,
   derived,
   onTap,
+  dragProps,
+  dragStyle,
 }: {
   type: MeasureType;
   latest: Record<string, number> | undefined;
   /** 自动计算指标的当前值。有它就不用 latest（那种指标没有自己的记录） */
   derived?: Record<string, number> | undefined;
   onTap: () => void;
+  /** 长按排序用：标记这一行可以被拖 */
+  dragProps?: { 'data-reorder-id': string };
+  /** 长按排序用：被拖起来 / 给别行让位时的位移 */
+  dragStyle?: CSSProperties;
 }) {
   const multi = type.components.length > 1;
   // 行宽有限，自动计算的指标只给分项数值：单位放最后，标记靠标题上的「计算」
@@ -615,7 +653,12 @@ function MeasureRow({
     .filter((s): s is string => s !== null);
 
   return (
-    <button className="row row--tap" style={{ width: '100%', textAlign: 'left' }} onClick={onTap}>
+    <button
+      className="row row--tap"
+      style={{ width: '100%', textAlign: 'left', ...dragStyle }}
+      onClick={onTap}
+      {...dragProps}
+    >
       <div className="row__main">
         <div className="row__title">
           {type.label}

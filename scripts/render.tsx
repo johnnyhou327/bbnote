@@ -87,10 +87,12 @@ const {
   getActiveSession,
   upsertBodyMetric,
   createGoal,
+  deleteGoal,
   getWorkoutLogInRange,
   listBodyMetrics,
   listExercises,
   listMeasureTypes,
+  setMeasureTypeOrder,
   listSessions,
   listMeasures,
   listMeasuresByType,
@@ -415,6 +417,18 @@ async function clickExactButton(label: string) {
   if (!btn) throw new Error(`找不到按钮：${label}`);
   await act(async () => {
     btn.click();
+  });
+  await settle();
+}
+
+/** 按行标题精确点列表行。行内有数值、徽章，不能用整串文字去比 */
+async function clickRow(exactTitle: string) {
+  const row = [...rootEl.querySelectorAll('.row')].find(
+    (n) => (n.querySelector('.row__title')?.textContent ?? '').trim() === exactTitle,
+  );
+  if (!row) throw new Error(`找不到列表行：${exactTitle}`);
+  await act(async () => {
+    (row as HTMLElement).click();
   });
   await settle();
 }
@@ -1182,6 +1196,89 @@ async function main() {
     await waitFor(() => has('历史最大握力'));
     check('身体页列出了自动计算指标', has('历史最大握力'), text().slice(0, 300));
     check('身体页显示现算的最大值', has('左手 64.0 · 右手 62.0 kg'), text().slice(0, 400));
+
+    // ── 长按拖动排序 ──
+    // jsdom 没有布局，getBoundingClientRect 一律返回 0，排序目标位置永远
+    // 算不出来。这里按 DOM 顺序伪造一份等高的行布局 —— 测的是拖拽逻辑本身
+    // （长按 → 提起 → 移动 → 落库），不是浏览器怎么排版
+    const reorderRows = [
+      ...rootEl.querySelectorAll<HTMLElement>('.reorderable [data-reorder-id]'),
+    ];
+    eq('身体页把每个可排序指标都标了出来', reorderRows.length, 3);
+    check('给出了长按排序的提示', has('长按拖动排序'));
+    const orderedBefore = reorderRows.map((r) => r.dataset.reorderId ?? '');
+    const fullOrderBefore = (await listMeasureTypes(true)).map((t) => t.id);
+
+    const originalRect = dom.window.Element.prototype.getBoundingClientRect;
+    dom.window.Element.prototype.getBoundingClientRect = function (this: Element) {
+      const i = reorderRows.indexOf(this as HTMLElement);
+      if (i < 0) return originalRect.call(this);
+      const top = 200 + i * 56;
+      return {
+        top,
+        bottom: top + 56,
+        height: 56,
+        y: top,
+        left: 0,
+        right: 320,
+        width: 320,
+        x: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+    const touchEvent = (type: string, y: number, touches: unknown[]) => {
+      const ev = new dom.window.Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'touches', { value: touches });
+      return ev;
+    };
+    try {
+      reorderRows[0]!.dispatchEvent(
+        touchEvent('touchstart', 228, [{ identifier: 11, clientX: 40, clientY: 228 }]),
+      );
+      await act(async () => {
+        // 长按阈值是 420ms，这里等它真的触发
+        await new Promise((r) => setTimeout(r, 500));
+      });
+      check(
+        '按住约半秒后那一行被提起来',
+        reorderRows[0]!.style.transform.includes('translateY'),
+        `实际样式：${reorderRows[0]!.getAttribute('style') ?? '(空)'}`,
+      );
+      reorderRows[0]!.dispatchEvent(
+        touchEvent('touchmove', 400, [{ identifier: 11, clientX: 40, clientY: 400 }]),
+      );
+      await act(async () => {});
+      check(
+        '拖动时其余行给它让位',
+        reorderRows[1]!.style.transform.includes('translateY'),
+        `实际样式：${reorderRows[1]!.getAttribute('style') ?? '(空)'}`,
+      );
+      reorderRows[0]!.dispatchEvent(touchEvent('touchend', 400, []));
+      await act(async () => {});
+      await settle();
+    } finally {
+      dom.window.Element.prototype.getBoundingClientRect = originalRect;
+    }
+    const expectedOrder = [orderedBefore[1], orderedBefore[2], orderedBefore[0]];
+    const orderLanded = await waitForAsync(async () => {
+      const list = (await listMeasureTypes()).filter((t) => orderedBefore.includes(t.id));
+      return list.map((t) => t.id).join(',') === expectedOrder.join(',');
+    });
+    check(
+      '松手后新顺序落库',
+      orderLanded,
+      `期望 ${expectedOrder.join(',')}，库里 ${(await listMeasureTypes())
+        .filter((t) => orderedBefore.includes(t.id))
+        .map((t) => t.id)
+        .join(',')}`,
+    );
+    const domOrder = [
+      ...rootEl.querySelectorAll<HTMLElement>('.reorderable [data-reorder-id]'),
+    ].map((n) => n.dataset.reorderId ?? '');
+    eq('界面跟着换了顺序', domOrder.join(','), expectedOrder.join(','));
+    // 还原顺序，后面的用例仍按原来的顺序看
+    await setMeasureTypeOrder(fullOrderBefore);
+    await settle();
     const bodyRow = [...rootEl.querySelectorAll('.row')].find((r) =>
       r.textContent?.includes('历史最大握力'),
     );
@@ -1618,6 +1715,83 @@ async function main() {
     check('没记录的动作也留在列表里', has('还没有记录'));
 
     check('目标完成情况也在这页给出', has('目标完成情况') && has('增重到 73kg'));
+
+    // ── 目标完成情况的筛选 ──
+    // 默认「全部」：加筛选之前看到什么，现在还是什么。一进来就把东西藏掉
+    // 不是筛选控件该做的事
+    eq(
+      '目标筛选默认停在「全部」',
+      rootEl.querySelector('.seg__item--active')?.textContent?.trim(),
+      '全部',
+    );
+    await clickSeg('进行中');
+    check('「进行中」里能看到还没达成的目标', has('增重到 73kg'));
+    await clickSeg('已达成');
+    check(
+      '「已达成」里不出现还没达成的目标',
+      !has('增重到 73kg'),
+      `实际：${text().slice(0, 300)}`,
+    );
+    check('空态说明数据到了会自动跳过来', has('不用去改状态'));
+
+    // 手动标成已达成、但数据没到目标值的目标：两套口径都要认，
+    // 否则用户标完状态，这一栏反而找不到它
+    const markedGoal = await createGoal({
+      title: '已结束的目标',
+      metric: 'weight',
+      exerciseId: null,
+      startValue: 60,
+      targetValue: 80,
+      startDate: '2026-01-01',
+      targetDate: '2026-06-01',
+      direction: 'increase',
+      status: 'achieved',
+    });
+    await act(async () => {});
+    await settle();
+    check('手动标为已达成的目标出现在「已达成」里', await waitFor(() => has('已结束的目标')));
+    check('没有把进行中的目标混进「已达成」', !has('增重到 73kg'));
+    await clickSeg('全部');
+    check('「全部」同时列出两种', has('增重到 73kg') && has('已结束的目标'));
+
+    // ── 点目标进趋势详情 ──
+    await clickRow('增重到 73kg');
+    check(
+      '目标行打开的是趋势详情，而不是跳去目标标签页',
+      // headerTitle() 会把空白折掉，期望值也得折
+      headerTitle() === '增重到73kg',
+      `实际落在「${headerTitle()}」`,
+    );
+    check('详情有目标期内趋势', has('目标期内趋势'));
+    check('详情画出折线', rootEl.querySelectorAll('.screen svg path').length > 0);
+    check('详情列出起点与趋势窗口', has('起点') && has('趋势窗口'));
+    check('窗口从目标开始日算起', has('2026年9月1日'), `实际：${text().slice(0, 400)}`);
+    // 窗口右端取「今天」和截止日里较早的一天。测试跑在截止日之前还是之后
+    // 要都能过，不能把当前日期写死
+    const windowEnd = todayStr() > '2026-12-01' ? '2026-12-01' : todayStr();
+    const [wy, wm, wd] = windowEnd.split('-').map(Number);
+    check(
+      '窗口右端是今天和截止日里较早的那天',
+      has(`${wy}年${wm}月${wd}日`),
+      `库里今天 ${todayStr()}，屏幕：${text().slice(0, 400)}`,
+    );
+    check(
+      todayStr() > '2026-12-01'
+        ? '过了截止日时说明图只画到截止日'
+        : '未到截止日时说明图会继续更新',
+      todayStr() > '2026-12-01'
+        ? has('图只画到截止日')
+        : has('图从目标开始那天画到今天'),
+      `实际：${text().slice(0, 400)}`,
+    );
+    await clickAria('返回');
+    check('从趋势详情返回落在进步页', headerTitle() === '进步', `实际落在「${headerTitle()}」`);
+
+    // 收尾：别把多出来的目标留给后面的用例
+    await act(async () => {
+      await deleteGoal(markedGoal.id);
+    });
+    await settle();
     // 容量和组数是「投入」，归历史/统计；留在这一页会把「练得多了但没变强」
     // 这个最该被看见的信号盖掉。这几条断言就是防它哪天又被搬回来
     check(
