@@ -193,7 +193,6 @@ import {
   getThemeId,
   isThemeId,
   resolveTheme,
-  themeMeta,
 } from '../src/lib/theme';
 import { chartPaletteOf } from '../src/components/charts/chartUtils';
 import {
@@ -1531,11 +1530,12 @@ async function main() {
   check('没有解码能力时不会吞掉错误', !noDecode.ok, JSON.stringify(noDecode));
 
   console.log('\n▸ 主题');
-  eq('五套主题', THEMES.length, 5);
+  eq('六套主题', THEMES.length, 6);
   eq('默认还是黑曜', DEFAULT_THEME, 'obsidian');
   eq('主题 id 互不相同', new Set(THEMES.map((t) => t.id)).size, THEMES.length);
   check('每套主题都有名字和一句调性', THEMES.every((t) => t.name.length > 0 && t.tagline.length > 0));
-  eq('极夜是纯黑', themeMeta('polar').themeColor, '#000000');
+  eq('主题名字不重复', new Set(THEMES.map((t) => t.name)).size, THEMES.length);
+  eq('五套材质主题的名字', THEMES.slice(1).map((t) => t.name).join('、'), '铁板、水泥、黑石、皮质、木板');
   check('isThemeId 认得出全部主题', THEMES.every((t) => isThemeId(t.id)));
   check('isThemeId 不认乱写的', !isThemeId('nope') && !isThemeId(null) && !isThemeId(3));
   // Node 里没有 localStorage，getThemeId 必须安全地回落到默认主题
@@ -1545,10 +1545,14 @@ async function main() {
   // CSS 里 :root 与每个 [data-theme] 块的令牌集合必须**完全一致**：
   // 少一个的后果是那套主题里某个部件保持上一套的颜色，肉眼很难发现
   const themeCss = readFileSync('src/styles/global.css', 'utf8');
+  // 只认「行首的选择器 + {」，不认正文/注释里顺带提到的那一句：
+  // 主题块上方的注释里就写着 `[data-theme='obsidian']`，按 indexOf 找会把
+  // 下一套主题的块当成黑曜的（这条断言曾经因此假通过）
   const cssBlock = (selector: string): string => {
-    const start = themeCss.indexOf(selector);
-    if (start < 0) return '';
-    const open = themeCss.indexOf('{', start);
+    const quoted = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const hit = themeCss.search(new RegExp(`(?:^|\\n)${quoted}\\s*\\{`));
+    if (hit < 0) return '';
+    const open = themeCss.indexOf('{', hit);
     const close = themeCss.indexOf('}', open);
     return open >= 0 && close > open ? themeCss.slice(open + 1, close) : '';
   };
@@ -1565,41 +1569,63 @@ async function main() {
     expectedTokens.filter((t) => !rootTokens.includes(t)).join(','),
   );
   for (const t of THEMES) {
-    const block = cssBlock(`[data-theme='${t.id}']`);
+    const block = cssBlock(t.id === DEFAULT_THEME ? ':root' : `[data-theme='${t.id}']`);
     check(`主题「${t.name}」有 CSS 块`, block.length > 0);
-    eq(`主题「${t.name}」覆盖全部令牌`, tokensIn(block).join(','), expectedTokens.join(','));
+    if (t.id === DEFAULT_THEME) {
+      // :root 里还有布局令牌（半径、安全区），只要求颜色令牌都在
+      check(
+        `主题「${t.name}」覆盖全部令牌`,
+        expectedTokens.every((x) => tokensIn(block).includes(x)),
+      );
+    } else {
+      eq(`主题「${t.name}」覆盖全部令牌`, tokensIn(block).join(','), expectedTokens.join(','));
+    }
   }
 
-  // 背景质地：默认主题的图案写在 :root 里（没设 data-theme 时也要有），
-  // 其余四套写在各自的块里。五张图案必须是五种不同的东西 ——
-  // 抄错一套的表现是「换了主题只有颜色变、质地没变」，很难一眼看出来。
+  // 背景质地：黑曜没有（保持最初的样子），其余五套各是一张真实材质照片，
+  // 写在各自的块里。五张照片必须是五张不同的文件 ——
+  // 抄错一套的表现是「换了主题只有颜色变、材质没变」，很难一眼看出来。
   const textureOf = (id: string): string => {
     const block = id === DEFAULT_THEME ? cssBlock(':root') : cssBlock(`[data-theme='${id}']`);
     const m = block.match(/--bg-texture:\s*([\s\S]*?);/);
     return m ? m[1]!.trim() : '';
   };
+  eq('黑曜没有材质照片（就是纯底色）', textureOf('obsidian'), 'none');
   check(
-    '每套主题都有背景质地（URL 或渐变）',
-    THEMES.every((t) => /url\(|gradient\(/.test(textureOf(t.id))),
-    THEMES.map((t) => `${t.id}:${textureOf(t.id).slice(0, 20)}`).join(' '),
+    '其余五套主题都铺了一张材质照片',
+    THEMES.filter((t) => t.id !== DEFAULT_THEME).every((t) =>
+      /url\('\.\/textures\/[a-z]+\.jpg'\)/.test(textureOf(t.id)),
+    ),
+    THEMES.map((t) => `${t.id}:${textureOf(t.id).slice(0, 40)}`).join(' '),
   );
   const textures = THEMES.map((t) => textureOf(t.id));
-  eq('五套主题的质地互不相同', new Set(textures).size, THEMES.length);
-  check(
-    '每套主题标了质地名，且不重复',
-    THEMES.every((t) => t.texture.length > 0) &&
-      new Set(THEMES.map((t) => t.texture)).size === THEMES.length,
-    THEMES.map((t) => `${t.id}:${t.texture}`).join(' '),
-  );
+  eq('六套主题的质地互不相同', new Set(textures).size, THEMES.length);
+  // 引用的照片必须真的在 src/styles/textures/ 里，而且是 JPEG：
+  // 路径写错不会编译报错，只会让那套主题的背景悄无声息地变成一片纯色
+  const used = [...themeCss.matchAll(/url\('\.\/textures\/([a-z0-9-]+\.jpg)'\)/g)].map((m) => m[1]!);
+  eq('五张材质照片都被引用了一次', used.length, 5);
+  for (const f of used) {
+    let head = '';
+    try {
+      head = readFileSync(`src/styles/textures/${f}`).subarray(0, 2).toString('hex');
+    } catch {
+      // 文件不存在就是下面那条断言该红的时候
+    }
+    eq(`材质照片 ${f} 存在且是 JPEG`, head, 'ffd8');
+  }
   // .app 真的把质地铺上去了才算数；木纹那套额外拉满一屏（避免横向接缝）
   check(
     '.app 铺的是主题给的背景质地',
     /\.app\s*\{[^}]*background-image:\s*var\(--bg-texture\)/.test(themeCss),
   );
-  check(
-    '木纹按整屏高度拉伸，不按小方块拼',
-    /\[data-theme='terracotta'\]\s+\.app\s*\{[^}]*background-size:\s*240px 100%/.test(themeCss),
-  );
+  // 每套有照片的主题都要给 .app 写平铺尺寸；漏一套，那张照片会按原始 512px
+  // 逻辑像素铺开，在手机上看起来会比别的主题大一倍
+  for (const t of THEMES.filter((x) => x.id !== DEFAULT_THEME)) {
+    check(
+      `主题「${t.name}」给照片写了平铺尺寸`,
+      new RegExp(`\\[data-theme='${t.id}'\\]\\s+\\.app\\s*\\{[^}]*background-size:\\s*auto,\\s*\\d+px auto`).test(themeCss),
+    );
+  }
   // 地址栏底色必须等于该主题的 --bg，否则 iOS 状态栏和页面之间会有一条色差
   const bgOf = (id: string) => cssBlock(`[data-theme='${id}']`).match(/--bg:\s*(#[0-9a-fA-F]{3,8})/)?.[1];
   check(

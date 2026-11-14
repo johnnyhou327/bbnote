@@ -401,32 +401,39 @@ const HEAT_COLORS: Record<ThemeId, Record<MuscleIntensityLevel, string>> = {
     over: '#ffb340',
   },
   // 浅色主题上亮度要往暗里走：越练越多 = 越深
-  mist: {
-    none: '#dae0e8',
-    low: '#a9c3e0',
-    near: '#6f9ad0',
-    in: '#3f6fb5',
-    over: '#b57324',
+  concrete: {
+    none: '#d6cfc3',
+    low: '#bfa98f',
+    near: '#9a6b3d',
+    in: '#744a20',
+    over: '#8a6512',
   },
-  neon: {
-    none: '#271b35',
-    low: '#6a2a8a',
-    near: '#ff3fa4',
-    in: '#ff8cc6',
-    over: '#5ce1e6',
+  wood: {
+    none: '#e0d9cd',
+    low: '#c2a887',
+    near: '#a97a45',
+    in: '#7d5326',
+    over: '#6f4a08',
   },
-  terracotta: {
-    none: '#e7d9ca',
-    low: '#e0b49a',
-    near: '#c05a2e',
-    in: '#8e3c17',
-    over: '#9a6a12',
+  steel: {
+    none: '#282c31',
+    low: '#3a5c88',
+    near: '#6f9bd1',
+    in: '#a8c4e6',
+    over: '#e3ab55',
   },
-  polar: {
-    none: '#1b1b1b',
-    low: '#5b4a22',
-    near: '#a8842f',
-    in: '#e0b558',
+  stone: {
+    none: '#241f19',
+    low: '#4a3a22',
+    near: '#8a6435',
+    in: '#c98a4b',
+    over: '#e0c060',
+  },
+  leather: {
+    none: '#4a3324',
+    low: '#6b4a2c',
+    near: '#a97a45',
+    in: '#d9a25e',
     over: '#ffd479',
   },
 };
@@ -475,10 +482,11 @@ export const GROUPS_ON_FIGURE: MuscleGroup[] = [
  */
 const NEUTRAL_FILLS: Record<ThemeId, string> = {
   obsidian: '#1e1e27',
-  mist: '#e6eaf0',
-  neon: '#1d1529',
-  terracotta: '#f0e6db',
-  polar: '#121212',
+  concrete: '#e2dcd2',
+  wood: '#ece6dc',
+  steel: '#1f2226',
+  stone: '#1c1813',
+  leather: '#3f2a1c',
 };
 
 /** 某套主题的中性填充色。给测试用 */

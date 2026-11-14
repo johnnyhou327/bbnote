@@ -11,7 +11,7 @@ import { useSyncExternalStore } from 'react';
  * 等它加载完再上主题，用户会先看见一帧旧配色。localStorage 在首帧之前就能读。
  */
 
-export type ThemeId = 'obsidian' | 'mist' | 'neon' | 'terracotta' | 'polar';
+export type ThemeId = 'obsidian' | 'steel' | 'concrete' | 'stone' | 'leather' | 'wood';
 
 export const DEFAULT_THEME: ThemeId = 'obsidian';
 export const THEME_STORAGE_KEY = 'bbnote.theme';
@@ -20,8 +20,6 @@ export interface ThemeMeta {
   id: ThemeId;
   name: string;
   tagline: string;
-  /** 背景质地，只用来在主题页上写一行字；真正的图案在 CSS 的 --bg-texture 里 */
-  texture: string;
   scheme: 'dark' | 'light';
   /** 地址栏/状态栏底色，必须等于该主题的 --bg（测试守着） */
   themeColor: string;
@@ -33,47 +31,50 @@ export const THEMES: ThemeMeta[] = [
   {
     id: 'obsidian',
     name: '黑曜',
-    tagline: '当前主题，冷调深色，蓝作主色',
-    texture: '岩石',
+    tagline: '最初的样子，冷调深色、没有材质',
     scheme: 'dark',
     themeColor: '#0b0b0f',
     swatches: ['#0b0b0f', '#1e1e27', '#5b8cff', '#ffb340'],
   },
   {
-    id: 'mist',
-    name: '晨雾',
-    tagline: '浅色，冷灰蓝，像清晨没散的雾',
-    texture: '磨砂',
-    scheme: 'light',
-    themeColor: '#eef1f5',
-    swatches: ['#eef1f5', '#ffffff', '#3f6fb5', '#b57324'],
-  },
-  {
-    id: 'neon',
-    name: '霓虹',
-    tagline: '深色，品红与青，夜里招牌的光',
-    texture: '金属',
+    id: 'steel',
+    name: '铁板',
+    tagline: '防滑花纹钢板，冷灰',
     scheme: 'dark',
-    themeColor: '#0a0710',
-    swatches: ['#0a0710', '#1d1529', '#ff3fa4', '#5ce1e6'],
+    themeColor: '#111214',
+    swatches: ['#111214', '#1f2226', '#6f9bd1', '#e3ab55'],
   },
   {
-    id: 'terracotta',
-    name: '赤陶',
-    tagline: '暖色，砖红与米白，晒过的陶土',
-    texture: '木质',
+    id: 'concrete',
+    name: '水泥',
+    tagline: '抹过的水泥墙，暖灰',
     scheme: 'light',
-    themeColor: '#f7f0e8',
-    swatches: ['#f7f0e8', '#fffaf4', '#c05a2e', '#a97a1f'],
+    themeColor: '#d5cec3',
+    swatches: ['#d5cec3', '#e2dcd2', '#8c5a2c', '#8a6512'],
   },
   {
-    id: 'polar',
-    name: '极夜',
-    tagline: '纯黑与金，极夜里唯一的光',
-    texture: '皮质',
+    id: 'stone',
+    name: '黑石',
+    tagline: '近黑的大理石，褐色石纹',
     scheme: 'dark',
-    themeColor: '#000000',
-    swatches: ['#000000', '#121212', '#e0b558', '#ffd479'],
+    themeColor: '#0d0b09',
+    swatches: ['#0d0b09', '#1c1813', '#c98a4b', '#e0c060'],
+  },
+  {
+    id: 'leather',
+    name: '皮质',
+    tagline: '棕色牛皮的粒面，暖棕',
+    scheme: 'dark',
+    themeColor: '#2b1b11',
+    swatches: ['#2b1b11', '#3f2a1c', '#d9a25e', '#ffd479'],
+  },
+  {
+    id: 'wood',
+    name: '木板',
+    tagline: '浅色松木横板墙，米白',
+    scheme: 'light',
+    themeColor: '#e6e1d8',
+    swatches: ['#e6e1d8', '#ece6dc', '#9a5f2a', '#8a6512'],
   },
 ];
 
@@ -161,6 +162,9 @@ export function useThemeId(): ThemeId {
  * 主题必须覆盖的全部令牌（`global.css` 的 `:root` 与每个主题块）：23 个颜色
  * 加 1 个背景质地。smoke 拿它做两件事：每个块是否齐全、有没有引用了不存在的
  * 令牌。新增/删除令牌时，这里和 CSS 要一起改 —— 那条断言就是防止漏改的。
+ *
+ * 背景质地不再是一段内联 SVG，而是 `src/styles/textures/` 下的真实材质照片
+ * （铁板 / 水泥 / 黑石 / 皮质 / 木板）；黑曜没有质地，值是 `none`。
  */
 export const THEME_TOKENS = [
   'bg',

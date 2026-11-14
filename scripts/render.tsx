@@ -1916,33 +1916,33 @@ async function main() {
     await click('主题');
     check('进入主题页', headerTitle() === '主题', `实际「${headerTitle()}」`);
     eq(
-      '主题页有五张卡',
+      '主题页有六张卡',
       rootEl.querySelectorAll('[aria-label^="主题 "]').length,
-      5,
+      6,
     );
     check(
-      '五套主题名字都在',
-      ['黑曜', '晨雾', '霓虹', '赤陶', '极夜'].every((n) => has(n)),
+      '六套主题名字都在',
+      ['黑曜', '铁板', '水泥', '黑石', '皮质', '木板'].every((n) => has(n)),
       text().slice(0, 400),
     );
     check(
-      '五套主题的质地名都写在卡片上',
-      ['岩石质地', '磨砂质地', '金属质地', '木质质地', '皮质质地'].every((n) => has(n)),
+      '每套材质主题都带一句说明',
+      ['防滑花纹钢板', '抹过的水泥墙', '近黑的大理石', '棕色牛皮的粒面', '浅色松木'].every((n) => has(n)),
       text().slice(0, 600),
     );
-    await clickAria('主题 晨雾');
+    await clickAria('主题 铁板');
     eq(
       '点一下就换了主题',
       dom.window.document.documentElement.dataset['theme'],
-      'mist',
+      'steel',
     );
     eq(
       '偏好写进了 localStorage',
       dom.window.localStorage.getItem('bbnote.theme'),
-      'mist',
+      'steel',
     );
     await clickAria('返回');
-    check('回到设置页显示新主题', has('当前：晨雾'), text().slice(0, 300));
+    check('回到设置页显示新主题', has('当前：铁板'), text().slice(0, 300));
 
     // 复原：后面的步骤按默认主题跑
     await click('主题');

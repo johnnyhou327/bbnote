@@ -10,5 +10,9 @@ dev-dist/
 # 不是应用资源，没有理由进仓库
 resources/
 
+# 背景质地的候选素材（19MB 原图 + 灰度图）。只是拿来挑的，挑完处理成
+# App 里用的资源，这些中间文件不进仓库
+texture-proposals/
+
 .DS_Store
 *.local
