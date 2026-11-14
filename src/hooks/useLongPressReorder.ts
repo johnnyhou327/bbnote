@@ -27,7 +27,6 @@ interface DragState {
   id: ID;
   startIndex: number;
   targetIndex: number;
-  offsetY: number;
   /** 被拖那一行的高度。其余行的让位距离按它算 */
   height: number;
   /** 每行中心点的 clientY。目标位置靠它判断 */
@@ -88,6 +87,8 @@ export function useLongPressReorder({
   const timerRef = useRef<number | null>(null);
   const dragStartYRef = useRef(0);
   const startCenterRef = useRef(0);
+  /** 被拖起来的那一个节点。位移直接写它的 style，不走 React */
+  const dragNodeRef = useRef<HTMLElement | null>(null);
   const suppressTapUntilRef = useRef(0);
   const commitRef = useRef(onCommit);
   commitRef.current = onCommit;
@@ -124,6 +125,19 @@ export function useLongPressReorder({
     }
   }, []);
 
+  /**
+   * 被拖那一行的位移，直接写 DOM。
+   *
+   * 走 React 的话每一帧 touchmove 都要重渲染整个身体页（图表、人体图都在
+   * 这一页），行是连续跟手的，重渲染一多就掉帧落后；而空位是按格跳的，
+   * 看上去就成了「空位跑得比行快」。这一行的 transform 也不放进 style 属性
+   * —— 那样每次重渲染都会被 React 覆盖回上一次的值，行会原地打滑
+   */
+  const moveDragNode = useCallback((offsetY: number) => {
+    const node = dragNodeRef.current;
+    if (node) node.style.transform = `translateY(${offsetY}px) scale(1.01)`;
+  }, []);
+
   /** 按下之后可能成为一次拖动。真正生效要等计时器到点 */
   const arm = useCallback(
     (e: { id: ID; startX: number; startY: number; touchId: number | null; pointerType: 'touch' | 'mouse' }) => {
@@ -138,21 +152,20 @@ export function useLongPressReorder({
         const index = nodes.findIndex((n) => n.dataset.reorderId === armed.id);
         if (index < 0) return;
         const rects = nodes.map((n) => n.getBoundingClientRect());
-        const heights = rects.map((r) => r.height);
-        const centers = rects.map((r, i) => (r.top + heights[i]!) / 2);
-        const startCenter = centers[index]!;
+        const centers = rects.map((r) => r.top + r.height / 2);
         const next: DragState = {
           id: armed.id,
           startIndex: index,
           targetIndex: index,
-          offsetY: 0,
-          height: heights[index]!,
+          height: rects[index]!.height,
           centers,
         };
         dragStartYRef.current = armed.startY;
-        startCenterRef.current = startCenter;
+        startCenterRef.current = centers[index]!;
         dragRef.current = next;
+        dragNodeRef.current = nodes[index] ?? null;
         setDrag(next);
+        moveDragNode(0);
         // 尽力给一次轻震动。iOS WebView 没有 vibrate，调用与否都不影响排序
         try {
           navigator.vibrate?.(10);
@@ -161,33 +174,49 @@ export function useLongPressReorder({
         }
       }, LONG_PRESS_MS);
     },
-    [clearTimer, container],
+    [clearTimer, container, moveDragNode],
   );
 
-  const updateDrag = useCallback((clientY: number) => {
-    const current = dragRef.current;
-    if (!current) return;
-    const centers = current.centers;
-    const first = centers[0] ?? startCenterRef.current;
-    const last = centers[centers.length - 1] ?? first;
-    // 手指不能把行拖出列表范围 —— 拖出之后松手，行会落在列表外的地方，
-    // 用户既看不见它，也不知道它排到哪去了
-    const offsetY = Math.max(
-      first - startCenterRef.current,
-      Math.min(last - startCenterRef.current, clientY - dragStartYRef.current),
-    );
-    const center = startCenterRef.current + offsetY;
-    let targetIndex = 0;
-    for (let i = 0; i < centers.length; i += 1) {
-      // 用 >= 而不是 >：拖到列表最底下时 center 被夹在最后一行的中心上，
-      // 严格大永远成立不了，最后一行就永远排不到目标位置
-      if (center >= centers[i]!) targetIndex = i;
-    }
-    if (offsetY === current.offsetY && targetIndex === current.targetIndex) return;
-    const next = { ...current, offsetY, targetIndex };
-    dragRef.current = next;
-    setDrag(next);
-  }, []);
+  const updateDrag = useCallback(
+    (clientY: number) => {
+      const current = dragRef.current;
+      if (!current) return;
+      const centers = current.centers;
+      const startCenter = startCenterRef.current;
+      const first = centers[0] ?? startCenter;
+      const last = centers[centers.length - 1] ?? first;
+      // 手指不能把行拖出列表范围 —— 拖出之后松手，行会落在列表外的地方，
+      // 用户既看不见它，也不知道它排到哪去了
+      const offsetY = Math.max(
+        first - startCenter,
+        Math.min(last - startCenter, clientY - dragStartYRef.current),
+      );
+      moveDragNode(offsetY);
+
+      // 空位落在**离手指最近**的那一格。
+      //
+      // 以前取的是「中心点已经越过的那一格」：往下拖没问题，往上拖时按下第一帧
+      // 就已经「不在」自己那一格之上了，手指才动 1px 空位就跳上去一整行，
+      // 之后每越过一格再跳一行，始终领先手指最多一整行 —— 看上去就是空位跑得
+      // 比行快、甚至跑到视野外去。按最近格算，空位和行最多差半行，而且永远
+      // 在手指过半时才换格。
+      const center = startCenter + offsetY;
+      let targetIndex = 0;
+      let nearest = Math.abs(center - (centers[0] ?? center));
+      for (let i = 1; i < centers.length; i += 1) {
+        const d = Math.abs(center - centers[i]!);
+        if (d < nearest) {
+          nearest = d;
+          targetIndex = i;
+        }
+      }
+      if (targetIndex === current.targetIndex) return;
+      const next = { ...current, targetIndex };
+      dragRef.current = next;
+      setDrag(next);
+    },
+    [moveDragNode],
+  );
 
   const finish = useCallback(() => {
     const current = dragRef.current;
@@ -195,6 +224,9 @@ export function useLongPressReorder({
     clearTimer();
     armedRef.current = null;
     dragRef.current = null;
+    // 提起时的那套样式由 React 收回，跟着手指的位移得这里自己撤掉
+    if (dragNodeRef.current) dragNodeRef.current.style.transform = '';
+    dragNodeRef.current = null;
     setDrag(null);
     // 长按过就一定吞掉随后的 click：哪怕没挪位置，用户也不是想打开详情页
     suppressTapUntilRef.current = Date.now() + TAP_SUPPRESS_MS;
@@ -336,6 +368,8 @@ export function useLongPressReorder({
       window.removeEventListener('pointercancel', onPointerUp);
       clearTimer();
       armedRef.current = null;
+      if (dragNodeRef.current) dragNodeRef.current.style.transform = '';
+      dragNodeRef.current = null;
       if (dragRef.current) {
         dragRef.current = null;
         setDrag(null);
@@ -352,8 +386,9 @@ export function useLongPressReorder({
     (id: ID, index: number): CSSProperties | undefined => {
       if (!drag) return undefined;
       if (id === drag.id) {
+        // transform 故意不在这里：跟手位移由 moveDragNode 直接写 DOM，
+        // 放进 style 属性会在每次重渲染（空位换格）时被覆盖回旧值
         return {
-          transform: `translateY(${drag.offsetY}px) scale(1.01)`,
           position: 'relative',
           zIndex: 3,
           background: 'var(--surface-2)',

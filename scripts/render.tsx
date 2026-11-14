@@ -1256,29 +1256,91 @@ async function main() {
       reorderRows[0]!.dispatchEvent(touchEvent('touchend', 400, []));
       await act(async () => {});
       await settle();
+
+      const expectedOrder = [orderedBefore[1], orderedBefore[2], orderedBefore[0]];
+      const orderLanded = await waitForAsync(async () => {
+        const list = (await listMeasureTypes()).filter((t) => orderedBefore.includes(t.id));
+        return list.map((t) => t.id).join(',') === expectedOrder.join(',');
+      });
+      check(
+        '松手后新顺序落库',
+        orderLanded,
+        `期望 ${expectedOrder.join(',')}，库里 ${(await listMeasureTypes())
+          .filter((t) => orderedBefore.includes(t.id))
+          .map((t) => t.id)
+          .join(',')}`,
+      );
+      const domOrder = [
+        ...rootEl.querySelectorAll<HTMLElement>('.reorderable [data-reorder-id]'),
+      ].map((n) => n.dataset.reorderId ?? '');
+      eq('界面跟着换了顺序', domOrder.join(','), expectedOrder.join(','));
+
+      // 还原顺序，后面的用例仍按原来的顺序看
+      await setMeasureTypeOrder(fullOrderBefore);
+      await settle();
+
+      // ── 往上拖：空位不能提前一整格 ──
+      // 以前取的是「中心点已经越过的那一格」，往上拖时第一帧就越过了自己那一格，
+      // 手指才动 10px 空位就跳上去一行，越拖越领先 —— 真机上看着就是空位跑得
+      // 比行快。现在按「离手指最近的一格」算，过半才换位。
+      const upStart = 200 + 1 * 56 + 28; // 第二行的中心
+      const keySecond = { identifier: 12, clientX: 40, clientY: upStart };
+      reorderRows[1]!.dispatchEvent(touchEvent('touchstart', upStart, [keySecond]));
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 500));
+      });
+      check(
+        '按住第二行也能提起来',
+        reorderRows[1]!.style.transform.includes('translateY'),
+        `实际样式：${reorderRows[1]!.getAttribute('style') ?? '(空)'}`,
+      );
+      reorderRows[1]!.dispatchEvent(
+        touchEvent('touchmove', upStart - 10, [
+          { identifier: 12, clientX: 40, clientY: upStart - 10 },
+        ]),
+      );
+      await act(async () => {});
+      check(
+        '往上挪 10px 时上一行不让位',
+        !reorderRows[0]!.style.transform.includes('translateY'),
+        `实际样式：${reorderRows[0]!.getAttribute('style') ?? '(空)'}`,
+      );
+      check(
+        '被拖那一行 1:1 跟手',
+        reorderRows[1]!.style.transform.includes('translateY(-10'),
+        `实际样式：${reorderRows[1]!.getAttribute('style') ?? '(空)'}`,
+      );
+      // 228 与 284 的中点是 256，过了中线才换格
+      reorderRows[1]!.dispatchEvent(
+        touchEvent('touchmove', 240, [{ identifier: 12, clientX: 40, clientY: 240 }]),
+      );
+      await act(async () => {});
+      check(
+        '越过中线后上一行才让位',
+        reorderRows[0]!.style.transform.includes('translateY('),
+        `实际样式：${reorderRows[0]!.getAttribute('style') ?? '(空)'}`,
+      );
+      reorderRows[1]!.dispatchEvent(touchEvent('touchend', 240, []));
+      await act(async () => {});
+      await settle();
+      const upExpected = [orderedBefore[1], orderedBefore[0], orderedBefore[2]];
+      const upLanded = await waitForAsync(async () => {
+        const list = (await listMeasureTypes()).filter((t) => orderedBefore.includes(t.id));
+        return list.map((t) => t.id).join(',') === upExpected.join(',');
+      });
+      check(
+        '往上拖也落库',
+        upLanded,
+        `期望 ${upExpected.join(',')}，库里 ${(await listMeasureTypes())
+          .filter((t) => orderedBefore.includes(t.id))
+          .map((t) => t.id)
+          .join(',')}`,
+      );
+      await setMeasureTypeOrder(fullOrderBefore);
+      await settle();
     } finally {
       dom.window.Element.prototype.getBoundingClientRect = originalRect;
     }
-    const expectedOrder = [orderedBefore[1], orderedBefore[2], orderedBefore[0]];
-    const orderLanded = await waitForAsync(async () => {
-      const list = (await listMeasureTypes()).filter((t) => orderedBefore.includes(t.id));
-      return list.map((t) => t.id).join(',') === expectedOrder.join(',');
-    });
-    check(
-      '松手后新顺序落库',
-      orderLanded,
-      `期望 ${expectedOrder.join(',')}，库里 ${(await listMeasureTypes())
-        .filter((t) => orderedBefore.includes(t.id))
-        .map((t) => t.id)
-        .join(',')}`,
-    );
-    const domOrder = [
-      ...rootEl.querySelectorAll<HTMLElement>('.reorderable [data-reorder-id]'),
-    ].map((n) => n.dataset.reorderId ?? '');
-    eq('界面跟着换了顺序', domOrder.join(','), expectedOrder.join(','));
-    // 还原顺序，后面的用例仍按原来的顺序看
-    await setMeasureTypeOrder(fullOrderBefore);
-    await settle();
     const bodyRow = [...rootEl.querySelectorAll('.row')].find((r) =>
       r.textContent?.includes('历史最大握力'),
     );
