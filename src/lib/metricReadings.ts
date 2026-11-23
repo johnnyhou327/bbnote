@@ -1,0 +1,77 @@
+import type { BodyMetric, Goal, SetEntry } from '../db/types';
+import { estimate1RM, weeklyBuckets } from './calc';
+import { recentWeekStarts, toDateStr } from './date';
+
+export interface MetricReading {
+  current: number | null;
+  history: { date: string; value: number }[];
+}
+
+/**
+ * 把目标换算成「当前值 + 历史序列」。
+ *
+ * 所有指标都收敛到这一个函数：目标页的目标卡片、进步页的「目标完成情况」、
+ * 回顾页的统计、AI 摘要里提到目标进度，都必须从这里取数。各算各的迟早会出现
+ * 「卡片写着已达成、摘要里写着还差 5kg」—— 这个仓库已经修过一次同类问题
+ * （见 calc.ts 的 goalAchieved）。
+ *
+ * 写成纯函数而不是 hook：repo 里标记目标达成（`markGoalAchievements`）要在
+ * 没有 React 的地方算同一份读数。两边各写一遍，就是上面那种事故的入口。
+ */
+export function buildMetricReader(
+  metrics: BodyMetric[],
+  sets: SetEntry[],
+): (goal: Goal) => MetricReading {
+  const weightHistory = metrics
+    .filter((m) => typeof m.weightKg === 'number' && (m.weightKg ?? 0) > 0)
+    .map((m) => ({ date: m.date, value: m.weightKg as number }));
+
+  const fatHistory = metrics
+    .filter((m) => typeof m.bodyFatPct === 'number' && (m.bodyFatPct ?? 0) > 0)
+    .map((m) => ({ date: m.date, value: m.bodyFatPct as number }));
+
+  const setsByExercise = new Map<string, SetEntry[]>();
+  for (const s of sets) {
+    const arr = setsByExercise.get(s.exerciseId) ?? [];
+    arr.push(s);
+    setsByExercise.set(s.exerciseId, arr);
+  }
+
+  return (goal: Goal): MetricReading => {
+    switch (goal.metric) {
+      case 'weight':
+        return { current: weightHistory.at(-1)?.value ?? null, history: weightHistory };
+      case 'body_fat':
+        return { current: fatHistory.at(-1)?.value ?? null, history: fatHistory };
+      case 'exercise_max_weight':
+      case 'exercise_1rm': {
+        const list = goal.exerciseId ? (setsByExercise.get(goal.exerciseId) ?? []) : [];
+        const sorted = [...list].sort((a, b) => a.completedAt - b.completedAt);
+        const history: { date: string; value: number }[] = [];
+        let best = 0;
+        for (const s of sorted) {
+          if (s.isWarmup || s.weightKg <= 0) continue;
+          const v =
+            goal.metric === 'exercise_max_weight'
+              ? s.weightKg
+              : (estimate1RM(s.weightKg, s.reps) ?? 0);
+          if (v > best) {
+            best = v;
+            // 只记录刷新的点，序列天然单调，一眼能看出进步节奏
+            history.push({ date: toDateStr(new Date(s.completedAt)), value: v });
+          }
+        }
+        return { current: best > 0 ? best : null, history };
+      }
+      case 'weekly_volume': {
+        const weeks = recentWeekStarts(12);
+        const buckets = weeklyBuckets(sets, weeks);
+        const history = buckets.map((b) => ({
+          date: toDateStr(b.weekStart),
+          value: Math.round(b.volume),
+        }));
+        return { current: history.at(-1)?.value ?? null, history };
+      }
+    }
+  };
+}

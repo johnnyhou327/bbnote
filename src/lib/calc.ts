@@ -1,6 +1,7 @@
 import {
   MUSCLE_GROUPS,
   type BodyMetric,
+  type DateStr,
   type Exercise,
   type Goal,
   type ID,
@@ -713,7 +714,13 @@ export interface GoalProgress {
   ratio: number;
   /** 距离目标还差多少，已达成则为 0 */
   remaining: number;
+  /**
+   * 是否已达成。**只看当前值**；要「达成后不再变回进行中」的锁存语义，
+   * 用 `lib/goalLifecycle.ts` 的 `goalProgressWithLatch`
+   */
   achieved: boolean;
+  /** 达成那天。只有锁存版会填，这里恒为 null */
+  achievedDate: DateStr | null;
   /** 按当前速率预计达成日期，无法估算时为 null */
   projectedDate: Date | null;
 }
@@ -763,7 +770,7 @@ export function goalProgress(goal: Goal, current: number | null, history?: { dat
     }
   }
 
-  return { current, ratio, remaining, achieved, projectedDate };
+  return { current, ratio, remaining, achieved, achievedDate: null, projectedDate };
 }
 
 /** 今天的训练是否已完成 —— 首页打卡用 */

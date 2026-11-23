@@ -24,8 +24,10 @@ export type Route =
   | { name: 'exercise-detail'; exerciseId: ID }
   | { name: 'measure-types' }
   | { name: 'measure-detail'; typeId: ID }
-  // 目标趋势详情。从「进步 › 目标完成情况」点进来，展示目标期内的指标走势
+  // 目标详情 / 回顾。目标页的卡片和成就档案都指到这里
   | { name: 'goal-detail'; goalId: ID }
+  // 成就档案全量：统计 + 已达成/已放弃筛选
+  | { name: 'achievements' }
   // AI 助手的两个压栈界面。会话列表就是 tab: 'ai' 这个标签根，不另立一条路由 ——
   // 同一个界面有两条到达路径，迟早会在某一条上忘记处理返回逻辑。
   // 真正的聊天压在标签根上面，于是它不属于 tabs，Shell 不渲染标签栏，

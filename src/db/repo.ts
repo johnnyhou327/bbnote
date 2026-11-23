@@ -5,6 +5,7 @@ import {
   bmi,
   bySetOrder,
   computeRecord,
+  goalAchieved,
   muscleIntensity,
   muscleLoadWindow,
   muscleWeightsOf,
@@ -23,6 +24,7 @@ import {
 import {
   addDays,
   ageOn,
+  daysBetween,
   fromDateStr,
   recentDayRange,
   recentWeekStarts,
@@ -30,6 +32,17 @@ import {
   toDateStr,
   todayStr,
 } from '../lib/date';
+import {
+  abandonPatch,
+  archivePatch,
+  expirySnoozePatch,
+  extendPatch,
+  goalAchievedDate,
+  goalAchievedLatched,
+  toDateStrOfMillis,
+  valueOnDate,
+} from '../lib/goalLifecycle';
+import { buildMetricReader } from '../lib/metricReadings';
 import { normalizeBaseUrl } from '../lib/llm';
 import { APP_VERSION } from '../lib/version';
 import {
@@ -49,6 +62,7 @@ import {
   type DerivedAgg,
   type Exercise,
   type Goal,
+  type GoalStatus,
   type ID,
   type LLMProtocol,
   type Measure,
@@ -1197,6 +1211,211 @@ export async function deleteGoal(id: ID): Promise<void> {
   await db.goals.update(id, { deletedAt: t, updatedAt: t });
 }
 
+/**
+ * 把「数据已经越线但还没记下来」的目标补上达标日，返回这次**新**标记的目标。
+ *
+ * 达成是锁存的（见 `lib/goalLifecycle.ts`）：写完这次以后，目标不会因为
+ * 第二天体重回弹而变回进行中。调用方在每次可能改变指标值的写入之后调它
+ * —— 体重、体脂、训练组、AI 补录、导入备份 —— 否则「达成那一刻」的
+ * 提示和回顾页的达标日都无从谈起。
+ *
+ * 只碰进行中的目标；已达成/已放弃的不动。已经标记过的也不重复写。
+ */
+export async function markGoalAchievements(): Promise<Goal[]> {
+  const [goals, metrics, allSets] = await Promise.all([
+    listGoals(),
+    listBodyMetrics(),
+    db.sets.toArray(),
+  ]);
+  const pending = goals.filter((g) => !g.achievedAt);
+  if (pending.length === 0) return [];
+
+  const read = buildMetricReader(metrics, allSets.filter((s) => !s.deletedAt));
+  const t = now();
+  const newly: Goal[] = [];
+  for (const g of pending) {
+    const r = read(g);
+    const achievedAt = goalAchievedDate(g, r.current, r.history);
+    if (!achievedAt) continue;
+    const achievedValue = valueOnDate(g, r.history, achievedAt);
+    await db.goals.update(g.id, { achievedAt, achievedValue, updatedAt: t });
+    newly.push({ ...g, achievedAt, achievedValue, updatedAt: t });
+  }
+  return newly;
+}
+
+/** 收进成就。只有在数据里确实达标过的目标才会被归档，不会凭空造一个达标日 */
+export async function archiveGoal(id: ID): Promise<void> {
+  const goal = await getGoal(id);
+  if (!goal) return;
+  if (goal.status !== 'active') return;
+  const [metrics, allSets] = await Promise.all([listBodyMetrics(), db.sets.toArray()]);
+  const read = buildMetricReader(metrics, allSets.filter((s) => !s.deletedAt));
+  const r = read(goal);
+  if (!goalAchievedLatched(goal, r.current, r.history)) return;
+  await updateGoal(id, archivePatch(goal, r.current, r.history, now()));
+}
+
+/** 结束（放弃）一个目标。以前达成过的话，达标日保留 —— 那是发生过的事实 */
+export async function abandonGoal(id: ID): Promise<void> {
+  const goal = await getGoal(id);
+  if (!goal) return;
+  if (goal.status !== 'active') return;
+  await updateGoal(id, abandonPatch(goal, now()));
+}
+
+/**
+ * 直接改状态（AI 工具用）。和 UI 的 archiveGoal/abandonGoal 区别：
+ * AI 可能把一个数据还没越线的目标手动标成达成 —— 用户口头说了「这个我算完成了」。
+ * 那种情况下依然要有一个达标日，取今天：那一天就是「他说完成的那天」。
+ *
+ * 改回进行中时保留 achievedAt —— 锁存不会因为重新打开就失效。
+ */
+export async function setGoalStatus(id: ID, status: GoalStatus): Promise<void> {
+  const goal = await getGoal(id);
+  if (!goal || goal.status === status) return;
+  if (status === 'abandoned') {
+    await updateGoal(id, abandonPatch(goal, now()));
+    return;
+  }
+  if (status === 'achieved') {
+    const [metrics, allSets] = await Promise.all([listBodyMetrics(), db.sets.toArray()]);
+    const read = buildMetricReader(metrics, allSets.filter((s) => !s.deletedAt));
+    const r = read(goal);
+    const patch = archivePatch(goal, r.current, r.history, now());
+    await updateGoal(id, {
+      ...patch,
+      achievedAt: patch.achievedAt ?? todayStr(),
+      achievedValue: patch.achievedValue,
+    });
+    return;
+  }
+  await updateGoal(id, { status: 'active', closedAt: null });
+}
+
+/** 到期未达标时用户选「先放着」：安静一段时间，不归档也不催 */
+export async function snoozeGoalExpiry(id: ID): Promise<void> {
+  await updateGoal(id, expirySnoozePatch());
+}
+
+/** 到期未达标时用户选「延期」：改截止日，重新开始倒计时 */
+export async function extendGoal(id: ID, targetDate: DateStr): Promise<void> {
+  await updateGoal(id, extendPatch(targetDate));
+}
+
+/**
+ * 写回顾备注。每次写都往 `reviewHistory` 里追加一条，旧的永远留着 ——
+ * 用户要求能查到「谁在什么时候把这段改成了什么」，覆盖式保存会把线索抹掉。
+ * 内容没变就不写（否则点两下保存会多出两条一模一样的记录）。
+ */
+export async function setGoalReview(
+  id: ID,
+  text: string,
+  source: 'user' | 'ai' = 'user',
+): Promise<void> {
+  const goal = await getGoal(id);
+  if (!goal) return;
+  const clean = text.trim();
+  if (clean === (goal.review ?? '').trim()) return;
+  const t = now();
+  const history = [...(goal.reviewHistory ?? []), { at: t, text: clean, source }].slice(-100);
+  await updateGoal(id, { review: clean, reviewHistory: history });
+}
+
+/** 目标期内的训练与记录摘要。回顾页用，纯统计，不做评价 */
+export interface GoalPeriodStats {
+  from: DateStr;
+  to: DateStr;
+  /** 这段时间里至少有一组的训练次数 */
+  sessionCount: number;
+  /** 正式组的容量合计（kg） */
+  totalVolumeKg: number;
+  /** 目标绑动作时的该动作情况 */
+  exercise: {
+    name: string;
+    sessionCount: number;
+    /** 期内第一天 / 最后一天该动作的最重正式组 */
+    fromKg: number | null;
+    toKg: number | null;
+  } | null;
+  /** 体重/体脂类目标：这段窗口里记录了多少天、最长连续记录多少天 */
+  recordedDays: number | null;
+  longestStreak: number | null;
+}
+
+export async function getGoalPeriodStats(
+  goal: Goal,
+  endOverride?: DateStr,
+): Promise<GoalPeriodStats> {
+  const to =
+    endOverride ??
+    goal.achievedAt ??
+    (goal.closedAt ? toDateStrOfMillis(goal.closedAt) : todayStr());
+  const fromMs = fromDateStr(goal.startDate).getTime();
+  const toMs = addDays(fromDateStr(to), 1).getTime();
+  const sets = await getSetsInRange(fromMs, toMs);
+  const sessionIds = new Set(sets.map((s) => s.sessionId));
+  const totalVolumeKg = workingSets(sets).reduce(
+    (sum, s) => sum + s.weightKg * s.reps,
+    0,
+  );
+
+  let exercise: GoalPeriodStats['exercise'] = null;
+  if (goal.exerciseId) {
+    const exSets = sets
+      .filter((s) => s.exerciseId === goal.exerciseId && !s.isWarmup && s.weightKg > 0)
+      .sort(bySetOrder);
+    if (exSets.length > 0) {
+      const bySession = new Map<ID, SetEntry[]>();
+      for (const s of exSets) {
+        const arr = bySession.get(s.sessionId) ?? [];
+        arr.push(s);
+        bySession.set(s.sessionId, arr);
+      }
+      const sessions = [...bySession.values()];
+      const bestOf = (list: SetEntry[]) => Math.max(...list.map((s) => s.weightKg));
+      const ex = await db.exercises.get(goal.exerciseId);
+      exercise = {
+        name: ex?.name ?? '已删除的动作',
+        sessionCount: sessions.length,
+        fromKg: sessions.length > 0 ? bestOf(sessions[0]!) : null,
+        toKg: sessions.length > 0 ? bestOf(sessions[sessions.length - 1]!) : null,
+      };
+    }
+  }
+
+  let recordedDays: number | null = null;
+  let longestStreak: number | null = null;
+  if (goal.metric === 'weight' || goal.metric === 'body_fat') {
+    const key = goal.metric === 'weight' ? 'weightKg' : 'bodyFatPct';
+    const dates = [
+      ...new Set(
+        (await listBodyMetrics())
+          .filter((m) => m.date >= goal.startDate && m.date <= to && (m[key] ?? 0) > 0)
+          .map((m) => m.date),
+      ),
+    ].sort();
+    recordedDays = dates.length;
+    let streak = 0;
+    let best = 0;
+    for (let i = 0; i < dates.length; i += 1) {
+      streak = i > 0 && daysBetween(dates[i - 1]!, dates[i]!) === 1 ? streak + 1 : 1;
+      if (streak > best) best = streak;
+    }
+    longestStreak = best;
+  }
+
+  return {
+    from: goal.startDate,
+    to,
+    sessionCount: sessionIds.size,
+    totalVolumeKg,
+    exercise,
+    recordedDays,
+    longestStreak,
+  };
+}
+
 // ─────────────────────────────────────────────────────────
 // 派生查询（供 PR 计算与图表使用）
 // ─────────────────────────────────────────────────────────
@@ -1892,8 +2111,9 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
       listBodyMetrics(),
       listMeasureTypes(true),
       listMeasures(),
-      // 只取进行中的目标。已达成/已放弃的不该影响模型的建议
-      listGoals(),
+      // 全部目标，含已达成/已放弃：复盘时要用到它们，但摘要里会明确标出状态，
+      // 免得模型对着一个已经收进成就的目标继续催进度
+      listGoals(true),
     ]);
 
   const liveSets = sets.filter((s) => !s.deletedAt);
@@ -2153,14 +2373,26 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
     sessions: sessionLog,
     measures: measureLog,
     derivedMetrics,
-    goals: goals.map((g) => ({
-      title: g.title,
-      metric: g.metric,
-      current: goalCurrent(g),
-      target: g.targetValue,
-      targetDate: g.targetDate,
-      direction: g.direction,
-    })),
+    goals: goals.map((g) => {
+      const current = goalCurrent(g);
+      return {
+        title: g.title,
+        metric: g.metric,
+        current,
+        target: g.targetValue,
+        targetDate: g.targetDate,
+        startDate: g.startDate,
+        direction: g.direction,
+        status: g.status,
+        achievedAt: g.achievedAt ?? null,
+        // 锁存：达标过就是达标过，之后回弹不改这个判断
+        achieved:
+          g.achievedAt != null ||
+          (current !== null && goalAchieved(g.direction, g.targetValue, current)),
+        closedAt: g.closedAt ?? null,
+        review: g.review ?? null,
+      };
+    }),
     totalSessions: completed.length,
   };
 }
@@ -2302,5 +2534,8 @@ export async function importBackup(backup: BackupFile): Promise<ImportResult> {
   );
 
   await updateSettings({ lastBackupAt: now() });
+  // 导入进来的历史可能已经让某些目标越线。不弹横幅（那不是「刚刚达成」），
+  // 但要把达标日补上，否则回顾页写不出「哪天做到的」
+  await markGoalAchievements();
   return { ok: true, counts };
 }

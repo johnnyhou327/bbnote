@@ -1,6 +1,10 @@
+import { useEffect } from 'react';
+import { markGoalAchievements } from './db/repo';
+import { AchievementBanner } from './components/AchievementBanner';
 import { TabBar } from './components/TabBar';
 import { assertNever } from './lib/assert';
 import { NavProvider, useNav } from './nav';
+import { AchievementsScreen } from './screens/AchievementsScreen';
 import { AIChatScreen, AIThreadsScreen } from './screens/AIScreen';
 import { AIProvidersScreen } from './screens/AIProvidersScreen';
 import { AvatarScreen } from './screens/AvatarScreen';
@@ -63,6 +67,8 @@ function CurrentScreen() {
       return <MeasureDetailScreen typeId={route.typeId} />;
     case 'goal-detail':
       return <GoalDetailScreen goalId={route.goalId} />;
+    case 'achievements':
+      return <AchievementsScreen />;
     case 'ai-chat':
       return <AIChatScreen threadId={route.threadId} />;
     case 'ai-providers':
@@ -79,11 +85,20 @@ function Shell() {
   // 训练记录页全屏独占：正在记录时误触底部标签切走，回来可能丢掉手上的节奏
   const showTabs = route.name === 'tabs';
 
+  // 启动时静默补一次达标日。不弹横幅 —— 横幅只属于「刚刚发生」的达成，
+  // 补记的是以前就满足条件、只是当时还没跑过标记的目标
+  useEffect(() => {
+    void markGoalAchievements();
+  }, []);
+
   return (
     <div className="app">
       <div className="screen-root">
         <CurrentScreen />
       </div>
+      {/* 横幅挂在所有页面之上：达成可能发生在记体重、记一组、AI 补录之后，
+          这些页面各不相同，横幅不能只装在其中一个里 */}
+      <AchievementBanner />
       {showTabs && route.name === 'tabs' && (
         <TabBar current={route.tab} onChange={switchTab} />
       )}

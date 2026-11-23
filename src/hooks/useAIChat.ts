@@ -6,7 +6,9 @@ import {
   getActiveProvider,
   getAIContextSnapshot,
   listAIMessages,
+  markGoalAchievements,
 } from '../db/repo';
+import { announceAchievements } from '../lib/achievementBanner';
 import type { AIMessage, AIMessageFinish, AIToolCallRecord, ID } from '../db/types';
 import {
   buildFirstUserMessage,
@@ -301,6 +303,9 @@ export function useAIChat(threadId: ID): AIChatState {
         try {
           const out = await intent.apply();
           setConfirm(null);
+          // AI 的写入（补录体重、改训练组）同样可能让目标越线。横幅只在这里
+          // 静默补记 —— 不往工具结果里塞，模型不该因为「用户达成了目标」而改变回答
+          announceAchievements(await markGoalAchievements());
           return {
             name: call.name,
             ok: out.ok !== false,

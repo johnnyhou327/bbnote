@@ -7,7 +7,8 @@ import { Empty, Header, Stat, StatRow } from '../components/ui';
 import { useBodyMetrics, useGoals, useTrackedRecords } from '../hooks/useData';
 import { useMetricReadings } from '../hooks/useMetricReadings';
 import { useNav } from '../nav';
-import { goalProgress, roundTo } from '../lib/calc';
+import { roundTo } from '../lib/calc';
+import { goalProgressWithLatch } from '../lib/goalLifecycle';
 import { goalMatchesFilter, type GoalListFilter } from '../lib/goalTrend';
 
 /**
@@ -72,7 +73,8 @@ export function ProgressScreen() {
     () =>
       (goals ?? []).map((goal) => {
         const reading = readMetric(goal);
-        return { goal, progress: goalProgress(goal, reading.current, reading.history) };
+        // 锁存版：已达成的目标不因为数据回弹而在这里变回「进行中」
+        return { goal, progress: goalProgressWithLatch(goal, reading.current, reading.history) };
       }),
     [goals, readMetric],
   );
@@ -80,7 +82,13 @@ export function ProgressScreen() {
   const shownGoals = useMemo(
     () =>
       goalRows.filter(({ goal, progress }) =>
-        goalMatchesFilter(goal.status, progress?.achieved ?? false, goalFilter),
+        // 中途放下的目标即使当初达标过，也不进「已达成」—— 成就档案里它也是
+        // 归在「已放弃」的，两处口径不能反着来
+        goalMatchesFilter(
+          goal.status,
+          (progress?.achieved ?? false) && goal.status !== 'abandoned',
+          goalFilter,
+        ),
       ),
     [goalRows, goalFilter],
   );
@@ -239,7 +247,7 @@ export function ProgressScreen() {
                           这个目标是数据到了，还是他自己手动标了 */}
                       {goal.status !== 'active' && (
                         <span className="badge" style={{ marginLeft: 6 }}>
-                          {goal.status === 'achieved' ? '已标记' : '已放弃'}
+                          {goal.status === 'achieved' ? '已归档' : '已放弃'}
                         </span>
                       )}
                       <span className="row__chevron">›</span>

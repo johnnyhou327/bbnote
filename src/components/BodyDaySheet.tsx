@@ -4,10 +4,12 @@ import {
   deleteBodyMetric,
   deleteMeasure,
   getBodyMetricByDate,
+  markGoalAchievements,
   updateSettings,
   upsertBodyMetric,
   upsertMeasure,
 } from '../db/repo';
+import { announceAchievements } from '../lib/achievementBanner';
 import { SINGLE_COMPONENT_KEY, componentValue } from '../db/types';
 import type { BodyMetric, DateStr, Measure, MeasureType, Sex } from '../db/types';
 import { ConfirmSheet, Sheet } from './ui';
@@ -201,6 +203,10 @@ function DayForm({
       if (nextHeight !== null && nextHeight !== settingsHeight) {
         await updateSettings({ heightCm: nextHeight });
       }
+
+      // 体重/体脂可能刚好把某个目标推过线。达标是锁存的：这里写的达标日
+      // 之后不会再被回弹的读数抹掉
+      announceAchievements(await markGoalAchievements());
       onClose();
     })();
   };

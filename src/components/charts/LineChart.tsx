@@ -30,6 +30,7 @@ export function LineChart({
   formatTooltip,
   emptyHint = '还没有数据',
   xDomain,
+  markers,
 }: {
   series: LineSeries[];
   height?: number;
@@ -37,6 +38,11 @@ export function LineChart({
   formatX: (x: number) => string;
   formatTooltip: (x: number) => string;
   emptyHint?: string;
+  /**
+   * 竖线标注，比如「达标日」。和目标值那条横虚线一样是参考线，
+   * 不能画成数据序列 —— 否则末端圆点、tooltip 会把它当成读数
+   */
+  markers?: { x: number; label?: string; color?: string }[];
   /**
    * 固定横轴范围。默认按数据首尾，适合「有多少画多少」的常年趋势图；
    * 目标的趋势图要的是「从开始日到截止日（或今天）」这一整段 —— 哪怕
@@ -182,6 +188,35 @@ export function LineChart({
             </text>
           </>
         )}
+
+        {(markers ?? []).map((m, i) => {
+          const x = sx(m.x);
+          if (x < PAD.left - 1 || x > PAD.left + plotW + 1) return null;
+          return (
+            <g key={`marker-${i}`}>
+              <line
+                x1={x}
+                x2={x}
+                y1={PAD.top}
+                y2={PAD.top + plotH}
+                stroke={m.color ?? CHART.inkMuted}
+                strokeWidth={1.5}
+                strokeDasharray="3 4"
+              />
+              {m.label && (
+                <text
+                  x={Math.min(Math.max(x, PAD.left + 2), PAD.left + plotW - 2)}
+                  y={PAD.top + 10}
+                  textAnchor={x < PAD.left + plotW / 2 ? 'start' : 'end'}
+                  fill={m.color ?? CHART.inkMuted}
+                  fontSize={11}
+                >
+                  {m.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
 
         {series.map((s) => {
           if (s.points.length === 0) return null;

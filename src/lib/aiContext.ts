@@ -1,4 +1,13 @@
-import type { AIMessage, DateStr, DerivedAgg, GoalMetric, MuscleGroup, Sex } from '../db/types';
+import type {
+  AIMessage,
+  DateStr,
+  DerivedAgg,
+  GoalMetric,
+  GoalStatus,
+  Millis,
+  MuscleGroup,
+  Sex,
+} from '../db/types';
 import {
   DERIVED_AGG_LABEL,
   GOAL_METRIC_LABEL,
@@ -126,7 +135,16 @@ export interface AIContextSnapshot {
     current: number | null;
     target: number;
     targetDate: DateStr;
+    startDate: DateStr;
     direction: 'increase' | 'decrease';
+    /** 库里的状态。达成后收进成就 = achieved；放弃 = abandoned */
+    status: GoalStatus;
+    /** 锁存过的达成（含「数据已达标、还没收进成就」） */
+    achieved: boolean;
+    achievedAt: DateStr | null;
+    closedAt: Millis | null;
+    /** 用户写的回顾备注（最新一版） */
+    review: string | null;
   }[];
   /** 库里累计完成的训练次数。「更早的还有 N 次未列出」要用 */
   totalSessions: number;
@@ -167,6 +185,9 @@ export function buildSystemPrompt(): string {
     '14. 数据里的「皮褶体脂」是用体脂钳三处皮褶（毫米）按 Jackson-Pollock 三处法 + Siri 公式现算的**估算值**，不是手输或体脂秤的正式体脂率。引用时必须说明这是估算、来源是什么，并且和手输的体脂率分开说；两者差 3–5 个百分点是正常的，不要拿其中一个去否定另一个。用户资料里没填性别或生日时算不出来，如实说缺资料，不要猜年龄。',
     '15. 「自动计算的指标」（例如「最大握力」= 来源指标的全历史最大值）是每次打开都按来源的全部历史**现算**的当前值，不是某一天手测的一条记录。引用时要说清算法和来源（「按当日握力的全部历史取最大」），不要说成「9 月 2 日测出 55kg」；这类指标也不能手动记录，要记原始读数就去记它的来源指标。',
     '16. 用户想建一个「从历史里自动取最大值/最小值/最新一次/平均/累计」的指标时，用 `create_derived_metric`（算法只有 max、min、latest、mean、sum 这五种，不支持写公式），**不要**用 `create_measure_type` 建一个空指标再让用户手填。也不要基于另一个自动计算的指标再建一个（v1 不支持嵌套）。',
+    '17. 目标有四种状态：进行中、已达标（数据到了、用户还没收进成就）、已达成（已归档）、已放弃。**达成是锁存的**：一个目标达标过就不会因为之后的体重/成绩回弹变回进行中，所以你看到「已达成、当前值又低于目标」是正常的，不要提示用户「目标又没达成了」。已达成/已放弃的目标只用于复盘，不要催进度，也不要把它们当成正在进行的计划。',
+    '18. 用户要复盘一个已结束的目标时，把目标本身（指标、起点、目标值、实际用了多少天、提前还是超期）、他的回顾备注、以及同期训练一起看：先引用数据，再说观察，最后给一两条下次可以试的做法。不要给分数，也不要说「你本可以」这种事后诸葛亮的话。',
+    '19. 回顾备注是用户自己写的一段文字，有多次修改记录。**想改它之前先把当前内容念给他听**，改完的版本要一字不差地和他说清楚（`set_goal_review` 的确认卡上就是这么写的），不要概括成「我帮你润色了一下」。',
   ].join('\n');
 }
 
@@ -206,6 +227,15 @@ function group(n: number): string {
 /** '2026-09-20' → '09-20'。上下文里全是同年日期，年份是噪声 */
 function md(date: DateStr): string {
   return date.length >= 10 ? date.slice(5) : date;
+}
+
+/**
+ * 压成一行并截断。回顾备注是用户写的自由文本，可能带换行 ——
+ * 原样塞进摘要会把列表结构撑乱，模型也会把换行读成新的条目
+ */
+function oneLine(s: string, max: number): string {
+  const flat = s.replace(/\s+/g, ' ').trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 }
 
 /** 被截断的小节要说明截掉了多少，否则模型会以为自己看到了全部 */
@@ -407,15 +437,26 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
       const unit = GOAL_METRIC_UNIT[g.metric];
       const cur = g.current === null ? '当前值未知' : `当前 ${r1(g.current)}${unit}`;
       // 达标了就不能再说「还差」。目标卡上写着「✓ 已达成」，摘要里却写着还差 5kg
-      // 的话，模型会照着后面这句回答，用户看到的是两个界面各说各的
+      // 的话，模型会照着后面这句回答，用户看到的是两个界面各说各的。
+      // 锁存的达成优先：达标后回弹也不再算「还差」
+      const stateLabel =
+        g.status === 'abandoned'
+          ? '已放弃'
+          : g.achieved
+            ? g.status === 'achieved'
+              ? '已达成'
+              : '已达标（待归档）'
+            : '进行中';
       const gap =
-        g.current === null
+        g.achieved || g.status !== 'active' || g.current === null
           ? ''
           : goalAchieved(g.direction, g.target, g.current)
             ? '，已达成'
             : `，还差 ${r1(Math.abs(g.target - g.current))}${unit}`;
+      const achievedAt = g.achievedAt ? `，${md(g.achievedAt)} 达标` : '';
+      const review = g.review ? `；回顾备注：${oneLine(g.review, 120)}` : '';
       out.push(
-        `${g.title}（${GOAL_METRIC_LABEL[g.metric]}，${g.direction === 'increase' ? '往上' : '往下'}）：${cur} → ${g.target}${unit}${gap}，截止 ${g.targetDate}`,
+        `${g.title}（${stateLabel}，${GOAL_METRIC_LABEL[g.metric]}，${g.direction === 'increase' ? '往上' : '往下'}）：${cur} → ${g.target}${unit}${gap}，开始 ${g.startDate}，截止 ${g.targetDate}${achievedAt}${review}`,
       );
     }
   }

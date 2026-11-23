@@ -7,10 +7,12 @@ import {
   deleteSet,
   discardSession,
   finishSession,
+  markGoalAchievements,
   removeWorkoutExercise,
   updateSession,
   updateSet,
 } from '../db/repo';
+import { announceAchievements } from '../lib/achievementBanner';
 import type { Exercise, ID, SetEntry, WorkoutExercise } from '../db/types';
 import { Header, Sheet, ConfirmSheet, Empty } from '../components/ui';
 import { ExercisePicker } from '../components/ExercisePicker';
@@ -246,6 +248,8 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
 
     setNewSetId(created.id);
     checkPR(created, we.exerciseId);
+    // 训练目标（最大重量 / 1RM / 周容量）可能被这一组推过线
+    announceAchievements(await markGoalAchievements());
 
     const secs = settings?.defaultRestSec ?? 90;
     if (secs > 0) setRestEndsAt(Date.now() + secs * 1000);
@@ -255,6 +259,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
     const parsed = parseDraft(draft);
     await updateSet(set.id, parsed);
     checkPR({ ...set, ...parsed }, we.exerciseId);
+    announceAchievements(await markGoalAchievements());
   };
 
   const handleAddExercise = async (exerciseId: ID) => {

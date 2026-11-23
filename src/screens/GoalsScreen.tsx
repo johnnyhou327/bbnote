@@ -1,17 +1,51 @@
 import { useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
-import { createGoal, deleteGoal, updateGoal } from '../db/repo';
-import type { Exercise, Goal, GoalMetric, ID } from '../db/types';
-import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT, METRIC_TYPE_LABEL, MUSCLE_GROUP_LABEL } from '../db/types';
+import {
+  abandonGoal,
+  archiveGoal,
+  deleteGoal,
+  extendGoal,
+  snoozeGoalExpiry,
+} from '../db/repo';
+import type { Exercise, Goal, ID } from '../db/types';
+import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT } from '../db/types';
 import { ConfirmSheet, Empty, Header, Sheet } from '../components/ui';
 import { Sparkline } from '../components/charts/Sparkline';
+import { GoalEditor } from '../components/GoalEditor';
 import { useGoals } from '../hooks/useData';
-import { daysBetween, fromDateStr, todayStr } from '../lib/date';
-import { goalProgress, roundTo, type GoalProgress } from '../lib/calc';
-import { useMetricReadings, type MetricReading } from '../hooks/useMetricReadings';
+import { useMetricReadings } from '../hooks/useMetricReadings';
+import { useNav } from '../nav';
+import { addDays, daysBetween, fromDateStr, shortDay, todayStr, toDateStr } from '../lib/date';
+import { roundTo } from '../lib/calc';
+import {
+  goalDisplayState,
+  goalExpiryPrompt,
+  goalProgressWithLatch,
+  goalAchievedLatched,
+  type GoalDisplayState,
+} from '../lib/goalLifecycle';
 
+interface GoalRow {
+  goal: Goal;
+  reading: ReturnType<ReturnType<typeof useMetricReadings>>;
+  progress: ReturnType<typeof goalProgressWithLatch>;
+  state: GoalDisplayState;
+}
+
+/**
+ * 目标页。
+ *
+ * 三块，从「现在要做什么」到「做过什么」：
+ * 1. 进行中（含数据已达标、等用户点一下收进成就的）—— 逐条展示进度
+ * 2. 已结束（延期/结束/先放着三种选择只出现在到期未达标的卡下面）
+ * 3. 成就档案 —— 只放最近几条，全量在「回顾」页
+ *
+ * 达成是锁存的（`goalLifecycle`），所以这里不会出现「昨天达标今天涨回去、
+ * 卡片自己变回进行中」。
+ */
 export function GoalsScreen() {
+  const nav = useNav();
   const goals = useGoals();
   const readMetric = useMetricReadings();
   const exercises = useLiveQuery(async () => {
@@ -21,36 +55,46 @@ export function GoalsScreen() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Goal | null>(null);
   const [deleting, setDeleting] = useState<Goal | null>(null);
+  const [extending, setExtending] = useState<Goal | null>(null);
+  const [archiving, setArchiving] = useState<Goal | null>(null);
+  const [closing, setClosing] = useState<Goal | null>(null);
 
   const exerciseMap = exercises ?? new Map<ID, Exercise>();
-  const active = (goals ?? []).filter((g) => g.status === 'active');
-  const finished = (goals ?? []).filter((g) => g.status !== 'active');
 
-  /**
-   * 每个进行中目标的进度，只算一次。
-   *
-   * 卡片上的「✓ 已达成」是**按数据实时算的**，而 goal.status 要用户手动改。所以
-   * 一个目标的数据早就到了、用户还没手动标，它照样留在「进行中」这张列表里。
-   * 顶栏要是只数列表长度，就会出现「4 个进行中」下面挂着一张写着「已达成」的卡片。
-   * 两处用同一份结果，就不会各说各的
-   */
-  const progressById = useMemo(() => {
-    const m = new Map<ID, GoalProgress | null>();
-    for (const g of active) {
-      const r = readMetric(g);
-      m.set(g.id, goalProgress(g, r.current, r.history));
-    }
-    return m;
-  }, [active, readMetric]);
-  const reached = [...progressById.values()].filter((p) => p?.achieved).length;
+  // 进度只算一次：卡片、顶栏计数、达标判定共用同一份结果
+  const rows = useMemo((): GoalRow[] => {
+    return (goals ?? []).map((g) => {
+      const reading = readMetric(g);
+      return {
+        goal: g,
+        reading,
+        progress: goalProgressWithLatch(g, reading.current, reading.history),
+        state: goalDisplayState(g, reading.current, reading.history),
+      };
+    });
+  }, [goals, readMetric]);
+
+  const ongoing = rows.filter((r) => r.state === 'active' || r.state === 'pending-archive');
+  const pending = rows.filter((r) => r.state === 'pending-archive');
+  const archived = rows
+    .filter((r) => r.state === 'achieved' || r.state === 'abandoned')
+    .sort((a, b) => (b.goal.closedAt ?? 0) - (a.goal.closedAt ?? 0));
+  const achievedCount = archived.filter((r) => r.state === 'achieved').length;
+
+  const today = todayStr();
 
   return (
     <>
       <Header
         title="目标"
         sub={
-          active.length > 0
-            ? `${active.length} 个进行中${reached > 0 ? ` · ${reached} 个已达标` : ''}`
+          rows.length > 0
+            ? [
+                ongoing.length > 0 ? `${ongoing.length} 个进行中` : null,
+                pending.length > 0 ? `${pending.length} 个待收进成就` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')
             : undefined
         }
         actions={
@@ -64,7 +108,7 @@ export function GoalsScreen() {
         }
       />
       <div className="screen">
-        {active.length === 0 && (
+        {rows.length === 0 && (
           <Empty
             icon="target"
             title="还没有目标"
@@ -77,136 +121,198 @@ export function GoalsScreen() {
           />
         )}
 
-        {active.map((goal) => {
-          const reading = readMetric(goal);
-          const progress = progressById.get(goal.id) ?? null;
+        {ongoing.map((row) => {
+          const { goal, progress, reading } = row;
           const exercise = goal.exerciseId ? exerciseMap.get(goal.exerciseId) : undefined;
-          const daysLeft = daysBetween(todayStr(), goal.targetDate);
+          const daysLeft = daysBetween(today, goal.targetDate);
+          // 只有「到期且没达标」才问「延期/结束/先放着」。已达标的不问 ——
+          // 目标已经做到了，日期过了不影响这个事实
+          const needsDecision = row.state === 'active' && goalExpiryPrompt(goal, today);
+          const pendingArchive = row.state === 'pending-archive';
 
           return (
-            <button
-              key={goal.id}
-              className="card"
-              style={{ display: 'block', width: '100%', textAlign: 'left', marginBottom: 12 }}
-              onClick={() => setEditing(goal)}
-            >
-              <div className="card__head" style={{ marginBottom: 6 }}>
-                <div style={{ minWidth: 0 }}>
-                  <div className="card__title">{goal.title}</div>
-                  <div className="card__hint">
-                    {GOAL_METRIC_LABEL[goal.metric]}
-                    {exercise ? ` · ${exercise.name}` : ''}
-                    {' · '}
-                    {daysLeft > 0 ? `还剩 ${daysLeft} 天` : daysLeft === 0 ? '今天到期' : `已超期 ${-daysLeft} 天`}
-                  </div>
-                </div>
-                <div style={{ fontSize: 12.5, color: 'var(--text-faint)', whiteSpace: 'nowrap' }}>
-                  {fromDateStr(goal.targetDate).getMonth() + 1}/
-                  {fromDateStr(goal.targetDate).getDate()}
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12, marginTop: 10 }}>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
-                    <span
-                      className="num"
-                      style={{ fontSize: 26, fontWeight: 700, letterSpacing: '-0.02em' }}
-                    >
-                      {progress ? roundTo(progress.current, 1) : '—'}
-                    </span>
-                    <span style={{ fontSize: 13.5, color: 'var(--text-faint)' }}>
-                      {GOAL_METRIC_UNIT[goal.metric]}
-                    </span>
-                    <span style={{ fontSize: 13.5, color: 'var(--text-dim)', marginLeft: 4 }}>
-                      → {goal.targetValue}
-                      {GOAL_METRIC_UNIT[goal.metric]}
-                    </span>
-                  </div>
-                  {reading.history.length >= 2 && (
-                    <div style={{ marginTop: 6, width: 110 }}>
-                      <Sparkline
-                        values={reading.history.map((h) => h.value)}
-                        width={110}
-                        height={26}
-                        downIsGood={goal.direction === 'decrease'}
-                      />
+            <div key={goal.id} style={{ marginBottom: 12 }}>
+              <button
+                className="card"
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  textAlign: 'left',
+                  marginBottom: 0,
+                  borderColor: pendingArchive ? 'var(--green)' : undefined,
+                }}
+                onClick={() => setEditing(goal)}
+              >
+                <div className="card__head" style={{ marginBottom: 6 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="card__title">{goal.title}</div>
+                    <div className="card__hint">
+                      {GOAL_METRIC_LABEL[goal.metric]}
+                      {exercise ? ` · ${exercise.name}` : ''}
+                      {' · '}
+                      {pendingArchive
+                        ? `${goal.achievedAt ?? ''} 达标`
+                        : daysLeft > 0
+                          ? `还剩 ${daysLeft} 天`
+                          : daysLeft === 0
+                            ? '今天到期'
+                            : `已超期 ${-daysLeft} 天`}
                     </div>
-                  )}
+                  </div>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-faint)', whiteSpace: 'nowrap' }}>
+                    {fromDateStr(goal.targetDate).getMonth() + 1}/
+                    {fromDateStr(goal.targetDate).getDate()}
+                  </div>
                 </div>
-              </div>
 
-              <div style={{ marginTop: 12 }}>
-                <div
-                  style={{
-                    height: 7,
-                    background: 'var(--surface-3)',
-                    borderRadius: 4,
-                    overflow: 'hidden',
-                  }}
-                >
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12, marginTop: 10 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
+                      <span
+                        className="num"
+                        style={{ fontSize: 26, fontWeight: 700, letterSpacing: '-0.02em' }}
+                      >
+                        {pendingArchive
+                          ? roundTo(goal.achievedValue ?? progress?.current ?? 0, 1)
+                          : progress
+                            ? roundTo(progress.current, 1)
+                            : '—'}
+                      </span>
+                      <span style={{ fontSize: 13.5, color: 'var(--text-faint)' }}>
+                        {GOAL_METRIC_UNIT[goal.metric]}
+                      </span>
+                      <span style={{ fontSize: 13.5, color: 'var(--text-dim)', marginLeft: 4 }}>
+                        → {goal.targetValue}
+                        {GOAL_METRIC_UNIT[goal.metric]}
+                      </span>
+                    </div>
+                    {reading.history.length >= 2 && (
+                      <div style={{ marginTop: 6, width: 110 }}>
+                        <Sparkline
+                          values={reading.history.map((h) => h.value)}
+                          width={110}
+                          height={26}
+                          downIsGood={goal.direction === 'decrease'}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ marginTop: 12 }}>
                   <div
                     style={{
-                      height: '100%',
-                      width: `${Math.max(0, Math.min(1, progress?.ratio ?? 0)) * 100}%`,
-                      background: progress?.achieved ? 'var(--green)' : 'var(--accent)',
+                      height: 7,
+                      background: 'var(--surface-3)',
                       borderRadius: 4,
-                      transition: 'width 0.3s ease',
+                      overflow: 'hidden',
                     }}
-                  />
-                </div>
-                <div
-                  style={{
-                    marginTop: 8,
-                    fontSize: 13.5,
-                    color: progress?.achieved ? 'var(--green)' : 'var(--text-dim)',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                  }}
-                >
-                  <span>
-                    {!progress
-                      ? '还没有可用数据'
-                      : progress.achieved
-                        ? '✓ 已达成'
-                        : `还差 ${roundTo(progress.remaining, 1)}${GOAL_METRIC_UNIT[goal.metric]}`}
-                  </span>
-                  {progress?.projectedDate && !progress.achieved && (
-                    <span style={{ color: 'var(--text-faint)' }}>
-                      按当前速度约 {progress.projectedDate.getMonth() + 1}月
-                      {progress.projectedDate.getDate()}日
+                  >
+                    <div
+                      style={{
+                        height: '100%',
+                        width: `${Math.max(0, Math.min(1, progress?.ratio ?? 0)) * 100}%`,
+                        background: progress?.achieved ? 'var(--green)' : 'var(--accent)',
+                        borderRadius: 4,
+                        transition: 'width 0.3s ease',
+                      }}
+                    />
+                  </div>
+                  <div
+                    style={{
+                      marginTop: 8,
+                      fontSize: 13.5,
+                      color: progress?.achieved ? 'var(--green)' : 'var(--text-dim)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                    }}
+                  >
+                    <span>
+                      {!progress
+                        ? '还没有可用数据'
+                        : progress.achieved
+                          ? '✓ 已达成'
+                          : `还差 ${roundTo(progress.remaining, 1)}${GOAL_METRIC_UNIT[goal.metric]}`}
                     </span>
-                  )}
+                    {progress?.projectedDate && !progress.achieved && (
+                      <span style={{ color: 'var(--text-faint)' }}>
+                        按当前速度约 {progress.projectedDate.getMonth() + 1}月
+                        {progress.projectedDate.getDate()}日
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            </button>
+              </button>
+
+              {pendingArchive && (
+                <div className="btn-row" style={{ marginTop: 8 }}>
+                  <button
+                    className="btn btn--primary btn--block"
+                    onClick={() => setArchiving(goal)}
+                  >
+                    ✓ 收进成就
+                  </button>
+                </div>
+              )}
+
+              {needsDecision && (
+                <div className="btn-row" style={{ marginTop: 8 }}>
+                  <button className="btn" onClick={() => setExtending(goal)}>
+                    延期
+                  </button>
+                  <button className="btn" onClick={() => setClosing(goal)}>
+                    结束
+                  </button>
+                  <button className="btn" onClick={() => void snoozeGoalExpiry(goal.id)}>
+                    先放着
+                  </button>
+                </div>
+              )}
+            </div>
           );
         })}
 
-        {finished.length > 0 && (
+        {archived.length > 0 && (
           <>
-            <div className="section-label">已结束</div>
+            <div className="section-label">成就档案 · {archived.length}</div>
             <div className="card card--flush">
-              {finished.map((g) => (
+              {archived.slice(0, 3).map((row) => (
                 <button
-                  key={g.id}
+                  key={row.goal.id}
                   className="row row--tap"
                   style={{ width: '100%', textAlign: 'left' }}
-                  onClick={() => setEditing(g)}
+                  onClick={() => nav.push({ name: 'goal-detail', goalId: row.goal.id })}
                 >
                   <div className="row__main">
-                    <div className="row__title">{g.title}</div>
+                    <div className="row__title">{row.goal.title}</div>
                     <div className="row__sub">
-                      目标 {g.targetValue}
-                      {GOAL_METRIC_UNIT[g.metric]}
+                      {shortDay(row.goal.closedAt ?? row.goal.targetDate)}
+                      {row.goal.achievedAt ? ` · ${shortDay(row.goal.achievedAt)} 达标` : ''}
                     </div>
                   </div>
-                  <span className={`badge ${g.status === 'achieved' ? 'badge--green' : ''}`}>
-                    {g.status === 'achieved' ? '已达成' : '已放弃'}
+                  <span
+                    className={`badge ${row.state === 'achieved' ? 'badge--green' : ''}`}
+                  >
+                    {row.state === 'achieved' ? '已达成' : '已放弃'}
                   </span>
                 </button>
               ))}
+              <button
+                className="row row--tap"
+                style={{ width: '100%', textAlign: 'left' }}
+                onClick={() => nav.push({ name: 'achievements' })}
+              >
+                <div className="row__main">
+                  <div className="row__title" style={{ color: 'var(--accent)' }}>
+                    全部回顾
+                  </div>
+                  <div className="row__sub">
+                    设过 {rows.length} 个 · 达成 {achievedCount} 个
+                  </div>
+                </div>
+                <span style={{ color: 'var(--text-faint)' }}>›</span>
+              </button>
             </div>
           </>
         )}
@@ -215,6 +321,7 @@ export function GoalsScreen() {
       {(creating || editing) && (
         <GoalEditor
           initial={editing}
+          achieved={editing ? goalAchievedLatched(editing, readMetric(editing).current, readMetric(editing).history) : false}
           exerciseMap={exerciseMap}
           readMetric={readMetric}
           onClose={() => {
@@ -222,6 +329,44 @@ export function GoalsScreen() {
             setEditing(null);
           }}
           onDelete={editing ? () => setDeleting(editing) : undefined}
+        />
+      )}
+
+      {archiving && (
+        <ConfirmSheet
+          title="收进成就"
+          message={`把「${archiving.title}」收进成就档案？${
+            archiving.achievedAt ? `达成于 ${archiving.achievedAt}，` : ''
+          }之后它不会再出现在进行中列表，随时可以在成就档案里回顾。`}
+          confirmLabel="收进成就"
+          onConfirm={() => {
+            void archiveGoal(archiving.id);
+            setArchiving(null);
+          }}
+          onClose={() => setArchiving(null)}
+        />
+      )}
+
+      {closing && (
+        <ConfirmSheet
+          title="结束这个目标"
+          message={`把「${closing.title}」标记为已放弃？它会进成就档案的「已放弃」一栏，回顾备注照旧可以写。${
+            closing.achievedAt ? '它曾经达标过，这个日期会保留。' : ''
+          }`}
+          confirmLabel="结束"
+          danger
+          onConfirm={() => {
+            void abandonGoal(closing.id);
+            setClosing(null);
+          }}
+          onClose={() => setClosing(null)}
+        />
+      )}
+
+      {extending && (
+        <ExtendSheet
+          goal={extending}
+          onClose={() => setExtending(null)}
         />
       )}
 
@@ -243,300 +388,42 @@ export function GoalsScreen() {
   );
 }
 
-function GoalEditor({
-  initial,
-  exerciseMap,
-  readMetric,
-  onClose,
-  onDelete,
-}: {
-  initial: Goal | null;
-  exerciseMap: Map<ID, Exercise>;
-  readMetric: (g: Goal) => MetricReading;
-  onClose: () => void;
-  onDelete?: () => void;
-}) {
-  const exerciseList = useMemo(
-    () => [...exerciseMap.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh')),
-    [exerciseMap],
-  );
-
-  const [title, setTitle] = useState(initial?.title ?? '');
-  const [metric, setMetric] = useState<GoalMetric>(initial?.metric ?? 'weight');
-  const [exerciseId, setExerciseId] = useState<ID | ''>(initial?.exerciseId ?? '');
-  const [targetValue, setTargetValue] = useState(initial ? String(initial.targetValue) : '');
-  const [startDate, setStartDate] = useState(initial?.startDate ?? todayStr());
-  const [targetDate, setTargetDate] = useState(
-    initial?.targetDate ?? (() => {
-      const d = new Date();
-      d.setMonth(d.getMonth() + 3);
-      return d.toISOString().slice(0, 10);
-    })(),
-  );
-  const [direction, setDirection] = useState<'increase' | 'decrease'>(
-    initial?.direction ?? 'increase',
-  );
-
-  const needsExercise = metric === 'exercise_1rm' || metric === 'exercise_max_weight';
-
-  // 起点取创建时的实际值。让用户手填一个「起点」，等于邀请他填错，
-  // 之后所有进度百分比都是错的
-  const snapshot = useMemo(() => {
-    if (initial) return initial.startValue;
-    const probe: Goal = {
-      id: 'probe',
-      title: '',
-      metric,
-      exerciseId: needsExercise && exerciseId ? exerciseId : null,
-      startValue: 0,
-      targetValue: 0,
-      startDate,
-      targetDate,
-      direction,
-      status: 'active',
-      createdAt: 0,
-      updatedAt: 0,
-      deletedAt: null,
-    };
-    return readMetric(probe).current;
-  }, [initial, metric, exerciseId, needsExercise, readMetric, startDate, targetDate, direction]);
-
-  /**
-   * 目标值输入框里的灰字建议：比当前值再往前一步的量级。
-   *
-   * 不能对所有指标一律 +3。周训练容量的当前值是五位数（比如 12,500kg），
-   * +3 读起来是「比这周多练 3 公斤」。按量级给百分比才说得通。
-   * 方向也要跟着走 —— 选了「减少」还建议一个更高的值，等于给了个反方向的目标
-   */
-  const suggestedTarget = useMemo(() => {
-    if (snapshot === null) return null;
-    const bump =
-      metric === 'weekly_volume' ? Math.max(100, Math.round((snapshot * 0.1) / 100) * 100) : 3;
-    const raw = direction === 'increase' ? snapshot + bump : snapshot - bump;
-    // 往下的建议值可能落到 0 以下（体脂 1.5% 减 3），那不是个能填的目标
-    return raw > 0 ? roundTo(raw, 1) : null;
-  }, [snapshot, metric, direction]);
-
-  const valid =
-    title.trim() !== '' &&
-    Number(targetValue) > 0 &&
-    (!needsExercise || exerciseId !== '') &&
-    snapshot !== null;
-
-  const unit = GOAL_METRIC_UNIT[metric];
-
+/** 延期：只让用户选一个新的截止日，默认往后推 30 天 */
+function ExtendSheet({ goal, onClose }: { goal: Goal; onClose: () => void }) {
+  const [date, setDate] = useState(() => {
+    const base = goal.targetDate > todayStr() ? fromDateStr(goal.targetDate) : new Date();
+    return toDateStr(addDays(base, 30));
+  });
   return (
     <Sheet
-      title={initial ? '编辑目标' : '新建目标'}
+      title="延期"
       onClose={onClose}
       footer={
         <div className="btn-row">
-          {onDelete && (
-            <button
-              className="btn"
-              style={{ color: 'var(--red)', borderColor: 'var(--border)' }}
-              onClick={onDelete}
-            >
-              删除
-            </button>
-          )}
           <button
             className="btn btn--primary btn--block"
-            disabled={!valid}
+            disabled={date <= todayStr()}
             onClick={() => {
-              const payload = {
-                title: title.trim(),
-                metric,
-                exerciseId: needsExercise ? exerciseId : null,
-                startValue: initial ? initial.startValue : (snapshot as number),
-                targetValue: Number(targetValue),
-                startDate,
-                targetDate,
-                direction,
-                status: 'active' as const,
-              };
-              if (initial) void updateGoal(initial.id, payload);
-              else void createGoal(payload);
+              void extendGoal(goal.id, date);
               onClose();
             }}
           >
-            保存
+            确定
           </button>
         </div>
       }
     >
-      <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>目标名称</div>
-        <input
-          className="input"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="例如：3 个月增重 3kg"
-          autoFocus={!initial}
-        />
+      <div style={{ fontSize: 14, color: 'var(--text-dim)', lineHeight: 1.7, marginBottom: 12 }}>
+        把「{goal.title}」的截止日往后挪。起点和进度都不变，已经走过的路不会重来。
       </div>
-
-      {!initial && (
-        <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>
-            衡量指标
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {(Object.keys(GOAL_METRIC_LABEL) as GoalMetric[]).map((m) => (
-              <button
-                key={m}
-                className="btn"
-                onClick={() => setMetric(m)}
-                style={{
-                  minHeight: 40,
-                  fontSize: 14.5,
-                  padding: '0 12px',
-                  background: metric === m ? 'var(--accent)' : 'var(--surface-2)',
-                  borderColor: metric === m ? 'var(--accent)' : 'var(--border)',
-                }}
-              >
-                {GOAL_METRIC_LABEL[m]}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {needsExercise && (
-        <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>选择动作</div>
-          <select
-            className="input"
-            value={exerciseId}
-            onChange={(e) => setExerciseId(e.target.value)}
-            disabled={Boolean(initial)}
-          >
-            <option value="">请选择…</option>
-            {exerciseList.map((e) => (
-              <option key={e.id} value={e.id}>
-                {e.name}（{MUSCLE_GROUP_LABEL[e.muscleGroup]}·{METRIC_TYPE_LABEL[e.metricType]}）
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
-      <div className="field" style={{ padding: '0 0 12px' }}>
-        <div className="field__label">目标值</div>
-        <input
-          className="input input--num"
-          inputMode="decimal"
-          value={targetValue}
-          onChange={(e) => setTargetValue(e.target.value)}
-          placeholder={suggestedTarget !== null ? String(suggestedTarget) : '0'}
-        />
-        <span className="field__suffix">{unit}</span>
-      </div>
-
-      <div style={{ display: 'flex', gap: 10, marginBottom: 16 }}>
-        <div style={{ flex: 1 }}>
-          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>开始</div>
-          <input
-            className="input"
-            type="date"
-            value={startDate}
-            onChange={(e) => setStartDate(e.target.value)}
-            disabled={Boolean(initial)}
-          />
-        </div>
-        <div style={{ flex: 1 }}>
-          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>截止</div>
-          <input
-            className="input"
-            type="date"
-            value={targetDate}
-            min={startDate}
-            onChange={(e) => setTargetDate(e.target.value)}
-          />
-        </div>
-      </div>
-
-      <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>方向</div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          {(['increase', 'decrease'] as const).map((d) => (
-            <button
-              key={d}
-              className="btn"
-              onClick={() => setDirection(d)}
-              style={{
-                flex: 1,
-                minHeight: 44,
-                background: direction === d ? 'var(--accent)' : 'var(--surface-2)',
-                borderColor: direction === d ? 'var(--accent)' : 'var(--border)',
-              }}
-            >
-              {d === 'increase' ? '增加' : '减少'}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div
-        style={{
-          padding: 12,
-          background: 'var(--surface-2)',
-          borderRadius: 'var(--radius-sm)',
-          fontSize: 13.5,
-          lineHeight: 1.6,
-          color: 'var(--text-dim)',
-        }}
-      >
-        {snapshot !== null ? (
-          // 编辑时 snapshot 是**创建那一刻**的值，不是当前值。照抄新建时那句
-          // 「起点自动取当前值」，会和它自己显示的数字打架 —— 比如这里写着 100kg、
-          // 而现在的历史最佳已经是 120kg
-          initial ? (
-            <>
-              起点固定为创建时的{' '}
-              <strong style={{ color: 'var(--text)' }}>{roundTo(snapshot, 1)}{unit}</strong>
-              {needsExercise ? '（该动作当时的历史最佳）' : ''}，之后不再变，进度百分比才有参照。
-            </>
-          ) : (
-            <>
-              起点自动取当前值 <strong style={{ color: 'var(--text)' }}>{roundTo(snapshot, 1)}{unit}</strong>
-              {needsExercise ? '（该动作的历史最佳）' : ''}，这样进度百分比才有意义。
-            </>
-          )
-        ) : (
-          <>还没有可用于这个指标的数据，先记录几次再来设目标。</>
-        )}
-      </div>
-
-      {initial && (
-        <div style={{ marginTop: 16 }}>
-          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>状态</div>
-          <div style={{ display: 'flex', gap: 6 }}>
-            {(
-              [
-                ['active', '进行中'],
-                ['achieved', '已达成'],
-                ['abandoned', '已放弃'],
-              ] as const
-            ).map(([s, label]) => (
-              <button
-                key={s}
-                className="btn"
-                onClick={() => void updateGoal(initial.id, { status: s })}
-                style={{
-                  flex: 1,
-                  minHeight: 44,
-                  fontSize: 14.5,
-                  background: initial.status === s ? 'var(--accent)' : 'var(--surface-2)',
-                  borderColor: initial.status === s ? 'var(--accent)' : 'var(--border)',
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+      <input
+        className="input"
+        aria-label="新的截止日期"
+        type="date"
+        value={date}
+        min={toDateStr(addDays(new Date(), 1))}
+        onChange={(e) => setDate(e.target.value)}
+      />
     </Sheet>
   );
 }

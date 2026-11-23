@@ -18,9 +18,11 @@ import { db } from '../src/db/db';
 import {
   DEFAULT_TRACKED_EXERCISE_IDS,
   MAX_TRACKED_EXERCISES,
+  abandonGoal,
   addSet,
   addWorkoutExercise,
   appendAIMessage,
+  archiveGoal,
   bootstrap,
   createAIProvider,
   createAIThread,
@@ -69,7 +71,13 @@ import {
   listWorkoutExercises,
   logWorkout,
   appendToSession,
+  getGoalPeriodStats,
   getSetsInRange,
+  markGoalAchievements,
+  setGoalReview,
+  setGoalStatus,
+  snoozeGoalExpiry,
+  extendGoal,
   getTrainingStatsInRange,
   getWorkoutLogInRange,
   MAX_VOLUME_WEEKS,
@@ -163,6 +171,19 @@ import {
   goalTrendPoints,
   goalWindow,
 } from '../src/lib/goalTrend';
+import {
+  archiveStats,
+  daysEarly,
+  expirySnoozePatch,
+  extendPatch,
+  firstAchievedDate,
+  goalAchievedDate,
+  goalAchievedLatched,
+  goalDisplayState,
+  goalEndDate,
+  goalExpiryPrompt,
+  goalProgressWithLatch,
+} from '../src/lib/goalLifecycle';
 import {
   addDays,
   ageOn,
@@ -2570,7 +2591,13 @@ async function main() {
         current: 92.5,
         target: 100,
         targetDate: '2026-12-31',
+        startDate: '2026-09-01',
         direction: 'increase',
+        status: 'active',
+        achieved: false,
+        achievedAt: null,
+        closedAt: null,
+        review: null,
       },
     ],
     totalSessions: 49,
@@ -3318,7 +3345,7 @@ async function main() {
   );
   // 读、写分两张表：写的那张必须每一个都走确认卡，所以这个划分要能精确断言
   eq('只读工具 7 个', AI_READ_TOOLS.length, 7);
-  eq('写工具 12 个', AI_WRITE_TOOLS.length, 12);
+  eq('写工具 14 个', AI_WRITE_TOOLS.length, 14);
   eq('发给模型的是两张表合起来', AI_TOOLS.length, AI_READ_TOOLS.length + AI_WRITE_TOOLS.length);
   check(
     'isWriteTool 认得出每一个写工具',
@@ -4312,6 +4339,74 @@ async function main() {
   eq('只改了状态：目标值没动', goalAfter.targetValue, 70);
   eq('只改了状态：日期没动', goalAfter.targetDate, '2099-01-01');
   eq('只改了状态：标题没动', goalAfter.title, '体重降到 70');
+  check('标成达成时会写下达标日', typeof goalAfter.achievedAt === 'string');
+  check('标成达成时会记下收进成就的时间', typeof goalAfter.closedAt === 'number');
+
+  // —— update_goal：改设定，起点不动 ——
+  const editGoal = await createGoal({
+    title: '卧推再进一步',
+    metric: 'exercise_1rm',
+    exerciseId: exNow.find((e) => e.id === seedId('bench'))!.id,
+    startValue: 90,
+    targetValue: 110,
+    startDate: '2026-09-01',
+    targetDate: '2099-01-01',
+    direction: 'increase',
+    status: 'active',
+  });
+  const noChange = asPlain(await prepareWrite('update_goal', { goal: '卧推再进一步', title: '卧推再进一步' }));
+  check('什么都没改时不弹卡', noChange.ok && String(noChange.body['note']).includes('没有改动'));
+  const badTarget = asPlain(await prepareWrite('update_goal', { goal: '卧推再进一步', targetValue: -5 }));
+  check('目标值越界时拒绝', !badTarget.ok);
+  const editIntent = asConfirm(
+    await prepareWrite('update_goal', {
+      goal: '卧推再进一步',
+      title: '卧推上 115',
+      targetValue: 115,
+      startValue: 999,
+    }),
+  );
+  eq('名字按旧→新显示', `${cardRow(editIntent.rows, '名字')?.from}→${cardRow(editIntent.rows, '名字')?.value}`, '卧推再进一步→卧推上 115');
+  check('起点值不支持修改，并在卡上说明', String(editIntent.warning ?? '').includes('startValue'));
+  eq('确认之前标题没变', (await getGoal(editGoal.id))?.title, '卧推再进一步');
+  await editIntent.apply();
+  const editedGoal = (await getGoal(editGoal.id))!;
+  eq('确认之后标题改了', editedGoal.title, '卧推上 115');
+  eq('目标值改了', editedGoal.targetValue, 115);
+  eq('起点值一个字都没动', editedGoal.startValue, 90);
+  eq('截止日没让改就没动', editedGoal.targetDate, '2099-01-01');
+
+  // —— set_goal_review：可改、留痕、同一段不重复写 ——
+  const reviewIntent = asConfirm(
+    await prepareWrite('set_goal_review', { goal: '体重降到 70', text: '把训练加到每周三次，睡眠不足的两周几乎没有进展。' }),
+  );
+  eq('备注卡上写清旧的为空', cardRow(reviewIntent.rows, '备注')?.from, '（空）');
+  eq('确认之前没有备注', (await getGoal(goalId))?.review ?? null, null);
+  await reviewIntent.apply();
+  const reviewed = (await getGoal(goalId))!;
+  eq('备注写进去了', reviewed.review, '把训练加到每周三次，睡眠不足的两周几乎没有进展。');
+  eq('第一次写也留一条记录', reviewed.reviewHistory?.length, 1);
+  eq('记录的来源是 AI', reviewed.reviewHistory?.[0]?.source, 'ai');
+
+  await setGoalReview(goalId, '第一版：每周两次。', 'user');
+  await setGoalReview(goalId, '第二版：每周三次，加了一组硬拉。', 'user');
+  const historyGoal = (await getGoal(goalId))!;
+  eq('连续修改会一条条累积', historyGoal.reviewHistory?.length, 3);
+  eq('最新一版就是当前备注', historyGoal.review, '第二版：每周三次，加了一组硬拉。');
+  eq('旧版本还在', historyGoal.reviewHistory?.[1]?.text, '第一版：每周两次。');
+
+  const sameReview = asPlain(
+    await prepareWrite('set_goal_review', { goal: '体重降到 70', text: '第二版：每周三次，加了一组硬拉。' }),
+  );
+  check('内容没变时不弹卡', sameReview.ok && String(sameReview.body['note']).includes('没有变化'));
+
+  // get_goals 要把已结束的目标和备注一起交出去
+  const allGoalsRes = await runTool('get_goals', {});
+  const allGoals = JSON.parse(allGoalsRes.json).goals as Array<Record<string, unknown>>;
+  const doneGoal = allGoals.find((g) => g['title'] === '体重降到 70');
+  eq('已结束的目标也在列表里', doneGoal?.['status'], '已达成');
+  eq('带上了回顾备注', doneGoal?.['review'], '第二版：每周三次，加了一组硬拉。');
+  check('带上了达标日', typeof doneGoal?.['achievedAt'] === 'string');
 
   // 歧义标题不猜
   await createGoal({
@@ -4362,6 +4457,166 @@ async function main() {
   eq('目标标题子串命中', resolveGoal('卧推', goalPool).ok && (resolveGoal('卧推', goalPool) as { goal: Goal }).goal.id, 'g1');
   check('目标名对不上时不猜', !resolveGoal('并不存在的目标', goalPool).ok);
   check('同名目标不猜，回候选', !resolveGoal('减', [...goalPool, { ...goalPool[1]!, id: 'g3', title: '减脂' }]).ok);
+
+  // ─────────────────────────────────────────────────────────
+  // 目标：达标锁存、收进成就、到期三选、回顾备注
+  //   用户明确要的两条：
+  //   1. 「降到 78kg」达成后，第二天称出 78.4 不能变回进行中
+  //   2. 到期未达标给「延期 / 结束 / 先放着」三选，不是天天追问
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 目标：锁存与成就档案');
+
+  const latchGoal: Goal = {
+    id: 'latch-1', title: '降到 78', metric: 'weight', exerciseId: null,
+    startValue: 79, targetValue: 78, startDate: '2026-01-01', targetDate: '2026-03-01',
+    direction: 'decrease', status: 'active', createdAt: 0, updatedAt: 0, deletedAt: null,
+  };
+  const rebound = [
+    { date: '2026-01-10', value: 78.0 },
+    { date: '2026-01-15', value: 78.4 },
+  ];
+  eq('第一次越线那天就是达标日', firstAchievedDate(latchGoal, rebound), '2026-01-10');
+  check('第二天回弹到 78.4 仍然算已达成', goalAchievedLatched(latchGoal, 78.4, rebound));
+  const latchProgress = goalProgressWithLatch(latchGoal, 78.4, rebound);
+  eq('回弹后进度不退回', latchProgress?.achieved, true);
+  eq('回弹后「还差」是 0', latchProgress?.remaining, 0);
+  eq('达标日来自历史里第一次越线', latchProgress?.achievedDate, '2026-01-10');
+  eq('数据到了、还没收进成就', goalDisplayState(latchGoal, 78.4, rebound), 'pending-archive');
+  eq(
+    '目标期之前的记录不算这次目标',
+    firstAchievedDate(latchGoal, [{ date: '2025-12-01', value: 77 }]),
+    null,
+  );
+  eq(
+    '创建时就已经达标的目标从开始日算起',
+    firstAchievedDate({ ...latchGoal, startValue: 78 }, []),
+    '2026-01-01',
+  );
+  eq(
+    '中途放下的目标归「已放弃」，哪怕以前达标过',
+    goalDisplayState({ ...latchGoal, status: 'abandoned' }, 78.4, rebound),
+    'abandoned',
+  );
+
+  // 到期三选：延期 / 结束 / 先放着
+  const expiredGoal: Goal = {
+    ...latchGoal,
+    startValue: 85,
+    targetValue: 60,
+    startDate: '2025-01-01',
+    targetDate: '2025-06-01',
+  };
+  check('到期未达标时追问一次', goalExpiryPrompt(expiredGoal, '2025-06-10'));
+  check('没到期不追问', !goalExpiryPrompt(expiredGoal, '2025-05-25'));
+  const snoozed = { ...expiredGoal, ...expirySnoozePatch('2025-06-10') };
+  eq('先放着的宽限期是 30 天', snoozed.expirySnoozedUntil, '2025-07-10');
+  check('先放着之后不再追问', !goalExpiryPrompt(snoozed, '2025-07-01'));
+  check('宽限期过后再问一次', goalExpiryPrompt(snoozed, '2025-07-11'));
+  eq('延期会清掉先放着的标记', extendPatch('2025-09-01').expirySnoozedUntil, null);
+  eq('延期改的是截止日', extendPatch('2025-09-01').targetDate, '2025-09-01');
+  check(
+    '已达标的目标到期了也不追问',
+    !goalExpiryPrompt({ ...latchGoal, achievedAt: '2026-01-10' }, '2026-03-10'),
+  );
+
+  // 成就档案统计
+  const statGoals: Goal[] = [
+    { ...latchGoal, id: 's1', startDate: '2026-01-01', achievedAt: '2026-02-01', targetDate: '2026-03-01', status: 'achieved', closedAt: new Date(2026, 1, 1).getTime() },
+    { ...latchGoal, id: 's2', startDate: '2026-01-01', targetDate: '2026-03-01', status: 'abandoned', closedAt: new Date(2026, 0, 11).getTime() },
+    { ...latchGoal, id: 's3', startDate: '2026-01-01', targetDate: '2099-01-01', status: 'active' },
+  ];
+  const stats = archiveStats(statGoals, '2026-04-01');
+  eq('统计：达成 1 个', stats.achieved, 1);
+  eq('统计：放弃 1 个', stats.abandoned, 1);
+  eq('达成率不含进行中', stats.rate, 0.5);
+  eq('平均提前 28 天', stats.avgEarlyDays, 28);
+  eq('最长的坚持 31 天', stats.longestDays, 31);
+  eq('归档日优先取达标日', goalEndDate(statGoals[0]!, '2026-04-01'), '2026-02-01');
+  eq('提前/超期按结束日算', daysEarly(statGoals[0]!, '2026-02-01'), 28);
+
+  // —— 落库：标记、归档、放弃、延期 ——
+  const latchDates = ['2025-07-01', '2025-07-02'] as const;
+  const lm1 = await upsertBodyMetric(latchDates[0], { weightKg: 78.0, bodyFatPct: null });
+  const lm2 = await upsertBodyMetric(latchDates[1], { weightKg: 78.4, bodyFatPct: null });
+  const mkDbGoal = (title: string) =>
+    createGoal({
+      title, metric: 'weight', exerciseId: null,
+      startValue: 79, targetValue: 78, startDate: latchDates[0], targetDate: '2025-09-01',
+      direction: 'decrease', status: 'active',
+    });
+  const dbArchived = await mkDbGoal('锁存·收进成就');
+  const dbAbandoned = await mkDbGoal('锁存·中途放下');
+
+  const newlyMarked = await markGoalAchievements();
+  const markedA = newlyMarked.find((g) => g.id === dbArchived.id);
+  eq('标记时写下第一次达标的日期', markedA?.achievedAt, latchDates[0]);
+  eq('达标值记的是那天的读数', markedA?.achievedValue, 78);
+  const notAgain = await markGoalAchievements();
+  check('再跑一次不会重复标记', !notAgain.some((g) => g.id === dbArchived.id));
+  const markedA2 = (await getGoal(dbArchived.id))!;
+  check('回弹到 78.4 后状态仍是待归档', goalDisplayState(markedA2, 78.4, []) === 'pending-archive');
+
+  await archiveGoal(dbArchived.id);
+  const archivedRow = (await getGoal(dbArchived.id))!;
+  eq('收进成就后状态是 achieved', archivedRow.status, 'achieved');
+  eq('归档保留第一次达标日', archivedRow.achievedAt, latchDates[0]);
+  eq('归档保留达标值', archivedRow.achievedValue, 78);
+  check('归档记下时间', typeof archivedRow.closedAt === 'number');
+  check('归档后当前值回弹也不影响', goalAchievedLatched(archivedRow, 78.4, []));
+  const dbUnmet = await createGoal({
+    title: '锁存·从未达标', metric: 'weight', exerciseId: null,
+    startValue: 79, targetValue: 10, startDate: latchDates[0], targetDate: '2025-09-01',
+    direction: 'decrease', status: 'active',
+  });
+  await archiveGoal(dbUnmet.id);
+  eq('从未达标过的目标不会被收进成就', (await getGoal(dbUnmet.id))?.status, 'active');
+
+  await abandonGoal(dbAbandoned.id);
+  const abandonedRow = (await getGoal(dbAbandoned.id))!;
+  eq('放弃后状态是 abandoned', abandonedRow.status, 'abandoned');
+  eq('放弃保留曾经达标的日期', abandonedRow.achievedAt, latchDates[0]);
+  check('放弃记下时间', typeof abandonedRow.closedAt === 'number');
+
+  const statsRows = await getGoalPeriodStats(markedA2, latchDates[0]);
+  eq('回顾期内的记录天数', statsRows.recordedDays, 1);
+  eq('回顾期内没有训练次数', statsRows.sessionCount, 0);
+
+  // 到期三选真正写库
+  const expiryDb = await createGoal({
+    title: '到期·三选', metric: 'weight', exerciseId: null,
+    startValue: 90, targetValue: 60, startDate: '2024-01-01', targetDate: '2024-06-01',
+    direction: 'decrease', status: 'active',
+  });
+  await snoozeGoalExpiry(expiryDb.id);
+  eq(
+    '到期三选：先放着写进库',
+    (await getGoal(expiryDb.id))?.expirySnoozedUntil,
+    expirySnoozePatch().expirySnoozedUntil,
+  );
+  await extendGoal(expiryDb.id, '2099-01-01');
+  const extendedRow = (await getGoal(expiryDb.id))!;
+  eq('到期三选：延期改截止日', extendedRow.targetDate, '2099-01-01');
+  eq('到期三选：延期清掉先放着', extendedRow.expirySnoozedUntil, null);
+
+  // AI 直接改状态：达成要写达标日，不是只改一个字段
+  const aiStatusGoal = await createGoal({
+    title: 'AI 手动达成', metric: 'weight', exerciseId: null,
+    startValue: 90, targetValue: 60, startDate: '2025-01-01', targetDate: '2099-01-01',
+    direction: 'decrease', status: 'active',
+  });
+  await setGoalStatus(aiStatusGoal.id, 'achieved');
+  const aiStatusRow = (await getGoal(aiStatusGoal.id))!;
+  eq('AI 标成达成：状态改了', aiStatusRow.status, 'achieved');
+  check('AI 标成达成：补上达标日', typeof aiStatusRow.achievedAt === 'string');
+  check('AI 标成达成：补上收进成就的时间', typeof aiStatusRow.closedAt === 'number');
+  await setGoalStatus(aiStatusGoal.id, 'active');
+  const reopened = (await getGoal(aiStatusGoal.id))!;
+  eq('重新打开后状态是 active', reopened.status, 'active');
+  eq('重新打开不会抹掉达标日', reopened.achievedAt, aiStatusRow.achievedAt);
+  eq('重新打开清掉离开时间', reopened.closedAt, null);
+
+  await deleteBodyMetric(lm1.id);
+  await deleteBodyMetric(lm2.id);
 
   // ─────────────────────────────────────────────────────────
   // 同一天的第几次训练

@@ -238,6 +238,39 @@ export interface Goal extends BaseEntity {
   /** 只影响文案和配色，不参与计算 */
   direction: 'increase' | 'decrease';
   status: GoalStatus;
+  /**
+   * 第一次达标的那天。**一旦写入就不再清空**。
+   *
+   * 这是「锁存」的关键：体重目标写成「降到 78kg」，某天称出 78.0 达标，
+   * 第二天称出 78.4 —— 目标仍然是已达成。按当前值现算的话它会自己跳回
+   * 进行中，用户会觉得 App 把已经做到的事又收回去了。
+   */
+  achievedAt?: DateStr | null;
+  /** 第一次达标时的读数。回顾页写「达标于 78.0kg」，不受之后反弹影响 */
+  achievedValue?: number | null;
+  /** 离开进行中的那天（收进成就或放弃）。回顾页算「用了多少天」用它 */
+  closedAt?: Millis | null;
+  /**
+   * 到期未达标时用户选了「先放着」，在这个日期之前不再追问。
+   *
+   * 不落库的话，卡片每次渲染都会重新弹出「延期 / 结束 / 先放着」，
+   * 那等于替他选了「每次打开都问一遍」
+   */
+  expirySnoozedUntil?: DateStr | null;
+  /** 回顾备注的最新一版 */
+  review?: string | null;
+  /**
+   * 备注的每一次提交，按时间从旧到新。只增不改 —— 用户明确要求能查到
+   * 「谁在什么时候把这段改成了什么」，覆盖式保存会把这条线索抹掉
+   */
+  reviewHistory?: GoalReviewEntry[];
+}
+
+export interface GoalReviewEntry {
+  at: Millis;
+  text: string;
+  /** 没写就是用户自己改的。AI 改的标出来，回顾时能分清哪句是谁写的 */
+  source?: 'user' | 'ai';
 }
 
 /**

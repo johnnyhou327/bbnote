@@ -55,13 +55,15 @@ import {
   type LogWorkoutSetInput,
   renameComponentLabel,
   setDerivedAgg,
+  setGoalReview,
+  setGoalStatus,
   updateExercise,
   updateGoal,
   updateMeasureType,
   upsertBodyMetric,
   upsertMeasure,
 } from '../db/repo';
-import { computeRecord, goalAchieved, roundTo, weightTrend } from './calc';
+import { computeRecord, roundTo, weightTrend } from './calc';
 import { addDays, ageOn, formatTime, fromDateStr, toDateStr, todayStr } from './date';
 import { CALIPER_METHOD, CALIPER_SITES, SEX_LABEL, caliperBodyFat, resolveCaliper } from './bodyFat';
 import { computeDerived, describeDerived } from './derivedMetrics';
@@ -227,7 +229,8 @@ export const AI_READ_TOOLS: ToolDef[] = [
   {
     name: 'get_goals',
     description:
-      '当前进行中的目标以及各自的进度（当前值、目标值、还差多少、是否已达成）。',
+      '所有状态的目标：进行中（当前值、目标值、还差多少）、数据已达标待收进成就的、' +
+      '已达成（已归档）、已放弃。已结束的带上回顾备注和达标日 —— 复盘时先看这张表。',
     parameters: { type: 'object', properties: {} },
   },
 ];
@@ -533,7 +536,7 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
   },
   {
     name: 'update_goal_status',
-    description: `${WRITE_PREFIX}把目标标成已达成或已放弃，也可以改回进行中。没有「删除目标」这回事。`,
+    description: `${WRITE_PREFIX}把目标标成已达成或已放弃，也可以改回进行中。标成已达成会写下达标日并收进成就；「达成」是锁存的，以后再改回进行中也不会抹掉曾经达成的事实。没有「删除目标」这回事。`,
     parameters: {
       type: 'object',
       properties: {
@@ -541,6 +544,40 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
         status: { type: 'string', enum: GOAL_STATUSES, description: '改成什么状态' },
       },
       required: ['goal', 'status'],
+    },
+  },
+  {
+    name: 'update_goal',
+    description: `${WRITE_PREFIX}改目标本身的设定：名字、目标值、截止日、方向。**起点值改不了** —— 它固定为目标创建那一刻的读数，进度百分比靠它。已结束的目标也能改，但改完不会自动变回进行中。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: '目标的名字或 id' },
+        title: { type: 'string', description: '新的目标名' },
+        targetValue: { type: 'number', description: '新的目标值' },
+        targetDate: { type: 'string', description: `新的截止日期。${DATE_DESC}，不能早于开始日期` },
+        direction: {
+          type: 'string',
+          enum: ['increase', 'decrease'],
+          description: '往哪个方向走',
+        },
+      },
+      required: ['goal'],
+    },
+  },
+  {
+    name: 'set_goal_review',
+    description: `${WRITE_PREFIX}写或改一个目标的回顾备注（进行中、已达成、已放弃都能写）。每次保存都会在修改记录里留一条，旧的不会被覆盖。**动手前先把当前备注原文说给用户听**，改完的版本一字不差地告诉他。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: '目标的名字或 id' },
+        text: {
+          type: 'string',
+          description: '完整的备注文本。传空字符串表示清空备注',
+        },
+      },
+      required: ['goal', 'text'],
     },
   },
 ];
@@ -1257,12 +1294,27 @@ async function toolGetGoals(): Promise<ToolOutcome> {
         current: g.current === null ? null : roundTo(g.current),
         target: g.target,
         direction: g.direction === 'increase' ? '往上' : '往下',
+        startDate: g.startDate,
         targetDate: g.targetDate,
-        achieved: g.current === null ? null : goalAchieved(g.direction, g.target, g.current),
+        // 四态用同一个口径：锁存过的达成不会因为当前值回弹而变回「进行中」
+        status:
+          g.status === 'abandoned'
+            ? '已放弃'
+            : g.status === 'achieved'
+              ? '已达成'
+              : g.achieved
+                ? '已达标（待收进成就）'
+                : '进行中',
+        achieved: g.achieved,
+        achievedAt: g.achievedAt,
+        closedAt: g.closedAt === null ? null : toDateStr(new Date(g.closedAt)),
+        review: g.review,
         gap:
-          g.current === null
-            ? null
-            : roundTo(Math.abs(g.target - g.current)),
+          g.achieved
+            ? 0
+            : g.current === null
+              ? null
+              : roundTo(Math.abs(g.target - g.current)),
       })),
     },
     label: '当前目标',
@@ -3386,8 +3438,9 @@ async function planUpdateGoalStatus(args: Args): Promise<PrepareResult> {
         { label: '状态', from: GOAL_STATUS_LABEL[goal.status], value: GOAL_STATUS_LABEL[status] },
       ],
       apply: async () => {
-        // 只改 status 一个字段
-        await updateGoal(goal.id, { status });
+        // 走 repo 的状态补丁：标成达成时写下达标日和收进成就的时间，
+        // 而不是只改一个 status —— 否则回顾页没有「哪天做到的」
+        await setGoalStatus(goal.id, status);
         const after = await getGoal(goal.id);
         return {
           label: `目标「${goal.title}」${GOAL_STATUS_LABEL[status]}`,
@@ -3396,6 +3449,185 @@ async function planUpdateGoalStatus(args: Args): Promise<PrepareResult> {
             title: goal.title,
             status: after ? GOAL_STATUS_LABEL[after.status] : GOAL_STATUS_LABEL[status],
             note_msg: '已经写进目标',
+          },
+        };
+      },
+    },
+  };
+}
+
+const GOAL_EDIT_FIELDS = ['goal', 'title', 'targetValue', 'targetDate', 'direction'];
+
+/**
+ * 改目标设定。起点值和开始日期**刻意不支持** ——
+ * 起点是创建那一刻的读数（进度百分比的分母），后改等于把「已经走了多远」
+ * 重算一遍；开始日期则决定趋势窗口和目标期长度。
+ * 这两项要变，正确做法是「再来一次」建一个新目标。
+ */
+async function planUpdateGoal(args: Args): Promise<PrepareResult> {
+  const NAME = 'update_goal';
+  const LABEL = '改目标';
+  const q = readString(args, 'goal');
+  if (q === null) return plain(NAME, LABEL, { error: '必须给 goal（目标名或 id）' });
+
+  const m = resolveGoal(q, await listGoals(true));
+  if (!m.ok) {
+    return plain(NAME, LABEL, {
+      error: m.error,
+      ...(m.candidates.length > 0 ? { candidates: m.candidates } : {}),
+    });
+  }
+  const goal = m.goal;
+  const unit = GOAL_METRIC_UNIT[goal.metric];
+  const patch: Partial<Goal> = {};
+  const rows: WriteRow[] = [];
+
+  const title = readString(args, 'title');
+  if (title !== null && title !== goal.title) {
+    patch.title = title;
+    rows.push({ label: '名字', from: goal.title, value: title });
+  }
+
+  const target = readNumber(args, 'targetValue');
+  if (target === 'bad') return plain(NAME, LABEL, { error: 'targetValue 要是数字' });
+  if (target !== null) {
+    const err = rangeError(
+      target,
+      GOAL_VALUE_RANGE[goal.metric][0],
+      GOAL_VALUE_RANGE[goal.metric][1],
+      '目标值',
+    );
+    if (err !== null) return plain(NAME, LABEL, { error: err });
+    if (target !== goal.targetValue) {
+      patch.targetValue = target;
+      rows.push({
+        label: '目标值',
+        from: `${goal.targetValue}${unit}`,
+        value: `${target}${unit}`,
+      });
+    }
+  }
+
+  const direction = readEnum(args, 'direction', ['increase', 'decrease'] as const);
+  if (direction === 'bad') {
+    return plain(NAME, LABEL, { error: 'direction 只能是 increase 或 decrease' });
+  }
+  if (direction !== null && direction !== goal.direction) {
+    patch.direction = direction;
+    rows.push({
+      label: '方向',
+      from: goal.direction === 'increase' ? '往上' : '往下',
+      value: direction === 'increase' ? '往上' : '往下',
+    });
+  }
+
+  if (args['targetDate'] !== undefined && args['targetDate'] !== null) {
+    const d = readDateOrError(args, 'targetDate');
+    if (typeof d === 'string') return plain(NAME, LABEL, { error: d });
+    const targetDate = toDateStr(d);
+    if (targetDate < goal.startDate) {
+      return plain(NAME, LABEL, {
+        error: `新的截止日期 ${targetDate} 早于目标开始日期 ${goal.startDate}`,
+      });
+    }
+    if (targetDate !== goal.targetDate) {
+      patch.targetDate = targetDate;
+      rows.push({ label: '截止', from: goal.targetDate, value: targetDate });
+    }
+  }
+
+  // 方向换了、目标值没给时，新旧组合可能是反的（往上却设了个低于起点的目标）
+  const nextDir = patch.direction ?? goal.direction;
+  const nextTarget = patch.targetValue ?? goal.targetValue;
+  if (nextDir === 'increase' && nextTarget < goal.startValue) {
+    return plain(NAME, LABEL, {
+      error: `方向是往上，但目标值 ${nextTarget} 低于起点值 ${goal.startValue}`,
+    });
+  }
+  if (nextDir === 'decrease' && nextTarget > goal.startValue) {
+    return plain(NAME, LABEL, {
+      error: `方向是往下，但目标值 ${nextTarget} 高于起点值 ${goal.startValue}`,
+    });
+  }
+
+  if (rows.length === 0) {
+    return plain(NAME, LABEL, { note: `「${goal.title}」没有改动` }, true);
+  }
+
+  const ignored = extraFields(args, GOAL_EDIT_FIELDS);
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '修改目标',
+      label: `修改目标「${goal.title}」`,
+      rows,
+      ...(ignored.length > 0 ? { warning: ignoredNote(ignored) } : {}),
+      apply: async () => {
+        await updateGoal(goal.id, patch);
+        const after = await getGoal(goal.id);
+        return {
+          label: `修改目标「${goal.title}」`,
+          payload: {
+            id: goal.id,
+            title: after?.title ?? goal.title,
+            targetValue: after?.targetValue ?? goal.targetValue,
+            targetDate: after?.targetDate ?? goal.targetDate,
+            direction: after?.direction ?? goal.direction,
+            status: after ? GOAL_STATUS_LABEL[after.status] : GOAL_STATUS_LABEL[goal.status],
+            note_msg: '已经写进目标',
+          },
+        };
+      },
+    },
+  };
+}
+
+/**
+ * 写/改回顾备注。`text` 允许空字符串（= 清空），所以不能用 readString ——
+ * 那个函数把空串当「没给」。
+ */
+async function planSetGoalReview(args: Args): Promise<PrepareResult> {
+  const NAME = 'set_goal_review';
+  const LABEL = '写回顾备注';
+  const q = readString(args, 'goal');
+  if (q === null) return plain(NAME, LABEL, { error: '必须给 goal（目标名或 id）' });
+  const raw = args['text'];
+  if (typeof raw !== 'string') return plain(NAME, LABEL, { error: '必须给 text（备注文本）' });
+  const text = raw.trim();
+
+  const m = resolveGoal(q, await listGoals(true));
+  if (!m.ok) {
+    return plain(NAME, LABEL, {
+      error: m.error,
+      ...(m.candidates.length > 0 ? { candidates: m.candidates } : {}),
+    });
+  }
+  const goal = m.goal;
+  const current = (goal.review ?? '').trim();
+  if (text === current) {
+    return plain(NAME, LABEL, { note: `「${goal.title}」的回顾备注没有变化，未改动` }, true);
+  }
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '回顾备注',
+      label: `写「${goal.title}」的回顾备注`,
+      rows: [
+        { label: '目标', value: goal.title },
+        { label: '备注', from: current || '（空）', value: text || '（清空）' },
+      ],
+      apply: async () => {
+        await setGoalReview(goal.id, text, 'ai');
+        return {
+          label: `写「${goal.title}」的回顾备注`,
+          payload: {
+            id: goal.id,
+            title: goal.title,
+            review: text,
+            note_msg: '已经写进目标，旧的版本保留在修改记录里',
           },
         };
       },
@@ -3417,6 +3649,8 @@ const WRITE_PLANS: Record<string, (args: Args) => Promise<PrepareResult>> = {
   update_derived_metric: planUpdateDerivedMetric,
   create_goal: planCreateGoal,
   update_goal_status: planUpdateGoalStatus,
+  update_goal: planUpdateGoal,
+  set_goal_review: planSetGoalReview,
 };
 
 const WRITE_LABELS: Record<string, string> = {
@@ -3432,6 +3666,8 @@ const WRITE_LABELS: Record<string, string> = {
   update_derived_metric: '改自动指标',
   create_goal: '新建目标',
   update_goal_status: '修改目标状态',
+  update_goal: '修改目标',
+  set_goal_review: '写回顾备注',
 };
 
 /**

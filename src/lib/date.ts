@@ -120,6 +120,18 @@ export function humanDay(ms: Millis | DateStr): string {
   return `${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
+/**
+ * 档案里用的绝对日期：今年的写「M月D日」，往年的补上年份。
+ *
+ * 成就档案里的日期是「什么时候发生的」，不是「离今天多久」——
+ * `humanDay` 的「昨天/3天前」只适合列表里的最近记录。
+ */
+export function shortDay(ms: Millis | DateStr): string {
+  const d = typeof ms === 'number' ? new Date(ms) : fromDateStr(ms);
+  const md = `${d.getMonth() + 1}月${d.getDate()}日`;
+  return d.getFullYear() === new Date().getFullYear() ? md : `${d.getFullYear()}年${md}`;
+}
+
 export function formatDuration(ms: Millis): string {
   const totalMin = Math.max(0, Math.round(ms / 60_000));
   if (totalMin < 60) return `${totalMin} 分钟`;

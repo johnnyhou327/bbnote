@@ -88,6 +88,8 @@ const {
   upsertBodyMetric,
   createGoal,
   deleteGoal,
+  getGoal,
+  markGoalAchievements,
   getWorkoutLogInRange,
   listBodyMetrics,
   listExercises,
@@ -114,6 +116,11 @@ const {
   setActiveProvider,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
+// 达成横幅是一个全局队列。测试要能手动塞一条、并在用例之间清空 ——
+// 上一条横幅飘到下一个用例里，会让「没达成时不该有横幅」那类断言骗人
+const { announceAchievements, resetAchievementQueue } = await import(
+  '../src/lib/achievementBanner'
+);
 const { MUSCLE_GROUP_LABEL } = await import('../src/db/types');
 const { todayStr, humanDay, ageOn } = await import('../src/lib/date');
 const { caliperBodyFat } = await import('../src/lib/bodyFat');
@@ -1894,6 +1901,232 @@ async function main() {
     check('关闭后新跟踪的动作出现在列表里', has('引体向上'), `实际：${text().slice(0, 260)}`);
   });
 
+  console.log('\n▸ 目标：锁存与成就档案');
+  await step('目标：锁存与成就档案', async () => {
+    resetAchievementQueue();
+
+    // 一条「降到 78kg」：05-02 达标，05-03 回弹到 78.4。这正是用户报的那种情况
+    await upsertBodyMetric('2026-05-01', { weightKg: 79, bodyFatPct: null });
+    await upsertBodyMetric('2026-05-02', { weightKg: 78, bodyFatPct: null });
+    await upsertBodyMetric('2026-05-03', { weightKg: 78.4, bodyFatPct: null });
+    const latchGoal = await createGoal({
+      title: '降到 78kg', metric: 'weight', exerciseId: null,
+      startValue: 80, targetValue: 78,
+      startDate: '2026-05-01', targetDate: '2026-06-01',
+      direction: 'decrease', status: 'active',
+    });
+    await act(async () => {
+      await markGoalAchievements();
+    });
+    await settle();
+    eq(
+      '写库时记下第一次达标的日期',
+      (await getGoal(latchGoal.id))?.achievedAt,
+      '2026-05-02',
+    );
+
+    // 横幅：达成那一刻出现一次，点一下去回顾
+    announceAchievements([(await getGoal(latchGoal.id))!]);
+    await settle();
+    check('达成时出现横幅', has('目标达成 · 降到 78kg'), `实际：${text().slice(0, 200)}`);
+
+    await clickTab('目标');
+    check('顶栏数出「待收进成就」', has('待收进成就'), `实际：${text().slice(0, 160)}`);
+    const cardOf = (title: string) =>
+      [...rootEl.querySelectorAll('button.card')].find((n) =>
+        (n.textContent ?? '').includes(title),
+      );
+    // 卡片下面那排按钮（收进成就 / 延期 / 结束 / 先放着）是卡片的兄弟节点，
+    // 不嵌在卡片里 —— 按钮套按钮在 HTML 里不合法，点了会冒泡成「打开编辑」
+    const clickCardAction = async (cardTitle: string, label: string) => {
+      const card = cardOf(cardTitle);
+      const btn = card?.parentElement
+        ? [...card.parentElement.querySelectorAll('button')].find(
+            (b) => (b.textContent ?? '').trim() === label,
+          )
+        : undefined;
+      if (!btn) throw new Error(`找不到「${cardTitle}」卡片下的按钮：${label}`);
+      await act(async () => {
+        btn.click();
+      });
+      await settle();
+    };
+    check(
+      '达标但未归档：卡片标「已达成」',
+      cardOf('降到 78kg')?.textContent?.includes('✓ 已达成') === true,
+      `实际：${cardOf('降到 78kg')?.textContent?.slice(0, 200)}`,
+    );
+    check('卡片下面有「收进成就」按钮', has('✓ 收进成就'));
+
+    // 第二天称出 78.4 —— 不能自己变回进行中
+    await act(async () => {
+      await upsertBodyMetric('2026-05-04', { weightKg: 78.6, bodyFatPct: null });
+    });
+    await settle();
+    check(
+      '回弹到 78.6 后仍是已达成',
+      cardOf('降到 78kg')?.textContent?.includes('✓ 已达成') === true,
+      `实际：${cardOf('降到 78kg')?.textContent?.slice(0, 200)}`,
+    );
+    eq(
+      '回弹后达标日仍是第一天',
+      (await getGoal(latchGoal.id))?.achievedAt,
+      '2026-05-02',
+    );
+
+    // 收进成就先弹确认，确认前不动库
+    await clickExactButton('✓ 收进成就');
+    check('收进成就先弹确认', dialogOpen());
+    eq('确认之前状态没变', (await getGoal(latchGoal.id))?.status, 'active');
+    await clickDialogButton('收进成就');
+    eq('确认后状态是已达成', (await getGoal(latchGoal.id))?.status, 'achieved');
+    check('归档后卡片移进成就档案', await waitFor(() => has('成就档案')));
+    check('不再催「收进成就」', !has('✓ 收进成就'), `实际：${text().slice(0, 240)}`);
+
+    // —— 成就档案全量页 ——
+    await clickRow('全部回顾');
+    eq('打开成就档案', headerTitle(), '成就档案');
+    check('统计里有达成率', has('达成率'));
+    check('达成率 100%', has('100%'), `实际：${text().slice(0, 260)}`);
+    check('统计里有平均提前', has('平均提前') && has('30 天'), `实际：${text().slice(0, 300)}`);
+    check('列出达成的目标', has('降到 78kg'));
+    check('写出达标日与达标值', has('5月2日 达标') && has('78kg'), `实际：${text().slice(0, 300)}`);
+
+    await clickSeg('已放弃 0');
+    check('切到「已放弃」是空的', has('没有这一类'), `实际：${text().slice(0, 240)}`);
+    await clickSeg('已达成 1');
+
+    // —— 回顾页 ——
+    await clickRow('降到 78kg');
+    eq('打开回顾页', headerTitle(), '降到78kg');
+    check('回顾页有结果块', has('结果'));
+    check('结果写的是达标值', has('达标 · 目标 78kg'), `实际：${text().slice(0, 300)}`);
+    check('结果写了用时', has('用时 2 天'), `实际：${text().slice(0, 300)}`);
+    check('写出这段时期做了什么', has('这段时间你做了什么'));
+    check(
+      '统计出记录天数',
+      await waitFor(() => has('记录了 2 天')),
+      `实际：${text().slice(0, 400)}`,
+    );
+    check('有回顾备注入口', has('写备注'));
+
+    // 备注可改、每次留痕
+    await clickExactButton('写备注');
+    check('备注弹层打开', dialogOpen());
+    await typeIntoTextarea('回顾备注', '第一版：每周三次，睡眠不足的两周没进展。');
+    await clickDialogButton('保存');
+    check('备注显示出来', has('第一版：每周三次，睡眠不足的两周没进展。'));
+    eq('备注落库', (await getGoal(latchGoal.id))?.review, '第一版：每周三次，睡眠不足的两周没进展。');
+    eq('第一次提交也留一条', (await getGoal(latchGoal.id))?.reviewHistory?.length, 1);
+
+    await clickExactButton('修改备注');
+    await typeIntoTextarea('回顾备注', '第二版：改成每周三次加一组硬拉，有用。');
+    await clickDialogButton('保存');
+    check('改后的文本显示', has('第二版：改成每周三次加一组硬拉，有用。'));
+    eq('两次提交都在', (await getGoal(latchGoal.id))?.reviewHistory?.length, 2);
+    await clickExactButton('修改记录 2');
+    check('修改记录列出旧版本', has('第一版：每周三次'));
+    check('修改记录标出当前版本', has('当前'));
+    await clickDialogButton('关闭');
+
+    // 再来一次：沿用指标与目标值，起点重新取当前值
+    await clickExactButton('再来一次');
+    check('「再来一次」打开预填表单', dialogOpen());
+    eq(
+      '预填了原名',
+      (rootEl.querySelector('[role="dialog"] input[aria-label="目标名称"]') as HTMLInputElement)?.value,
+      '降到 78kg',
+    );
+    eq(
+      '预填了目标值',
+      (rootEl.querySelector('[role="dialog"] input[aria-label="目标值"]') as HTMLInputElement)?.value,
+      '78',
+    );
+    await clickDialogButton('关闭');
+
+    // 回到目标页：到期三选
+    await clickAria('返回');
+    await clickAria('返回');
+    check('两次返回回到目标标签页', has('新建'), `实际：${text().slice(0, 160)}`);
+
+    let snoozeGoalId = '';
+    await act(async () => {
+      snoozeGoalId = (
+        await createGoal({
+          title: '到期·先放着', metric: 'weight', exerciseId: null,
+          startValue: 90, targetValue: 60,
+          startDate: '2024-01-01', targetDate: '2024-06-01',
+          direction: 'decrease', status: 'active',
+        })
+      ).id;
+    });
+    await settle();
+    check('到期未达标给出三个选择', has('延期') && has('结束') && has('先放着'));
+    await clickExactButton('先放着');
+    // 卡片标题本身就叫「到期·先放着」，不能用 has 判 —— 要看按钮还在不在
+    const nagButtons = () =>
+      [...rootEl.querySelectorAll('button')].filter((b) => {
+        const t = (b.textContent ?? '').trim();
+        return t === '先放着' || t === '延期';
+      }).length;
+    check('先放着之后不再追问', nagButtons() === 0, `实际：${text().slice(0, 240)}`);
+    check('先放着写进库', Boolean((await getGoal(snoozeGoalId))?.expirySnoozedUntil));
+
+    let extendGoalId = '';
+    await act(async () => {
+      extendGoalId = (
+        await createGoal({
+          title: '到期·延期', metric: 'weight', exerciseId: null,
+          startValue: 90, targetValue: 60,
+          startDate: '2024-01-01', targetDate: '2024-06-01',
+          direction: 'decrease', status: 'active',
+        })
+      ).id;
+    });
+    await settle();
+    await clickCardAction('到期·延期', '延期');
+    check('延期弹层打开', dialogOpen());
+    await typeInto('新的截止日期', '2099-01-01');
+    await clickDialogButton('确定');
+    eq('延期改的是截止日', (await getGoal(extendGoalId))?.targetDate, '2099-01-01');
+    eq('延期不会顺手结束目标', (await getGoal(extendGoalId))?.status, 'active');
+
+    let endGoalId = '';
+    await act(async () => {
+      endGoalId = (
+        await createGoal({
+          title: '到期·结束', metric: 'weight', exerciseId: null,
+          startValue: 90, targetValue: 60,
+          startDate: '2024-01-01', targetDate: '2024-06-01',
+          direction: 'decrease', status: 'active',
+        })
+      ).id;
+    });
+    await settle();
+    await clickCardAction('到期·结束', '结束');
+    check('结束前先确认', dialogOpen());
+    await clickDialogButton('结束');
+    eq('结束后状态是已放弃', (await getGoal(endGoalId))?.status, 'abandoned');
+    check('已放弃的目标也进成就档案', has('成就档案'), `实际：${text().slice(0, 300)}`);
+
+    // 横幅点一下能去回顾页。先清空队列：第一条横幅如果还在，点掉的只是它
+    const goBack = cardOf('降到 78kg');
+    check('归档目标的卡片已经不在进行中列表里', !goBack);
+    resetAchievementQueue();
+    announceAchievements([(await getGoal(latchGoal.id))!]);
+    await settle();
+    const bannerBtn = [...rootEl.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes('目标达成 · 降到 78kg'),
+    );
+    check('横幅还在', bannerBtn !== undefined, `实际：${text().slice(0, 240)}`);
+    await act(async () => {
+      (bannerBtn as HTMLElement | undefined)?.click();
+    });
+    await settle();
+    eq('点横幅进的是回顾页', headerTitle(), '降到78kg');
+    await clickAria('返回');
+  });
+
   console.log('\n▸ 动作库');
   await step('动作库', async () => {
     await clickTab('训练');
@@ -2639,7 +2872,7 @@ async function main() {
 
     // 第一次出站：带上了工具表，但还没有任何结果
     const tools = calls[0]?.body.tools as { type: string; function: { name: string } }[] | undefined;
-    eq('第一次出站就带上了工具表（7 读 + 12 写）', tools?.length, 19);
+    eq('第一次出站就带上了工具表（7 读 + 14 写）', tools?.length, 21);
     check('工具表里有 get_workouts', (tools ?? []).some((t) => t.function?.name === 'get_workouts'));
     check('写工具也在里面', (tools ?? []).some((t) => t.function?.name === 'create_exercise'));
     // 工具定义是每次请求都发出去的东西，Key 绝不能混进来
