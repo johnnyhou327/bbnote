@@ -1,5 +1,5 @@
 import type { BodyMetric, Goal, SetEntry } from '../db/types';
-import { estimate1RM, weeklyBuckets } from './calc';
+import { estimate1RM, latestBodyweightOf, weeklyBuckets } from './calc';
 import { recentWeekStarts, toDateStr } from './date';
 
 export interface MetricReading {
@@ -29,6 +29,8 @@ export function buildMetricReader(
   const fatHistory = metrics
     .filter((m) => typeof m.bodyFatPct === 'number' && (m.bodyFatPct ?? 0) > 0)
     .map((m) => ({ date: m.date, value: m.bodyFatPct as number }));
+
+  const bodyweightKg = latestBodyweightOf(metrics)?.kg ?? null;
 
   const setsByExercise = new Map<string, SetEntry[]>();
   for (const s of sets) {
@@ -65,7 +67,7 @@ export function buildMetricReader(
       }
       case 'weekly_volume': {
         const weeks = recentWeekStarts(12);
-        const buckets = weeklyBuckets(sets, weeks);
+        const buckets = weeklyBuckets(sets, weeks, undefined, bodyweightKg);
         const history = buckets.map((b) => ({
           date: toDateStr(b.weekStart),
           value: Math.round(b.volume),

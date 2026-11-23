@@ -9,14 +9,28 @@ import {
   updateSet,
   type StatsRange,
 } from '../db/repo';
-import { MUSCLE_GROUP_LABEL, type DateStr, type Exercise, type ID, type SetEntry } from '../db/types';
+import {
+  MUSCLE_GROUPS,
+  MUSCLE_GROUP_LABEL,
+  type DateStr,
+  type Exercise,
+  type ID,
+  type MuscleGroup,
+  type SetEntry,
+} from '../db/types';
 import { BodyFigure } from '../components/BodyFigure';
 import { CalendarMonth, type DayMark } from '../components/CalendarMonth';
 import { Segmented } from '../components/Segmented';
 import { BarChart } from '../components/charts/BarChart';
 import { ConfirmSheet, Empty, Header, Stat, StatRow } from '../components/ui';
 import { SetEditor, draftFromSet, parseDraft } from '../components/SetEditor';
-import { useExercises, useSession, useSessions, useTrainingStats } from '../hooks/useData';
+import {
+  useBodyMetrics,
+  useExercises,
+  useSession,
+  useSessions,
+  useTrainingStats,
+} from '../hooks/useData';
 import { useNav } from '../nav';
 import { formatDuration, formatTime, humanDay, toDateStr, todayStr } from '../lib/date';
 import { buildSessionLabels, realStartTime } from '../lib/sessionLabel';
@@ -24,7 +38,9 @@ import {
   APPROACH_RATIO,
   MUSCLE_LEVEL_LABEL,
   WEEKLY_SET_BAND,
+  bodyweightEstimateWarning,
   bySetOrder,
+  latestBodyweightOf,
   setVolume,
   workingSets,
 } from '../lib/calc';
@@ -39,10 +55,13 @@ import {
  * 混在一页会把「容量涨了但力量没涨」这个最重要的信号盖掉。
  */
 
-/** 一次训练的摘要（组数、容量、时长），日历和列表都要用 */
+/** 一次训练的摘要（组数、容量、时长、练了哪些部位），日历和列表都要用 */
 function useSessionSummaries() {
   const sessions = useSessions();
   const allSets = useLiveQuery(async () => (await db.sets.toArray()).filter((s) => !s.deletedAt), []);
+  // 含归档：历史里练过的动作后来被归档了，它练的是哪块肌肉还得查得到
+  const exercises = useExercises(true);
+  const metrics = useBodyMetrics();
 
   return useMemo(() => {
     if (!sessions || !allSets) return undefined;
@@ -52,19 +71,27 @@ function useSessionSummaries() {
       arr.push(s);
       byId.set(s.sessionId, arr);
     }
+    const muscleOf = new Map((exercises ?? []).map((e) => [e.id, e.muscleGroup]));
+    const bodyweightKg = metrics ? latestBodyweightOf(metrics)?.kg ?? null : null;
     return sessions.map((sess) => {
       const sets = byId.get(sess.id) ?? [];
       const working = workingSets(sets);
+      // 主肌群去重后按 MUSCLE_GROUPS 的固定顺序排 —— 顺序跟着动作出现先后走的话，
+      // 同一份数据两次渲染都可能不同
+      const muscles: MuscleGroup[] = MUSCLE_GROUPS.filter((m) =>
+        working.some((s) => muscleOf.get(s.exerciseId) === m),
+      );
       return {
         session: sess,
         sets,
         setCount: working.length,
-        volume: working.reduce((n, s) => n + setVolume(s), 0),
+        muscles,
+        volume: working.reduce((n, s) => n + setVolume(s, bodyweightKg), 0),
         // 没结束的训练算不出时长。endedAt 为空时这里是 0，界面上不能写「0 分钟」
         durationMs: (sess.endedAt ?? sess.startedAt) - sess.startedAt,
       };
     });
-  }, [sessions, allSets]);
+  }, [sessions, allSets, exercises, metrics]);
 }
 
 type Summary = NonNullable<ReturnType<typeof useSessionSummaries>>[number];
@@ -159,6 +186,12 @@ function CalendarPane({ summaries }: { summaries: Summary[] }) {
 
   const dayList = summaries.filter((s) => toDateStr(new Date(s.session.startedAt)) === selected);
   const daySets = dayList.reduce((n, s) => n + s.setCount, 0);
+  // 这一天的容量里如果掺了按体重估算的组，体重太久没更新时要提醒一句
+  const metrics = useBodyMetrics() ?? [];
+  const bodyweightWarning = bodyweightEstimateWarning(
+    dayList.flatMap((s) => s.sets),
+    metrics,
+  );
 
   return (
     <>
@@ -193,6 +226,8 @@ function CalendarPane({ summaries }: { summaries: Summary[] }) {
                   <div className="row__sub">
                     {at !== null && `${formatTime(at)} 开始 · `}
                     {s.setCount} 组
+                    {s.muscles.length > 0 &&
+                      ` · ${s.muscles.map((m) => MUSCLE_GROUP_LABEL[m]).join(' · ')}`}
                     {s.volume > 0 && ` · ${Math.round(s.volume).toLocaleString('zh-CN')} kg`}
                     {s.durationMs > 0 && ` · ${formatDuration(s.durationMs)}`}
                   </div>
@@ -204,6 +239,15 @@ function CalendarPane({ summaries }: { summaries: Summary[] }) {
               </button>
             );
           })}
+        </div>
+      )}
+
+      {bodyweightWarning && (
+        <div
+          className="card__hint"
+          style={{ marginTop: 10, lineHeight: 1.6, color: 'var(--text-faint)' }}
+        >
+          {bodyweightWarning}
         </div>
       )}
     </>
@@ -272,10 +316,24 @@ function StatsPane() {
               label="总容量"
               value={load.tonnage > 0 ? Math.round(load.tonnage).toLocaleString('zh-CN') : '—'}
               unit={load.tonnage > 0 ? 'kg' : undefined}
-              hint="自重动作不计"
+              hint="引体等含自重"
             />
           </StatRow>
         </div>
+        {stats.bodyweightWarning && (
+          <div
+            style={{
+              marginTop: 12,
+              paddingTop: 10,
+              borderTop: '1px solid var(--border)',
+              fontSize: 12.5,
+              color: 'var(--text-faint)',
+              lineHeight: 1.5,
+            }}
+          >
+            {stats.bodyweightWarning}
+          </div>
+        )}
       </div>
 
       {/* 图在上面、表在下面，不分两个视图、也不做切换。
@@ -550,6 +608,8 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
 
       {editing && (
         <SetEditor
+          // 理由同记录页：草稿只在挂载时取一次，换一组靠 key 重挂载
+          key={editing.id}
           metricType={exerciseById.get(editing.exerciseId)?.metricType ?? 'weight_reps'}
           equipment={exerciseById.get(editing.exerciseId)?.equipment ?? 'barbell'}
           draft={draftFromSet(editing)}

@@ -10,7 +10,8 @@ import {
   type SetEntry,
   type WorkoutSession,
 } from '../db/types';
-import { startOfWeek, weekKey } from './date';
+import { seedKeyOf } from '../db/seed';
+import { daysBetween, startOfWeek, todayStr, weekKey } from './date';
 
 // ─────────────────────────────────────────────────────────
 // 估算 1RM
@@ -45,9 +46,36 @@ export function roundTo(n: number, decimals = 1): number {
 // 训练容量
 // ─────────────────────────────────────────────────────────
 
-/** 单组容量 = 重量 × 次数。自重动作（weightKg 为 0）结果为 0 */
-export function setVolume(s: SetEntry): number {
-  return (s.weightKg ?? 0) * (s.reps ?? 0);
+/**
+ * 按 100% 体重计入容量的自重动作（Hevy 口径）。
+ *
+ * 只认**内置种子动作**的 id：用户自建的「引体向上」不自动算体重 ——
+ * 名称可以随便起，按名字匹配迟早把「俯卧撑」也算进去。俯卧撑这类部分自重
+ * 动作同样不计，因为实际承担了多少体重取决于姿势，乘全体重是假精确。
+ */
+export const BODYWEIGHT_VOLUME_SEED_KEYS: readonly string[] = [
+  'pullup',
+  'chinup',
+  'dip',
+  'handstand-pushup',
+];
+
+/** 这个动作是否按 100% 体重计入容量。是返回 1，否则 0 */
+export function bodyweightVolumeFactor(exerciseId: ID): 0 | 1 {
+  const key = seedKeyOf(exerciseId);
+  return key !== null && BODYWEIGHT_VOLUME_SEED_KEYS.includes(key) ? 1 : 0;
+}
+
+/** 单组容量 = 有效重量 × 次数。自重动作（weightKg 为 0）默认结果为 0 */
+export function setVolume(
+  s: SetEntry,
+  bodyweightKg: number | null = null,
+): number {
+  const bw =
+    bodyweightKg !== null && bodyweightKg > 0 && bodyweightVolumeFactor(s.exerciseId) === 1
+      ? bodyweightKg
+      : 0;
+  return ((s.weightKg ?? 0) + bw) * (s.reps ?? 0);
 }
 
 /** 只统计非热身组 —— 热身组是准备工作，不是训练刺激 */
@@ -66,8 +94,54 @@ export function bySetOrder(a: SetEntry, b: SetEntry): number {
   return a.completedAt - b.completedAt || a.setIndex - b.setIndex;
 }
 
-export function totalVolume(sets: SetEntry[]): number {
-  return workingSets(sets).reduce((sum, s) => sum + setVolume(s), 0);
+export function totalVolume(
+  sets: SetEntry[],
+  bodyweightKg: number | null = null,
+): number {
+  return workingSets(sets).reduce((sum, s) => sum + setVolume(s, bodyweightKg), 0);
+}
+
+export interface LatestBodyweight {
+  kg: number;
+  date: DateStr;
+}
+
+/** 最新一次有数值的体重。没有记录返回 null */
+export function latestBodyweightOf(metrics: BodyMetric[]): LatestBodyweight | null {
+  let latest: LatestBodyweight | null = null;
+  for (const m of metrics) {
+    const kg = m.weightKg;
+    if (typeof kg !== 'number' || !(kg > 0)) continue;
+    if (!latest || m.date > latest.date) latest = { kg, date: m.date };
+  }
+  return latest;
+}
+
+/** 体重多久没更新就该提醒一次。太久以前的体重估当前自重容量，误差会肉眼可见 */
+export const BODYWEIGHT_STALE_DAYS = 10;
+
+/**
+ * 自重容量估算的提醒文案。不该提醒时返回 null。
+ *
+ * 只在「这批组里真的有按体重计容量的动作」时才说 —— 一句和当前数据无关的
+ * 「该称体重了」，在用户刚练完深蹲时只会被当成噪音。
+ */
+export function bodyweightEstimateWarning(
+  sets: SetEntry[],
+  metrics: BodyMetric[],
+  today: DateStr = todayStr(),
+): string | null {
+  const relevant = workingSets(sets).some(
+    (s) => bodyweightVolumeFactor(s.exerciseId) === 1,
+  );
+  if (!relevant) return null;
+  const latest = latestBodyweightOf(metrics);
+  if (!latest) {
+    return '还没有记录体重，引体、双杠臂屈伸这类自重动作的容量按 0 计 —— 记一次体重就能算进去。';
+  }
+  const days = daysBetween(latest.date, today);
+  if (days <= BODYWEIGHT_STALE_DAYS) return null;
+  return `最新体重是 ${days} 天前记录的（${latest.kg}kg）。引体、反手引体、双杠臂屈伸、倒立撑按它估算容量，可能有偏差 —— 建议更新一下体重。`;
 }
 
 export interface WeeklyBucket {
@@ -90,6 +164,8 @@ export function weeklyBuckets(
   weeks: Date[],
   /** 不需要按肌群拆分时可以省略 */
   muscleOf: (exerciseId: string) => MuscleGroup | undefined = () => undefined,
+  /** 最新体重。引体等按体重计入的动作靠它算容量 */
+  bodyweightKg: number | null = null,
 ): WeeklyBucket[] {
   const buckets: WeeklyBucket[] = weeks.map((weekStart) => ({
     weekStart,
@@ -103,7 +179,7 @@ export function weeklyBuckets(
   for (const s of workingSets(sets)) {
     const bucket = index.get(weekKey(new Date(s.completedAt)));
     if (!bucket) continue;
-    bucket.volume += setVolume(s);
+    bucket.volume += setVolume(s, bodyweightKg);
     bucket.setCount += 1;
     const m = muscleOf(s.exerciseId);
     if (m) bucket.byMuscle[m] = (bucket.byMuscle[m] ?? 0) + 1;
@@ -246,6 +322,8 @@ export function muscleLoadWindow(
   from: Date,
   to: Date,
   muscleWeights: (exerciseId: ID) => MuscleWeight[] | undefined = () => undefined,
+  /** 最新体重。引体等按体重计入的动作靠它算容量 */
+  bodyweightKg: number | null = null,
 ): MuscleLoadWindow {
   const byMuscle = new Map<MuscleGroup, MuscleLoad>(
     MUSCLE_GROUPS.map((m) => [
@@ -275,7 +353,7 @@ export function muscleLoadWindow(
     if (!(s.completedAt >= fromMs && s.completedAt < toMs)) continue;
     window.setCount += 1;
 
-    const vol = setVolume(s);
+    const vol = setVolume(s, bodyweightKg);
     // 先记原始量再判能不能归类：动作被删掉的组仍然是人真举起来的重量，
     // 算「练了多重」时必须算进去（只是不知道该记到哪个部位上）
     window.tonnage += vol;

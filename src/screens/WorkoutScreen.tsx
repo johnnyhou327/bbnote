@@ -2,11 +2,21 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
 import { Header, Stat, StatRow } from '../components/ui';
 import { AppIcon } from '../components/icons';
-import { useActiveSession, useSettings, useThisWeekSets } from '../hooks/useData';
+import {
+  useActiveSession,
+  useBodyMetrics,
+  useSettings,
+  useThisWeekSets,
+} from '../hooks/useData';
 import { useNow } from '../hooks/useNow';
 import { useNav } from '../nav';
 import { formatDuration, formatTime } from '../lib/date';
-import { totalVolume, workingSets } from '../lib/calc';
+import {
+  bodyweightEstimateWarning,
+  latestBodyweightOf,
+  totalVolume,
+  workingSets,
+} from '../lib/calc';
 import { isNative } from '../lib/platform';
 
 const BACKUP_INTERVAL_MS = 7 * 86_400_000;
@@ -23,7 +33,11 @@ export function WorkoutScreen() {
 
   const sets = weekSets ?? [];
   const working = workingSets(sets);
-  const volume = totalVolume(sets);
+  // 引体、双杠臂屈伸、倒立撑按最新体重计入容量；其余自重动作仍只算组数
+  const metrics = useBodyMetrics() ?? [];
+  const bodyweightKg = latestBodyweightOf(metrics)?.kg ?? null;
+  const volume = totalVolume(sets, bodyweightKg);
+  const bodyweightWarning = bodyweightEstimateWarning(sets, metrics);
   const distinctDays = new Set(working.map((s) => new Date(s.completedAt).toDateString())).size;
 
   const needBackup =
@@ -118,8 +132,22 @@ export function WorkoutScreen() {
                 lineHeight: 1.5,
               }}
             >
-              容量只统计负重动作。自重动作计入组数，不计入公斤数 —— 把引体向上的重量按 0 汇总，
-              数字会显得比实际少。
+              俯卧撑、卷腹这类自重动作只计入组数，不计入容量 —— 身体承担了多少体重取决于姿势，
+              乘全体重会得到假精确的数字。
+            </div>
+          )}
+          {bodyweightWarning && (
+            <div
+              style={{
+                marginTop: 12,
+                paddingTop: 10,
+                borderTop: '1px solid var(--border)',
+                fontSize: 12.5,
+                color: 'var(--text-faint)',
+                lineHeight: 1.5,
+              }}
+            >
+              {bodyweightWarning}
             </div>
           )}
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type { Equipment, MetricType, SetEntry } from '../db/types';
 import { WEIGHT_STEP } from '../db/types';
 import { Sheet } from './ui';
@@ -49,6 +49,7 @@ function Stepper({
         </button>
         <input
           className="input num"
+          aria-label={label}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           inputMode={inputMode}
@@ -97,8 +98,14 @@ export function SetEditor({
   onClose: () => void;
   title: string;
 }) {
+  // 草稿只在挂载时取一次。
+  //
+  // 不要用 effect 跟着 draft 走：调用方每次渲染都会现构造一个 draft 对象
+  // （draftFromSet(editing.set)），依赖一换 effect 就把用户正在敲的数字整段
+  // 冲回打开面板时的旧值。父页面里定时器每 20 秒走一次、liveQuery 一有写入
+  // 就重渲染，打得越快越容易赶上下一次重渲染 —— 真机上表现就是「输着输着
+  // 又跳回复制来的上一组」。换一组编辑靠调用方的 key 重新挂载。
   const [local, setLocal] = useState<SetDraft>(draft);
-  useEffect(() => setLocal(draft), [draft]);
 
   const showWeight = metricType === 'weight_reps' || metricType === 'weight_time';
   const showReps = metricType === 'weight_reps' || metricType === 'reps_only';
@@ -145,7 +152,9 @@ export function SetEditor({
           label="重量"
           suffix="kg"
           value={local.weightKg}
-          onChange={(v) => setLocal({ ...local, weightKg: v })}
+          // 一律用函数式更新：连打两个键时，第二次 onChange 必须叠在最新的
+          // 草稿上，不能用渲染时闭包里那份旧的 —— 否则后一次会把前一个字符抹掉
+          onChange={(v) => setLocal((prev) => ({ ...prev, weightKg: v }))}
           // 步长跟着器材走：杠铃最小 2.5kg（每边 1.25kg 片），哑铃 1kg，器械 5kg 一档
           step={WEIGHT_STEP[equipment] ?? 2.5}
         />
@@ -155,7 +164,7 @@ export function SetEditor({
           label="次数"
           suffix="次"
           value={local.reps}
-          onChange={(v) => setLocal({ ...local, reps: v })}
+          onChange={(v) => setLocal((prev) => ({ ...prev, reps: v }))}
           step={1}
           decimals={0}
           inputMode="numeric"
@@ -166,7 +175,7 @@ export function SetEditor({
           label="时长"
           suffix="秒"
           value={local.durationSec}
-          onChange={(v) => setLocal({ ...local, durationSec: v })}
+          onChange={(v) => setLocal((prev) => ({ ...prev, durationSec: v }))}
           step={5}
           decimals={0}
           inputMode="numeric"
@@ -181,7 +190,9 @@ export function SetEditor({
           <button
             key={r}
             className="btn"
-            onClick={() => setLocal({ ...local, rir: local.rir === r ? null : r })}
+            onClick={() =>
+              setLocal((prev) => ({ ...prev, rir: prev.rir === r ? null : r }))
+            }
             style={{
               flex: 1,
               minHeight: 44,
@@ -206,7 +217,7 @@ export function SetEditor({
           borderRadius: 'var(--radius-sm)',
           background: 'var(--surface-2)',
         }}
-        onClick={() => setLocal({ ...local, isWarmup: !local.isWarmup })}
+        onClick={() => setLocal((prev) => ({ ...prev, isWarmup: !prev.isWarmup }))}
       >
         <div className="row__main">
           <div className="row__title">热身组</div>

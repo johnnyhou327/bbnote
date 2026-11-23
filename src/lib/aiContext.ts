@@ -86,7 +86,7 @@ export interface AIContextSnapshot {
     volumeKg: number;
     /**
      * 各肌群的**组数**，按组数降序，只留大于零的。
-     * 不用容量：自重动作（引体、俯卧撑）容量恒为 0，只看容量会得出
+     * 不用容量：俯卧撑这类部分自重动作不计容量，只看容量会得出
      * 「背练得少」的错误结论，组数才是跨动作可比的
      */
     byMuscle: [MuscleGroup, number][];
@@ -345,8 +345,8 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
   } else {
     for (const w of weeks) {
       const top = w.byMuscle.slice(0, 3).filter(([, v]) => v > 0);
-      // 占比按**组数**算，不按容量 —— 自重动作容量为 0，按容量算会把
-      // 「背练得不少」显示成「背 0%」
+      // 占比按**组数**算，不按容量 —— 俯卧撑等部分自重动作容量为 0，
+      // 按容量算会把「背练得不少」显示成「背 0%」
       const share =
         w.setCount > 0 && top.length > 0
           ? `（${top.map(([g, v]) => `${MUSCLE_GROUP_LABEL[g]} ${Math.round((v / w.setCount) * 100)}%`).join(' ')}）`

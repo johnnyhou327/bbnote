@@ -63,6 +63,7 @@ const SEED_SPECS: SeedSpec[] = [
   // ── 肩 ──────────────────────────────────────────────
   { key: 'ohp', name: '站姿杠铃推举', nameEn: 'Overhead Press', muscleGroup: 'shoulders', secondaryMuscles: ['core'], equipment: 'barbell' },
   { key: 'db-shoulder-press', name: '坐姿哑铃推举', nameEn: 'Dumbbell Shoulder Press', muscleGroup: 'shoulders', equipment: 'dumbbell' },
+  { key: 'handstand-pushup', name: '倒立撑', nameEn: 'Handstand Push-up', muscleGroup: 'shoulders', secondaryMuscles: ['arms', 'core'], equipment: 'bodyweight', metricType: 'reps_only' },
   { key: 'lateral-raise', name: '哑铃侧平举', nameEn: 'Lateral Raise', muscleGroup: 'shoulders', equipment: 'dumbbell' },
   { key: 'rear-delt-fly', name: '俯身飞鸟', nameEn: 'Rear Delt Fly', muscleGroup: 'shoulders', equipment: 'dumbbell' },
   { key: 'upright-row', name: '直立划船', nameEn: 'Upright Row', muscleGroup: 'shoulders', equipment: 'barbell' },

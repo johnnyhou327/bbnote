@@ -77,7 +77,7 @@ setGlobal('matchMedia', matchMedia);
 
 // ── 导入应用（必须在环境就绪之后） ────────────────────────
 const { createRoot } = await import('react-dom/client');
-const { createElement, act } = await import('react');
+const { createElement, act, useState } = await import('react');
 const { default: App } = await import('../src/App');
 const {
   bootstrap,
@@ -122,7 +122,7 @@ const { announceAchievements, resetAchievementQueue } = await import(
   '../src/lib/achievementBanner'
 );
 const { MUSCLE_GROUP_LABEL } = await import('../src/db/types');
-const { todayStr, humanDay, ageOn } = await import('../src/lib/date');
+const { todayStr, humanDay, ageOn, addDays, toDateStr } = await import('../src/lib/date');
 const { caliperBodyFat } = await import('../src/lib/bodyFat');
 // 序号怎么数只有一处实现（lib/sessionLabel）—— 测试也用它，不另写一套数法
 const { buildSessionLabels } = await import('../src/lib/sessionLabel');
@@ -656,6 +656,7 @@ async function main() {
       `清单：${names.slice(0, 8).join('、')}`,
     );
     check('可选动作里有绳索夹胸', names.includes('绳索夹胸'));
+    check('内置的倒立撑在动作库里', names.includes('倒立撑'));
 
     await click('绳索夹胸');
     check('新动作已加入本次训练', has('绳索夹胸'));
@@ -704,6 +705,13 @@ async function main() {
     );
     check('今天单独标出来', rootEl.querySelector('.cal__day--today') !== null);
     check('选中那天列着当天练了什么', has('腿日 A'), `实际：${text().slice(0, 200)}`);
+    // 预览条目上要直接看出那天练了哪些部位（胸、背、腿……），
+    // 不用点进详情才知道。顺序跟肌群常量走：胸在前、腿在后
+    check(
+      '预览条目写着当天的训练部位',
+      has('4 组 · 胸 · 腿 · 1,800 kg'),
+      `实际：${text().slice(0, 260)}`,
+    );
     check('还没结束的训练标了「进行中」', has('进行中'));
 
     // 点一个没练过的日子。什么解释都不给的话，用户只会以为记录丢了
@@ -804,6 +812,79 @@ async function main() {
     eq('收尾后训练日又只剩今天那一格', rootEl.querySelectorAll('.cal__day--trained').length, 1);
   });
 
+  console.log('\n▸ 历史：自重容量与体重提醒');
+  await step('历史：自重容量与体重提醒', async () => {
+    // 引体这类 100% 自重的动作，容量 = 最新体重 × 次数。夹具里最新的体重是
+    // 2026-09-20 的 71.2kg，对测试运行日来说已经远超 10 天 —— 除了容量，
+    // 还该出一条「体重要更新了」的提醒。造一次今天的训练来验这两件事，
+    // 验完就删掉，别让后面的统计多算一次训练。
+    const pullupEx = (await listExercises()).find((e) => e.name === '引体向上')!;
+    const bwSessionId = 'ui-bw-session';
+    const bwWeId = 'ui-bw-we';
+    const bwToday = new Date();
+    const bwNoon = new Date(
+      bwToday.getFullYear(), bwToday.getMonth(), bwToday.getDate(), 12, 0,
+    ).getTime();
+    await db.sessions.add({
+      id: bwSessionId, startedAt: bwNoon, endedAt: bwNoon, status: 'completed',
+      title: '引体日', createdAt: bwNoon, updatedAt: bwNoon, deletedAt: null,
+    });
+    await db.workoutExercises.add({
+      id: bwWeId, sessionId: bwSessionId, exerciseId: pullupEx.id, order: 0,
+      exerciseNameSnapshot: '引体向上', createdAt: bwNoon, updatedAt: bwNoon, deletedAt: null,
+    });
+    await db.sets.add({
+      id: 'ui-bw-set', workoutExerciseId: bwWeId, sessionId: bwSessionId,
+      exerciseId: pullupEx.id, setIndex: 1, weightKg: 0, reps: 10, isWarmup: false,
+      completedAt: bwNoon, createdAt: bwNoon, updatedAt: bwNoon, deletedAt: null,
+    });
+    await settle();
+
+    // 把最新体重挪到 11 天前：是否触发提醒只由「距今天数」决定，不靠夹具里
+    // 固定的 2026-09 日期 —— 那会让这条断言随测试运行日漂移
+    const latestWeight = (await listBodyMetrics()).at(-1)!;
+    await db.bodyMetrics.update(latestWeight.id, {
+      date: toDateStr(addDays(new Date(), -11)),
+    });
+    await settle();
+
+    await clickCalDay((el) => el.classList.contains('cal__day--trained'), '今天');
+    check(
+      '引体按体重计入容量，预览里写出 712 kg（71.2×10）',
+      has('1 组 · 背 · 712 kg'),
+      `实际：${text().slice(0, 300)}`,
+    );
+    check(
+      '体重超过 10 天时给出估算偏差提醒',
+      has('最新体重是') && has('71.2kg'),
+      `实际：${text().slice(0, 400)}`,
+    );
+
+    // 记一次今天的体重，提醒应该立刻消失，容量改用新体重
+    const freshWeight = await upsertBodyMetric(todayStr(), {
+      weightKg: 71.5,
+      bodyFatPct: null,
+    });
+    await settle();
+    check(
+      '把体重更新到今天后提醒消失',
+      !has('最新体重是'),
+      `实际：${text().slice(0, 400)}`,
+    );
+    check(
+      '容量跟着换成最新体重（71.5×10）',
+      has('1 组 · 背 · 715 kg'),
+      `实际：${text().slice(0, 300)}`,
+    );
+
+    // 收尾：删掉这次训练和刚补的体重，并把最新体重挪回夹具原来的日期，
+    // 别影响后面的统计、目标与身体页步骤
+    await deleteSession(bwSessionId);
+    await db.bodyMetrics.delete(freshWeight.id);
+    await db.bodyMetrics.update(latestWeight.id, { date: '2026-09-20' });
+    await settle();
+  });
+
   console.log('\n▸ 历史：统计');
   await step('历史统计', async () => {
     await clickTab('历史');
@@ -830,7 +911,8 @@ async function main() {
       `实际：${text().slice(0, 260)}`,
     );
     check('组数标了不含热身', has('不含热身'));
-    check('容量标了自重不计', has('自重动作不计'));
+    // 口径变了：引体等四个动作现在按体重计入容量，提示语得跟着说清楚
+    check('容量标了引体等含自重', has('引体等含自重'), text().slice(0, 300));
 
     // 人体图这一版挂上来了。上一版这里断言的是「统计页没有人图」——
     // 那时图被推到下个版本，留着反向断言好让「图又长回来了」这件事有人看得见。
@@ -3837,6 +3919,50 @@ async function main() {
     await render(createElement(BodyFigure, { intensity: bw, setCount: 40 }));
     eq('自重窗口的容量是 0', muscleLoadWindow(many('fig-row', 40, 0), from, to, byExercise).totalVolume, 0);
     eq('容量为 0 也照样把背着色', fillOf('upper-back'), heatColorOf('in'));
+  });
+
+  // ── 组编辑面板不能被父组件的重渲染冲掉正在输入的数字 ──
+  // 真机上的反馈：新建一组（默认复制上一组的数值）后改重量/次数，输入得越快
+  // 越容易跳回修改前的旧值。根因是调用方每次渲染都现造一个 draft 对象，
+  // 组件里的 effect 跟着 draft 一比就把草稿重置了；父页面每 20 秒的计时器、
+  // liveQuery 的每次写入都会触发这种重渲染。这里让「父组件」真的每次重渲染
+  // 都传一个内容相同、引用不同、且还是旧值的 draft，把这条路径钉死。
+  console.log('\n▸ 组编辑：输入不被父组件重渲染冲掉');
+  await step('组编辑：输入不被父组件重渲染冲掉', async () => {
+    const { SetEditor } = await import('../src/components/SetEditor');
+    const EditorHarness = () => {
+      const [, setTick] = useState(0);
+      return createElement(
+        'div',
+        null,
+        createElement(
+          'button',
+          { onClick: () => setTick((t) => t + 1) },
+          '触发重渲染',
+        ),
+        createElement(SetEditor, {
+          metricType: 'weight_reps',
+          equipment: 'barbell',
+          title: '测试一组',
+          // 刻意每次渲染都新建一个对象，值仍是打开面板时的旧值
+          draft: { weightKg: '60', reps: '10', durationSec: '', rir: null, isWarmup: false },
+          onSave: () => {},
+          onClose: () => {},
+        }),
+      );
+    };
+    const inputValue = (label: string) =>
+      (rootEl.querySelector(`input[aria-label="${label}"]`) as HTMLInputElement | null)?.value;
+
+    await render(createElement(EditorHarness));
+    await typeInto('重量', '105');
+    await typeInto('次数', '6');
+    eq('改后的重量进了输入框', inputValue('重量'), '105');
+    eq('改后的次数进了输入框', inputValue('次数'), '6');
+
+    await clickExactButton('触发重渲染');
+    eq('父组件重渲染后，重量仍是刚输入的值', inputValue('重量'), '105');
+    eq('父组件重渲染后，次数仍是刚输入的值', inputValue('次数'), '6');
   });
 
   console.log('\n▸ 卸载');

@@ -17,12 +17,27 @@ import type { Exercise, ID, SetEntry, WorkoutExercise } from '../db/types';
 import { Header, Sheet, ConfirmSheet, Empty } from '../components/ui';
 import { ExercisePicker } from '../components/ExercisePicker';
 import { SetEditor, draftFromSet, parseDraft, type SetDraft } from '../components/SetEditor';
-import { useAllSets, useExercises, useSession, useSettings } from '../hooks/useData';
+import {
+  useAllSets,
+  useBodyMetrics,
+  useExercises,
+  useSession,
+  useSettings,
+} from '../hooks/useData';
 import { useNow } from '../hooks/useNow';
 import { useWakeLock } from '../hooks/useWakeLock';
 import { useNav } from '../nav';
 import { formatClock, formatDuration, formatTime } from '../lib/date';
-import { bySetOrder, computeRecord, detectPR, estimate1RM, roundTo, setVolume } from '../lib/calc';
+import {
+  bodyweightEstimateWarning,
+  bySetOrder,
+  computeRecord,
+  detectPR,
+  estimate1RM,
+  latestBodyweightOf,
+  roundTo,
+  setVolume,
+} from '../lib/calc';
 import { isNative } from '../lib/platform';
 
 /** 休息结束的提示音。iOS 上 navigator.vibrate 不可用，声音是唯一能穿透耳机/嘈杂环境的通道 */
@@ -127,6 +142,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
   const allSets = useAllSets();
   const exercises = useExercises(true);
   const settings = useSettings();
+  const metrics = useBodyMetrics() ?? [];
   const now = useNow(20_000);
 
   useWakeLock(true);
@@ -194,10 +210,13 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
     0,
   );
   const warmupTotal = totalSets - workingTotal;
-  const totalVolumeKg = [...setsByWe.values()]
-    .flat()
+  // 引体、反手引体、双杠臂屈伸、倒立撑按最新体重计入容量；其余自重动作只算组数
+  const bodyweightKg = latestBodyweightOf(metrics)?.kg ?? null;
+  const sessionSets = [...setsByWe.values()].flat();
+  const totalVolumeKg = sessionSets
     .filter((s) => !s.isWarmup)
-    .reduce((sum, s) => sum + setVolume(s), 0);
+    .reduce((sum, s) => sum + setVolume(s, bodyweightKg), 0);
+  const bodyweightWarning = bodyweightEstimateWarning(sessionSets, metrics);
 
   // PR 提示两秒后自动消失，不挡住后续操作
   useEffect(() => {
@@ -463,6 +482,12 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
               本次总容量 {Math.round(totalVolumeKg).toLocaleString('zh-CN')} kg
             </>
           )}
+          {bodyweightWarning && (
+            <>
+              <br />
+              {bodyweightWarning}
+            </>
+          )}
         </div>
       </div>
 
@@ -505,6 +530,10 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
 
       {editing && (
         <SetEditor
+          // 换一组编辑时按 id 重挂载，草稿才会重新取。不要靠组件内部同步
+          // draft —— 父页面每次重渲染都会现造一个 draft 对象，那样会把
+          // 正在输入的数字冲回旧值
+          key={editing.set.id}
           metricType={exerciseById.get(editing.we.exerciseId)?.metricType ?? 'weight_reps'}
           equipment={exerciseById.get(editing.we.exerciseId)?.equipment ?? 'barbell'}
           draft={draftFromSet(editing.set)}

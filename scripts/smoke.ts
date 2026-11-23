@@ -164,6 +164,12 @@ import {
   summarizeRecords,
   totalVolume,
   weeklyBuckets,
+  BODYWEIGHT_STALE_DAYS,
+  BODYWEIGHT_VOLUME_SEED_KEYS,
+  bodyweightEstimateWarning,
+  bodyweightVolumeFactor,
+  latestBodyweightOf,
+  setVolume,
   type MuscleLoadWindow,
 } from '../src/lib/calc';
 import {
@@ -240,9 +246,12 @@ import {
   GOAL_STATUS_LABEL,
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
+  type BodyMetric,
+  type DateStr,
   type DerivedAgg,
   type Exercise,
   type Goal,
+  type ID,
   type Measure,
   type MeasureType,
   type MuscleGroup,
@@ -471,6 +480,153 @@ async function main() {
     weeks,
   );
   eq('范围外的组不会被计入', outside[0]?.setCount, 0);
+
+  // ─────────────────────────────────────────────────────────
+  // 自重容量（Hevy 口径）
+  //
+  // 只认内置的四个动作（引体、反手引体、双杠臂屈伸、倒立撑）：它们 100%
+  // 由体重构成，加也是加自己的重量。俯卧撑这类部分自重的动作仍算 0 ——
+  // 姿势决定承担比例，乘全体重是假精确。用户自建的同名动作也不自动算。
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 自重容量（Hevy 口径）');
+
+  const bwSet = (
+    exerciseId: ID,
+    weightKg: number,
+    reps: number,
+    isWarmup = false,
+  ): SetEntry => ({
+    id: `bw-${exerciseId}-${reps}-${weightKg}`,
+    workoutExerciseId: 'bw-we',
+    sessionId: 'bw-session',
+    exerciseId,
+    setIndex: 1,
+    weightKg,
+    reps,
+    isWarmup,
+    completedAt: Date.now(),
+    createdAt: 0,
+    updatedAt: 0,
+  });
+
+  eq(
+    '按体重计容量的动作正好是四个',
+    [...BODYWEIGHT_VOLUME_SEED_KEYS].sort().join(','),
+    'chinup,dip,handstand-pushup,pullup',
+  );
+  eq('内置引体因子为 1', bodyweightVolumeFactor(seedId('pullup')), 1);
+  eq('内置倒立撑因子为 1', bodyweightVolumeFactor(seedId('handstand-pushup')), 1);
+  eq('俯卧撑因子为 0', bodyweightVolumeFactor(seedId('pushup')), 0);
+  eq('自建同名动作因子为 0', bodyweightVolumeFactor('custom-pullup'), 0);
+
+  eq('引体 10 次 = 体重×10', setVolume(bwSet(seedId('pullup'), 0, 10), 80), 800);
+  eq('反手引体同样计入', setVolume(bwSet(seedId('chinup'), 0, 10), 80), 800);
+  eq('双杠臂屈伸同样计入', setVolume(bwSet(seedId('dip'), 0, 8), 80), 640);
+  eq('倒立撑同样计入', setVolume(bwSet(seedId('handstand-pushup'), 0, 5), 80), 400);
+  eq(
+    '负重引体 = (负重 + 体重) × 次数',
+    setVolume(bwSet(seedId('pullup'), 10, 8), 80),
+    720,
+  );
+  eq('俯卧撑仍然是 0', setVolume(bwSet(seedId('pushup'), 0, 20), 80), 0);
+  eq('悬垂举腿仍然是 0', setVolume(bwSet(seedId('hanging-leg-raise'), 0, 12), 80), 0);
+  eq('自建「引体向上」不自动算体重', setVolume(bwSet('custom-pullup', 0, 10), 80), 0);
+  eq('不传体重时保持旧口径（0）', totalVolume([bwSet(seedId('pullup'), 0, 10)]), 0);
+  eq(
+    '热身组即使算体重也不计入容量',
+    totalVolume([bwSet(seedId('pullup'), 0, 10, true)], 80),
+    0,
+  );
+  eq(
+    'totalVolume 汇总时引体与杠铃同口径',
+    totalVolume([bwSet(seedId('pullup'), 0, 10), bwSet(seedId('squat'), 100, 5)], 80),
+    1300,
+  );
+
+  const bwWeek = weeklyBuckets(
+    [bwSet(seedId('pullup'), 0, 10)],
+    [startOfWeek(new Date())],
+    () => 'back',
+    80,
+  );
+  eq('周汇总含自重容量', bwWeek[0]?.volume, 800);
+  const bwLoad = muscleLoadWindow(
+    [bwSet(seedId('pullup'), 0, 10)],
+    startOfWeek(new Date()),
+    addDays(new Date(), 1),
+    () => [{ muscle: 'back', weight: 1 }],
+    80,
+  );
+  eq('部位负载的原始容量含自重', bwLoad.tonnage, 800);
+  eq('部位负载的分摊容量含自重', bwLoad.totalVolume, 800);
+
+  console.log('\n▸ 体重取最新一次 / 过期提醒');
+
+  const bwMetric = (date: DateStr, weightKg: number): BodyMetric => ({
+    id: `bm-${date}`,
+    date,
+    weightKg,
+    bodyFatPct: null,
+    createdAt: 0,
+    updatedAt: 0,
+  });
+  eq(
+    '最新体重取日期最大的一条',
+    latestBodyweightOf([bwMetric('2026-09-01', 70), bwMetric('2026-09-08', 69)])?.kg,
+    69,
+  );
+  eq(
+    '最新体重的日期也一起给出',
+    latestBodyweightOf([bwMetric('2026-09-01', 70), bwMetric('2026-09-08', 69)])?.date,
+    '2026-09-08',
+  );
+  eq(
+    '体重为空的记录不参与',
+    latestBodyweightOf([bwMetric('2026-09-01', 70), { ...bwMetric('2026-09-08', 69), weightKg: null }])?.kg,
+    70,
+  );
+  eq('没有体重记录返回 null', latestBodyweightOf([]), null);
+
+  eq('过期阈值是 10 天', BODYWEIGHT_STALE_DAYS, 10);
+  eq(
+    '没有体重时提醒记一次',
+    bodyweightEstimateWarning([bwSet(seedId('pullup'), 0, 10)], [], '2026-09-20')?.includes(
+      '还没有记录体重',
+    ),
+    true,
+  );
+  eq(
+    '没有相关动作时不提醒（哪怕没体重）',
+    bodyweightEstimateWarning([bwSet(seedId('pushup'), 0, 20)], [], '2026-09-20'),
+    null,
+  );
+  eq(
+    '刚好 10 天不提醒',
+    bodyweightEstimateWarning(
+      [bwSet(seedId('pullup'), 0, 10)],
+      [bwMetric('2026-09-10', 69)],
+      '2026-09-20',
+    ),
+    null,
+  );
+  eq(
+    '11 天提醒，并带上天数与体重',
+    bodyweightEstimateWarning(
+      [bwSet(seedId('pullup'), 0, 10)],
+      [bwMetric('2026-09-09', 69)],
+      '2026-09-20',
+    )?.includes('11 天前记录的（69kg）'),
+    true,
+  );
+  eq(
+    '只有热身组时不提醒',
+    bodyweightEstimateWarning(
+      [bwSet(seedId('pullup'), 0, 10, true)],
+      [bwMetric('2026-09-01', 69)],
+      '2026-09-20',
+    ),
+    null,
+  );
 
   // ─────────────────────────────────────────────────────────
   // 部位负载 / 训练时间 / 跟踪动作
@@ -2836,6 +2992,53 @@ async function main() {
   const withoutGhost = await getTrainingStats(1);
   eq('软删除的组从统计里消失', withoutGhost.load.setCount, statsToday.load.setCount);
 
+  // 自重容量走完整条链路：记一次今天的体重 + 一组引体，统计的原始容量
+  // 应恰好多出 体重×次数；体重超过 10 天时统计里要带提醒，界面直接渲染它
+  const bwMetricToday = await upsertBodyMetric(todayStr(), {
+    weightKg: 82,
+    bodyFatPct: null,
+  });
+  const bwStatsWeId = newId();
+  const bwStatsSetId = newId();
+  await db.sets.add({
+    id: bwStatsSetId,
+    workoutExerciseId: bwStatsWeId,
+    sessionId: pastSessionId,
+    exerciseId: seedId('pullup'),
+    setIndex: 1,
+    weightKg: 0,
+    reps: 10,
+    isWarmup: false,
+    completedAt: Date.now(),
+    createdAt: ghostT,
+    updatedAt: ghostT,
+    deletedAt: null,
+  });
+  const withBodyweight = await getTrainingStats(1);
+  eq(
+    '统计的原始容量含引体自重',
+    withBodyweight.load.tonnage - withoutGhost.load.tonnage,
+    820,
+  );
+  eq('体重是今天记的，不提醒', withBodyweight.bodyweightWarning, null);
+
+  await db.bodyMetrics.update(bwMetricToday.id, {
+    date: toDateStr(addDays(new Date(), -11)),
+    updatedAt: ghostT,
+  });
+  const staleWeight = await getTrainingStats(1);
+  check(
+    '体重超过 10 天时统计带提醒',
+    staleWeight.bodyweightWarning?.includes('11 天前记录的（82kg）') === true,
+    `实际 ${staleWeight.bodyweightWarning}`,
+  );
+
+  await db.sets.update(bwStatsSetId, { deletedAt: ghostT, updatedAt: ghostT });
+  await deleteBodyMetric(bwMetricToday.id);
+  const restored = await getTrainingStats(1);
+  eq('清理后统计回到原样', restored.load.setCount, withoutGhost.load.setCount);
+  eq('清理后不再提醒', restored.bodyweightWarning, null);
+
   // 每周容量柱状图。用户看到的是一排柱子、底下写着「12 周」，所以这里要证的
   // 不是「算出了几个数」，而是**柱子和周真的对得上**：对不上的话柱高是错的，
   // 而柱高错了不会让任何纯函数变红
@@ -4580,6 +4783,31 @@ async function main() {
   const statsRows = await getGoalPeriodStats(markedA2, latchDates[0]);
   eq('回顾期内的记录天数', statsRows.recordedDays, 1);
   eq('回顾期内没有训练次数', statsRows.sessionCount, 0);
+
+  // 回顾期的总容量和其它入口同一个口径：引体等按最新体重计入
+  const reviewWeId = newId();
+  const reviewSessionId = newId();
+  const reviewSetId = newId();
+  const reviewT = fromDateStr(latchDates[0]).getTime() + 12 * 3_600_000;
+  await db.sets.add({
+    id: reviewSetId,
+    workoutExerciseId: reviewWeId,
+    sessionId: reviewSessionId,
+    exerciseId: seedId('pullup'),
+    setIndex: 1,
+    weightKg: 0,
+    reps: 10,
+    isWarmup: false,
+    completedAt: reviewT,
+    createdAt: reviewT,
+    updatedAt: reviewT,
+    deletedAt: null,
+  });
+  const reviewRows = await getGoalPeriodStats(markedA2, latchDates[0]);
+  const reviewBw = latestBodyweightOf(await listBodyMetrics())!;
+  eq('回顾期的总容量含引体自重', reviewRows.totalVolumeKg, reviewBw.kg * 10);
+  eq('回顾期的训练次数算上了这次', reviewRows.sessionCount, 1);
+  await db.sets.update(reviewSetId, { deletedAt: reviewT, updatedAt: reviewT });
 
   // 到期三选真正写库
   const expiryDb = await createGoal({
