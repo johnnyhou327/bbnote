@@ -706,12 +706,16 @@ async function main() {
     check('今天单独标出来', rootEl.querySelector('.cal__day--today') !== null);
     check('选中那天列着当天练了什么', has('腿日 A'), `实际：${text().slice(0, 200)}`);
     // 预览条目上要直接看出那天练了哪些部位（胸、背、腿……），
-    // 不用点进详情才知道。顺序跟肌群常量走：胸在前、腿在后
-    check(
-      '预览条目写着当天的训练部位',
-      has('4 组 · 胸 · 腿 · 1,800 kg'),
-      `实际：${text().slice(0, 260)}`,
+    // 不用点进详情才知道。部位单独一行：第一行留给组数/容量，
+    // 混在一起时数字和部位挤成一长串不好扫
+    const legRow = [...rootEl.querySelectorAll('.card--flush .row')].find((r) =>
+      (r.textContent ?? '').includes('腿日 A'),
     );
+    const legLines = [...(legRow?.querySelectorAll('.row__sub') ?? [])].map((n) =>
+      (n.textContent ?? '').trim(),
+    );
+    eq('预览第一行只有组数和容量', legLines[0], '4 组 · 1,800 kg');
+    eq('训练部位另起一行', legLines[1], '胸 · 腿');
     check('还没结束的训练标了「进行中」', has('进行中'));
 
     // 点一个没练过的日子。什么解释都不给的话，用户只会以为记录丢了
@@ -849,11 +853,17 @@ async function main() {
     await settle();
 
     await clickCalDay((el) => el.classList.contains('cal__day--trained'), '今天');
-    check(
-      '引体按体重计入容量，预览里写出 712 kg（71.2×10）',
-      has('1 组 · 背 · 712 kg'),
-      `实际：${text().slice(0, 300)}`,
-    );
+    // 每次重新查 DOM：体积更新后 React 会就地改文字，别押在旧节点引用上
+    const bwLineTexts = (): string[] => {
+      const row = [...rootEl.querySelectorAll('.card--flush .row')].find((r) =>
+        (r.textContent ?? '').includes('引体日'),
+      );
+      return [...(row?.querySelectorAll('.row__sub') ?? [])].map((n) =>
+        (n.textContent ?? '').trim(),
+      );
+    };
+    eq('引体按体重计入容量，预览里写出 712 kg（71.2×10）', bwLineTexts()[0], '1 组 · 712 kg');
+    eq('引体日第二行写部位', bwLineTexts()[1], '背');
     check(
       '体重超过 10 天时给出估算偏差提醒',
       has('11 天前记录的（71.2kg）'),
@@ -873,8 +883,8 @@ async function main() {
     );
     check(
       '容量跟着换成最新体重（71.5×10）',
-      has('1 组 · 背 · 715 kg'),
-      `实际：${text().slice(0, 300)}`,
+      bwLineTexts()[0] === '1 组 · 715 kg',
+      `实际：${bwLineTexts().join(' / ')}`,
     );
 
     // 收尾：删掉这次训练和刚补的体重，并把最新体重挪回夹具原来的日期，

@@ -224,14 +224,19 @@ function CalendarPane({ summaries }: { summaries: Summary[] }) {
               >
                 <div className="row__main">
                   <div className="row__title">{label}</div>
+                  {/* 第一行保持原样：时间、组数、容量、时长。部位另起一行，
+                      免得一条长串里数字和部位混在一起难扫 */}
                   <div className="row__sub">
                     {at !== null && `${formatTime(at)} 开始 · `}
                     {s.setCount} 组
-                    {s.muscles.length > 0 &&
-                      ` · ${s.muscles.map((m) => MUSCLE_GROUP_LABEL[m]).join(' · ')}`}
                     {s.volume > 0 && ` · ${Math.round(s.volume).toLocaleString('zh-CN')} kg`}
                     {s.durationMs > 0 && ` · ${formatDuration(s.durationMs)}`}
                   </div>
+                  {s.muscles.length > 0 && (
+                    <div className="row__sub" style={{ color: 'var(--text-faint)' }}>
+                      {s.muscles.map((m) => MUSCLE_GROUP_LABEL[m]).join(' · ')}
+                    </div>
+                  )}
                 </div>
                 {/* 没结束的训练也在历史里。不给个标记的话，它看起来就是一条
                     「没有时长」的普通记录 */}
