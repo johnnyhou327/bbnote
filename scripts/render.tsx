@@ -856,7 +856,7 @@ async function main() {
     );
     check(
       '体重超过 10 天时给出估算偏差提醒',
-      has('最新体重是') && has('71.2kg'),
+      has('11 天前记录的（71.2kg）'),
       `实际：${text().slice(0, 400)}`,
     );
 
@@ -868,7 +868,7 @@ async function main() {
     await settle();
     check(
       '把体重更新到今天后提醒消失',
-      !has('最新体重是'),
+      !has('天前记录的（'),
       `实际：${text().slice(0, 400)}`,
     );
     check(

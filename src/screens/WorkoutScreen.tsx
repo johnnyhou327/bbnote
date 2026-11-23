@@ -13,7 +13,7 @@ import { useNav } from '../nav';
 import { formatDuration, formatTime } from '../lib/date';
 import {
   bodyweightEstimateWarning,
-  latestBodyweightOf,
+  bodyweightLookup,
   totalVolume,
   workingSets,
 } from '../lib/calc';
@@ -33,10 +33,9 @@ export function WorkoutScreen() {
 
   const sets = weekSets ?? [];
   const working = workingSets(sets);
-  // 引体、双杠臂屈伸、倒立撑按最新体重计入容量；其余自重动作仍只算组数
+  // 引体、双杠臂屈伸、倒立撑按每组训练当天的体重计入容量；其余自重动作仍只算组数
   const metrics = useBodyMetrics() ?? [];
-  const bodyweightKg = latestBodyweightOf(metrics)?.kg ?? null;
-  const volume = totalVolume(sets, bodyweightKg);
+  const volume = totalVolume(sets, bodyweightLookup(metrics));
   const bodyweightWarning = bodyweightEstimateWarning(sets, metrics);
   const distinctDays = new Set(working.map((s) => new Date(s.completedAt).toDateString())).size;
 

@@ -39,8 +39,8 @@ import {
   MUSCLE_LEVEL_LABEL,
   WEEKLY_SET_BAND,
   bodyweightEstimateWarning,
+  bodyweightLookup,
   bySetOrder,
-  latestBodyweightOf,
   setVolume,
   workingSets,
 } from '../lib/calc';
@@ -72,7 +72,8 @@ function useSessionSummaries() {
       byId.set(s.sessionId, arr);
     }
     const muscleOf = new Map((exercises ?? []).map((e) => [e.id, e.muscleGroup]));
-    const bodyweightKg = metrics ? latestBodyweightOf(metrics)?.kg ?? null : null;
+    // 历史容量按「那次训练发生时」最近一次体重算，不拿今天的体重改写过去
+    const bodyweightOf = bodyweightLookup(metrics ?? []);
     return sessions.map((sess) => {
       const sets = byId.get(sess.id) ?? [];
       const working = workingSets(sets);
@@ -86,7 +87,7 @@ function useSessionSummaries() {
         sets,
         setCount: working.length,
         muscles,
-        volume: working.reduce((n, s) => n + setVolume(s, bodyweightKg), 0),
+        volume: working.reduce((n, s) => n + setVolume(s, bodyweightOf), 0),
         // 没结束的训练算不出时长。endedAt 为空时这里是 0，界面上不能写「0 分钟」
         durationMs: (sess.endedAt ?? sess.startedAt) - sess.startedAt,
       };

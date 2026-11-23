@@ -30,11 +30,11 @@ import { useNav } from '../nav';
 import { formatClock, formatDuration, formatTime } from '../lib/date';
 import {
   bodyweightEstimateWarning,
+  bodyweightLookup,
   bySetOrder,
   computeRecord,
   detectPR,
   estimate1RM,
-  latestBodyweightOf,
   roundTo,
   setVolume,
 } from '../lib/calc';
@@ -210,12 +210,13 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
     0,
   );
   const warmupTotal = totalSets - workingTotal;
-  // 引体、反手引体、双杠臂屈伸、倒立撑按最新体重计入容量；其余自重动作只算组数
-  const bodyweightKg = latestBodyweightOf(metrics)?.kg ?? null;
+  // 引体、反手引体、双杠臂屈伸、倒立撑按训练当时的体重计入容量；
+  // 其余自重动作只算组数
+  const bodyweightOf = bodyweightLookup(metrics);
   const sessionSets = [...setsByWe.values()].flat();
   const totalVolumeKg = sessionSets
     .filter((s) => !s.isWarmup)
-    .reduce((sum, s) => sum + setVolume(s, bodyweightKg), 0);
+    .reduce((sum, s) => sum + setVolume(s, bodyweightOf), 0);
   const bodyweightWarning = bodyweightEstimateWarning(sessionSets, metrics);
 
   // PR 提示两秒后自动消失，不挡住后续操作

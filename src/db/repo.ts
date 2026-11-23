@@ -4,10 +4,10 @@ import { AI_CONTEXT_LIMITS, type AIContextSnapshot } from '../lib/aiContext';
 import {
   bmi,
   bodyweightEstimateWarning,
+  bodyweightLookup,
   bySetOrder,
   computeRecord,
   goalAchieved,
-  latestBodyweightOf,
   muscleIntensity,
   muscleLoadWindow,
   muscleWeightsOf,
@@ -1359,9 +1359,10 @@ export async function getGoalPeriodStats(
   const sets = await getSetsInRange(fromMs, toMs);
   const sessionIds = new Set(sets.map((s) => s.sessionId));
   const metrics = await listBodyMetrics();
-  const bodyweightKg = latestBodyweightOf(metrics)?.kg ?? null;
+  // 回顾期可能横跨很久，自重容量按每组发生时的体重算
+  const bodyweightOf = bodyweightLookup(metrics);
   const totalVolumeKg = workingSets(sets).reduce(
-    (sum, s) => sum + setVolume(s, bodyweightKg),
+    (sum, s) => sum + setVolume(s, bodyweightOf),
     0,
   );
 
@@ -1692,13 +1693,19 @@ function statsFor(
   from: Date,
   to: Date,
 ): TrainingStats {
-  // 引体、双杠臂屈伸这几类按「最新一次体重」计入容量。体重是个会变的量，
-  // 所以每个算容量的入口都从这里取同一个值 —— 分开算会出现同一页两个容量
-  const bodyweightKg = latestBodyweightOf(metrics)?.kg ?? null;
-  const load = muscleLoadWindow(liveSets, from, to, muscleWeightsOf(exercises), bodyweightKg);
+  // 引体等自重动作按「每组训练发生时」最近一次体重计入容量。体重是个会变的量，
+  // 所有算容量的入口都从这里取同一个回调 —— 分开算会出现同一页两个容量
+  const bodyweightOf = bodyweightLookup(metrics);
+  const load = muscleLoadWindow(liveSets, from, to, muscleWeightsOf(exercises), bodyweightOf);
 
-  const allWeeks = weeklyBuckets(liveSets, weekStartsIn(from, to), undefined, bodyweightKg);
+  const allWeeks = weeklyBuckets(liveSets, weekStartsIn(from, to), undefined, bodyweightOf);
   const weeksTruncated = allWeeks.length > MAX_VOLUME_WEEKS;
+
+  // 提醒也只针对这个窗口里的训练：一张「全部」的统计页不该因为两年前某次
+  // 引体而报「体重该更新了」
+  const fromMs = from.getTime();
+  const toMs = to.getTime();
+  const windowSets = liveSets.filter((s) => s.completedAt >= fromMs && s.completedAt < toMs);
 
   return {
     from,
@@ -1710,7 +1717,7 @@ function statsFor(
     weeks: weeksTruncated ? allWeeks.slice(-MAX_VOLUME_WEEKS) : allWeeks,
     weeksTruncated,
     sessionsByWeek: Object.fromEntries(sessionsPerWeek(sessions)),
-    bodyweightWarning: bodyweightEstimateWarning(liveSets, metrics),
+    bodyweightWarning: bodyweightEstimateWarning(windowSets, metrics),
   };
 }
 
@@ -2198,12 +2205,12 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
 
   // —— 训练量 ——
   const weekStarts = recentWeekStarts(AI_CONTEXT_LIMITS.weeks);
-  // 自重动作的容量按最新体重估算，和统计页、训练页同一个口径
+  // 自重动作的容量按每组训练当时的体重估算，和统计页、训练页同一个口径
   const buckets = weeklyBuckets(
     liveSets,
     weekStarts,
     (id) => idToMuscle.get(id),
-    weightRec?.value ?? null,
+    bodyweightLookup(metrics),
   );
 
   // 次数得另算：weeklyBuckets 只管组和容量，不知道「几次训练」

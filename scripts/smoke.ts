@@ -167,6 +167,7 @@ import {
   BODYWEIGHT_STALE_DAYS,
   BODYWEIGHT_VOLUME_SEED_KEYS,
   bodyweightEstimateWarning,
+  bodyweightLookup,
   bodyweightVolumeFactor,
   latestBodyweightOf,
   setVolume,
@@ -490,11 +491,15 @@ async function main() {
   // ─────────────────────────────────────────────────────────
   console.log('\n▸ 自重容量（Hevy 口径）');
 
+  /** 某天中午的时间戳：按组完成日判体重时用，避开零点与夏令时的边界 */
+  const dayAt = (day: DateStr) => fromDateStr(day).getTime() + 12 * 3_600_000;
+
   const bwSet = (
     exerciseId: ID,
     weightKg: number,
     reps: number,
     isWarmup = false,
+    completedAt = Date.now(),
   ): SetEntry => ({
     id: `bw-${exerciseId}-${reps}-${weightKg}`,
     workoutExerciseId: 'bw-we',
@@ -504,7 +509,7 @@ async function main() {
     weightKg,
     reps,
     isWarmup,
-    completedAt: Date.now(),
+    completedAt,
     createdAt: 0,
     updatedAt: 0,
   });
@@ -587,43 +592,107 @@ async function main() {
   );
   eq('没有体重记录返回 null', latestBodyweightOf([]), null);
 
+  // ── 历史训练用「当时」的体重，不拿今天的体重改写过去 ──
+  const lookup = bodyweightLookup([
+    bwMetric('2026-09-01', 70),
+    bwMetric('2026-10-01', 80),
+  ]);
+  eq(
+    '训练日在第二次称重之后，用 80kg',
+    setVolume(bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-10-05')), lookup),
+    800,
+  );
+  eq(
+    '训练日在两次称重之间，用 70kg（不是最新的 80kg）',
+    setVolume(bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-09-05')), lookup),
+    700,
+  );
+  eq(
+    '称重当天就算数',
+    setVolume(bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-09-01')), lookup),
+    700,
+  );
+  eq(
+    '早于第一次称重时没有体重可用，按 0 计',
+    setVolume(bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-08-20')), lookup),
+    0,
+  );
+  eq(
+    '后来的体重不会倒着用在更早的训练上',
+    totalVolume(
+      [
+        bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-09-05')),
+        bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-10-05')),
+      ],
+      lookup,
+    ),
+    1500,
+  );
+  eq(
+    '历史组的负重仍然叠加',
+    setVolume(bwSet(seedId('pullup'), 10, 5, false, dayAt('2026-09-05')), lookup),
+    400,
+  );
+  eq(
+    '俯卧撑在历史里也还是 0',
+    setVolume(bwSet(seedId('pushup'), 0, 20, false, dayAt('2026-09-05')), lookup),
+    0,
+  );
+
   eq('过期阈值是 10 天', BODYWEIGHT_STALE_DAYS, 10);
   eq(
     '没有体重时提醒记一次',
-    bodyweightEstimateWarning([bwSet(seedId('pullup'), 0, 10)], [], '2026-09-20')?.includes(
-      '还没有记录体重',
-    ),
+    bodyweightEstimateWarning(
+      [bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-09-20'))],
+      [],
+    )?.includes('还没有记录体重'),
     true,
   );
   eq(
     '没有相关动作时不提醒（哪怕没体重）',
-    bodyweightEstimateWarning([bwSet(seedId('pushup'), 0, 20)], [], '2026-09-20'),
+    bodyweightEstimateWarning(
+      [bwSet(seedId('pushup'), 0, 20, false, dayAt('2026-09-20'))],
+      [],
+    ),
     null,
   );
   eq(
     '刚好 10 天不提醒',
     bodyweightEstimateWarning(
-      [bwSet(seedId('pullup'), 0, 10)],
+      [bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-09-20'))],
       [bwMetric('2026-09-10', 69)],
-      '2026-09-20',
     ),
     null,
   );
   eq(
     '11 天提醒，并带上天数与体重',
     bodyweightEstimateWarning(
-      [bwSet(seedId('pullup'), 0, 10)],
+      [bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-09-20'))],
       [bwMetric('2026-09-09', 69)],
-      '2026-09-20',
     )?.includes('11 天前记录的（69kg）'),
+    true,
+  );
+  eq(
+    '只按训练日判断，后来称重不能消除那次的过期提醒',
+    bodyweightEstimateWarning(
+      [bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-09-20'))],
+      [bwMetric('2026-09-01', 69), bwMetric('2026-10-01', 72)],
+    )?.includes('19 天前记录的（69kg）'),
+    true,
+  );
+  eq(
+    '训练早于所有称重时提醒没有体重',
+    bodyweightEstimateWarning(
+      [bwSet(seedId('pullup'), 0, 10, false, dayAt('2026-08-20'))],
+      [bwMetric('2026-09-01', 69)],
+    )?.includes('还没有记录体重'),
     true,
   );
   eq(
     '只有热身组时不提醒',
     bodyweightEstimateWarning(
-      [bwSet(seedId('pullup'), 0, 10, true)],
+      [bwSet(seedId('pullup'), 0, 10, true, dayAt('2026-09-20'))],
       [bwMetric('2026-09-01', 69)],
-      '2026-09-20',
     ),
     null,
   );
@@ -4804,8 +4873,8 @@ async function main() {
     deletedAt: null,
   });
   const reviewRows = await getGoalPeriodStats(markedA2, latchDates[0]);
-  const reviewBw = latestBodyweightOf(await listBodyMetrics())!;
-  eq('回顾期的总容量含引体自重', reviewRows.totalVolumeKg, reviewBw.kg * 10);
+  // 那天（2025-07-01）当场记了 78.0kg —— 用训练当时的体重，不是今天的最新体重
+  eq('回顾期的总容量含引体自重（用训练当天的体重 78.0）', reviewRows.totalVolumeKg, 780);
   eq('回顾期的训练次数算上了这次', reviewRows.sessionCount, 1);
   await db.sets.update(reviewSetId, { deletedAt: reviewT, updatedAt: reviewT });
 
