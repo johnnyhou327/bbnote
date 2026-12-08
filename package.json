@@ -2,6 +2,7 @@
   "name": "bbnote",
   "private": true,
   "version": "1.10.2",
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
