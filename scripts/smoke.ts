@@ -169,7 +169,10 @@ import {
   bodyweightEstimateWarning,
   bodyweightLookup,
   bodyweightVolumeFactor,
+  forgottenSessionGap,
+  lastActivityAt,
   latestBodyweightOf,
+  sessionEndAt,
   setVolume,
   type MuscleLoadWindow,
 } from '../src/lib/calc';
@@ -952,6 +955,38 @@ async function main() {
   const empty = sessionTimeTotals([], win.from, win.to);
   eq('窗口内什么都没练时次数为 0', empty.sessionCount, 0);
   eq('窗口内没有有效样本时不编一个 0 出来', empty.avgMs, null);
+
+  // ── 忘了点「完成」──────────────────────────────────────
+  eq(
+    '最后一组取最晚的完成时刻',
+    lastActivityAt([{ completedAt: 1000 }, { completedAt: 5000 }, { completedAt: 3000 }]),
+    5000,
+  );
+  eq('一组都没有时没有活动时刻', lastActivityAt([]), null);
+  eq(
+    '最后一组很近时结束时间用当下',
+    sessionEndAt(1000, 1000 + HOUR, 1000 + HOUR + 10 * 60_000),
+    1000 + HOUR + 10 * 60_000,
+  );
+  eq(
+    '隔夜才点完成时按最后一组结束',
+    sessionEndAt(1000, 1000 + HOUR, 1000 + HOUR + 15 * HOUR),
+    1000 + HOUR,
+  );
+  eq('没有组时退回当下', sessionEndAt(1000, null, 5000), 5000);
+  eq(
+    '最后一组早于开始时刻的脏数据不让结束早于开始',
+    sessionEndAt(1000, 500, 1000 + 20 * HOUR),
+    1000,
+  );
+  eq('空档超过阈值才提示', forgottenSessionGap(1000 + HOUR + 3 * HOUR, 1000 + HOUR), 3 * HOUR);
+  eq(
+    '两小时以内的空档不提示（训练中途的长休息照常算）',
+    forgottenSessionGap(1000 + HOUR + 2 * HOUR, 1000 + HOUR),
+    null,
+  );
+  eq('没有结束时间不提示', forgottenSessionGap(null, 1000), null);
+  eq('没有组不提示', forgottenSessionGap(1000, null), null);
 
   // 跨午夜：按 startedAt 归属，所以 9/24 23:00 开始的那次属于 9/24 那天的窗口，
   // 而它结束在 9/25 —— 若按 endedAt 归属就会滑到 9/25 的窗口里去
@@ -2156,6 +2191,39 @@ async function main() {
     '没有动作的已完成训练会被跳过',
     (await getLastSessionTemplate())?.session.title,
     '最近一次',
+  );
+
+  // 练完忘了点「完成」，第二天早上补点：结束时间按最后一组算，
+  // 隔夜的空档不能算进训练时长
+  const forgotten = await startSession('忘了结束');
+  const forgottenWe = await addWorkoutExercise(forgotten.id, bench.id);
+  const forgottenSet = await addSet({
+    workoutExerciseId: forgottenWe.id,
+    sessionId: forgotten.id,
+    exerciseId: bench.id,
+    weightKg: 80,
+    reps: 5,
+  });
+  const lastSetAt = Date.now() - 15 * HOUR;
+  await db.sets.update(forgottenSet.id, { completedAt: lastSetAt });
+  await updateSession(forgotten.id, { startedAt: lastSetAt - HOUR });
+  await finishSession(forgotten.id);
+  eq('补点完成时结束时间取最后一组', (await getSession(forgotten.id))?.endedAt, lastSetAt);
+
+  const freshFinish = await startSession('正常结束');
+  const freshWe = await addWorkoutExercise(freshFinish.id, squat.id);
+  await addSet({
+    workoutExerciseId: freshWe.id,
+    sessionId: freshFinish.id,
+    exerciseId: squat.id,
+    weightKg: 100,
+    reps: 5,
+  });
+  const beforeFinish = Date.now();
+  await finishSession(freshFinish.id);
+  check(
+    '最后一组很近时结束时间还是记当下',
+    (await getSession(freshFinish.id))?.endedAt! >= beforeFinish,
   );
 
   // ─────────────────────────────────────────────────────────

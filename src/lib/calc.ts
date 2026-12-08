@@ -933,3 +933,50 @@ export function isSameLocalDay(a: Millis, b: Millis): boolean {
 export function weekStartOf(ms: Millis): Date {
   return startOfWeek(new Date(ms));
 }
+
+// ─────────────────────────────────────────────────────────
+// 训练时长：忘了点「完成」的处理
+// ─────────────────────────────────────────────────────────
+
+/** 最后一组之后超过这么久还挂着，就当成「忘了点完成」。两小时内的空档照常算 */
+export const FORGOTTEN_SESSION_GAP_MS = 2 * 60 * 60 * 1000;
+
+/** 一次训练里最后一次活动（最后一组完成）的时刻。一组都没有时为 null */
+export function lastActivityAt(sets: Pick<SetEntry, 'completedAt'>[]): Millis | null {
+  if (sets.length === 0) return null;
+  let max = sets[0]!.completedAt;
+  for (const s of sets) if (s.completedAt > max) max = s.completedAt;
+  return max;
+}
+
+/**
+ * 点「完成」时该写进 `endedAt` 的时刻。
+ *
+ * 正常情况就是当下。但用户练完忘了点「完成」、第二天早上才补点的时候，
+ * 把隔夜的空档算进训练时长会得到 15 小时这种数字，平均时长、运动时间全被
+ * 拖坏。最后一组之后超过 `FORGOTTEN_SESSION_GAP_MS` 没动静，就按最后一组
+ * 的完成时刻结束；训练中途的长休息（没超过阈值）仍然照实算。
+ */
+export function sessionEndAt(
+  startedAt: Millis,
+  lastActivity: Millis | null,
+  at: Millis = Date.now(),
+): Millis {
+  if (lastActivity !== null && at - lastActivity > FORGOTTEN_SESSION_GAP_MS) {
+    return Math.max(lastActivity, startedAt);
+  }
+  return at;
+}
+
+/**
+ * 已结束的训练里，结束时间比最后一组多出来的空档。只有超过阈值才返回，
+ * 否则 `null` —— 界面据此决定要不要给「按最后一组修正」的入口。
+ */
+export function forgottenSessionGap(
+  endedAt: Millis | null | undefined,
+  lastActivity: Millis | null,
+): Millis | null {
+  if (!endedAt || lastActivity === null) return null;
+  const gap = endedAt - lastActivity;
+  return gap > FORGOTTEN_SESSION_GAP_MS ? gap : null;
+}

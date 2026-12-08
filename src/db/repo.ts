@@ -8,9 +8,11 @@ import {
   bySetOrder,
   computeRecord,
   goalAchieved,
+  lastActivityAt,
   muscleIntensity,
   muscleLoadWindow,
   muscleWeightsOf,
+  sessionEndAt,
   sessionTimeTotals,
   sessionsPerWeek,
   setVolume,
@@ -657,8 +659,15 @@ export async function updateSession(id: ID, patch: Partial<WorkoutSession>): Pro
   await db.sessions.put({ ...existing, ...safe, id, updatedAt: now() });
 }
 
+/**
+ * 结束训练。结束时刻不一定是「现在」：练完忘了点完成、第二天才补点的时候，
+ * 按最后一组的完成时刻结束，隔夜的空档不算进训练时长（见 calc.sessionEndAt）。
+ */
 export async function finishSession(id: ID): Promise<void> {
-  await updateSession(id, { status: 'completed', endedAt: now() });
+  const session = await getSession(id);
+  if (!session) return;
+  const endedAt = sessionEndAt(session.startedAt, lastActivityAt(await listSetsBySession(id)));
+  await updateSession(id, { status: 'completed', endedAt });
 }
 
 export async function discardSession(id: ID): Promise<void> {

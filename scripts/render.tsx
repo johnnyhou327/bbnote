@@ -85,6 +85,7 @@ const {
   addWorkoutExercise,
   addSet,
   getActiveSession,
+  getSession,
   upsertBodyMetric,
   createGoal,
   deleteGoal,
@@ -892,6 +893,53 @@ async function main() {
     await deleteSession(bwSessionId);
     await db.bodyMetrics.delete(freshWeight.id);
     await db.bodyMetrics.update(latestWeight.id, { date: '2026-09-20' });
+    await settle();
+  });
+
+  console.log('\n▸ 历史：忘了点完成');
+  await step('历史：忘了点完成', async () => {
+    // 实机上的情况：练完忘了点「完成」，最后一组之后隔了 15 小时才补点。
+    // 详情页要能看出来并一键按最后一组结束时间修正；验完删掉，别影响后面的统计
+    const benchEx = (await listExercises()).find((e) => e.name === '杠铃卧推')!;
+    const sid = 'ui-forgot-session';
+    const now = new Date();
+    const noonMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0).getTime();
+    const HOUR = 3_600_000;
+    await db.sessions.add({
+      id: sid, startedAt: noonMs, endedAt: noonMs + 16 * HOUR, status: 'completed',
+      title: '忘点完成', createdAt: noonMs, updatedAt: noonMs, deletedAt: null,
+    });
+    await db.workoutExercises.add({
+      id: 'ui-forgot-we', sessionId: sid, exerciseId: benchEx.id, order: 0,
+      exerciseNameSnapshot: '杠铃卧推', createdAt: noonMs, updatedAt: noonMs, deletedAt: null,
+    });
+    await db.sets.add({
+      id: 'ui-forgot-set', workoutExerciseId: 'ui-forgot-we', sessionId: sid,
+      exerciseId: benchEx.id, setIndex: 1, weightKg: 80, reps: 8, isWarmup: false,
+      completedAt: noonMs + HOUR, createdAt: noonMs, updatedAt: noonMs, deletedAt: null,
+    });
+    await settle();
+
+    await clickCalDay((el) => el.classList.contains('cal__day--trained'), '今天');
+    const forgotRow = [...rootEl.querySelectorAll('.card--flush .row')].find((r) =>
+      (r.textContent ?? '').includes('忘点完成'),
+    );
+    if (!forgotRow) throw new Error('预览里找不到「忘点完成」');
+    await act(async () => {
+      (forgotRow as HTMLElement).click();
+    });
+    await settle();
+
+    check('详情里看出是忘了点完成', has('可能是忘了点「完成」'), `实际：${text().slice(0, 300)}`);
+    check('提示写清修正后的时长', has('时长是 1 小时'), `实际：${text().slice(0, 300)}`);
+    await clickExactButton('按最后一组结束时间修正');
+    await settle();
+    eq('结束时间改成最后一组', (await getSession(sid))?.endedAt, noonMs + HOUR);
+    check('修正入口消失', !has('可能是忘了点「完成」'));
+    check('时长跟着变短', has('1 小时'), `实际：${text().slice(0, 300)}`);
+
+    await clickAria('返回');
+    await deleteSession(sid);
     await settle();
   });
 

@@ -6,6 +6,7 @@ import {
   deleteSet,
   MAX_VOLUME_WEEKS,
   removeWorkoutExercise,
+  updateSession,
   updateSet,
   type StatsRange,
 } from '../db/repo';
@@ -41,6 +42,8 @@ import {
   bodyweightEstimateWarning,
   bodyweightLookup,
   bySetOrder,
+  forgottenSessionGap,
+  lastActivityAt,
   setVolume,
   workingSets,
 } from '../lib/calc';
@@ -463,6 +466,8 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   const allSessions = useSessions();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editing, setEditing] = useState<SetEntry | null>(null);
+  const [fixingEnd, setFixingEnd] = useState(false);
+  const metrics = useBodyMetrics() ?? [];
 
   const data = useLiveQuery(async () => {
     const wes = (await db.workoutExercises.where('sessionId').equals(sessionId).toArray())
@@ -503,6 +508,13 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   // AI 补录的会话 startedAt === endedAt，算出来的时长是 0。那不是「练了 0 分钟」，
   // 而是「这次补录没有时长」—— 有真实起止的训练才给时长和钟点
   const at = realStartTime(session);
+  // 容量和记录页、历史预览同一个口径：引体等四个自重动作按训练当时的体重计入
+  const bodyweightOf = bodyweightLookup(metrics);
+  const volume = working.reduce((n, s) => n + setVolume(s, bodyweightOf), 0);
+  // 忘了点「完成」、隔夜才补点的训练：结束时间比最后一组晚出一大截。
+  // 给一个一键修正的入口，已经结束的这类记录也能改回来
+  const lastSetAt = lastActivityAt(sets);
+  const staleGap = forgottenSessionGap(session.endedAt, lastSetAt);
 
   return (
     <>
@@ -527,8 +539,8 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
             <Stat
               label="总容量"
               value={
-                working.reduce((n, s) => n + setVolume(s), 0) > 0
-                  ? Math.round(working.reduce((n, s) => n + setVolume(s), 0)).toLocaleString('zh-CN')
+                volume > 0
+                  ? Math.round(volume).toLocaleString('zh-CN')
                   : '—'
               }
               unit="kg"
@@ -546,6 +558,29 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
             />
           </StatRow>
         </div>
+
+        {staleGap !== null && lastSetAt !== null && (
+          <div className="card" style={{ marginTop: 12 }}>
+            <div className="card__hint">
+              最后一组之后又挂了 {formatDuration(staleGap)} 才结束，可能是忘了点「完成」。
+              按最后一组（{formatTime(lastSetAt)}）结束的话，时长是{' '}
+              {formatDuration(Math.max(0, lastSetAt - session.startedAt))}。
+            </div>
+            <button
+              className="btn btn--block"
+              style={{ marginTop: 10 }}
+              disabled={fixingEnd}
+              onClick={() => {
+                setFixingEnd(true);
+                void updateSession(session.id, { endedAt: lastSetAt }).finally(() =>
+                  setFixingEnd(false),
+                );
+              }}
+            >
+              按最后一组结束时间修正
+            </button>
+          </div>
+        )}
 
         {(data?.wes ?? []).map((we) => {
           const weSets = sets.filter((s) => s.workoutExerciseId === we.id);
