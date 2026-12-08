@@ -1,7 +1,21 @@
 # bbnote
 
+[![CI](https://github.com/johnnyhou327/bbnote/actions/workflows/ci.yml/badge.svg)](https://github.com/johnnyhou327/bbnote/actions/workflows/ci.yml)
+
 一个给自己写的训练记录 App。iOS 原生壳 + Web 界面（React + Capacitor），中文界面，
 数据全部存在本机的 IndexedDB 里 —— 没有账号、没有后端、没有云同步。
+
+## 截图
+
+以下为演示数据。
+
+| 训练 | 训练记录 | 历史 |
+| --- | --- | --- |
+| ![](docs/screenshots/workout.png) | ![](docs/screenshots/session.png) | ![](docs/screenshots/history.png) |
+
+| 进步 | 身体 | 目标 |
+| --- | --- | --- |
+| ![](docs/screenshots/progress.png) | ![](docs/screenshots/body.png) | ![](docs/screenshots/goals.png) |
 
 ## 功能
 
