@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/johnnyhou327/bbnote/actions/workflows/ci.yml/badge.svg)](https://github.com/johnnyhou327/bbnote/actions/workflows/ci.yml)
 
-一个给自己写的训练记录 App。iOS 原生壳 + Web 界面（React + Capacitor），中文界面，
+bbnote(Body Build Note)，一个极简的、给自己写的训练记录 App。iOS 原生壳 + Web 界面（React + Capacitor），中文界面，
 数据全部存在本机的 IndexedDB 里 —— 没有账号、没有后端、没有云同步。
 
 ## 截图
