@@ -2155,12 +2155,18 @@ async function main() {
     await settle();
     check('到期未达标给出三个选择', has('延期') && has('结束') && has('先放着'));
     await clickExactButton('先放着');
-    // 卡片标题本身就叫「到期·先放着」，不能用 has 判 —— 要看按钮还在不在
-    const nagButtons = () =>
-      [...rootEl.querySelectorAll('button')].filter((b) => {
+    // 卡片标题本身就叫「到期·先放着」，不能用 has 判 —— 要看按钮还在不在。
+    // 只看这张卡：夹具里「增重到 73kg」的截止日是定死的，跑测试这天一过也会
+    // 到期并弹同样的按钮，全局数按钮会让这条断言到日子就红
+    const nagButtons = () => {
+      const card = [...rootEl.querySelectorAll('.card')].find(
+        (el) => (el.querySelector('.card__title')?.textContent ?? '').trim() === '到期·先放着',
+      );
+      return [...(card?.querySelectorAll('button') ?? [])].filter((b) => {
         const t = (b.textContent ?? '').trim();
         return t === '先放着' || t === '延期';
       }).length;
+    };
     check('先放着之后不再追问', nagButtons() === 0, `实际：${text().slice(0, 240)}`);
     check('先放着写进库', Boolean((await getGoal(snoozeGoalId))?.expirySnoozedUntil));
 
