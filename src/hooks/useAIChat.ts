@@ -11,7 +11,13 @@ import {
   markGoalAchievements,
 } from '../db/repo';
 import { announceAchievements } from '../lib/achievementBanner';
-import type { AIMessage, AIMessageFinish, AIToolCallRecord, ID } from '../db/types';
+import type {
+  AIMessage,
+  AIMessageFinish,
+  AIMessageImage,
+  AIToolCallRecord,
+  ID,
+} from '../db/types';
 import {
   buildFirstUserMessage,
   buildSystemPrompt,
@@ -122,7 +128,7 @@ export interface AIChatState {
    */
   confirm: AIConfirmState | null;
   resolveConfirm: (decision: ConfirmDecision) => void;
-  send: (text: string) => Promise<void>;
+  send: (text: string, image?: AIMessageImage) => Promise<void>;
   stop: () => void;
   retry: () => Promise<void>;
   /** 末尾那条回复是失败或被打断的，可以重试 */
@@ -525,9 +531,10 @@ export function useAIChat(threadId: ID): AIChatState {
   }, []);
 
   const send = useCallback(
-    async (text: string) => {
+    async (text: string, image?: AIMessageImage) => {
       const trimmed = text.trim();
-      if (trimmed === '') return;
+      // 图片-only 的消息也合法：文字空、图非空就发
+      if (trimmed === '' && image === undefined) return;
 
       await withLock(async () => {
         const provider = await getActiveProvider();
@@ -538,7 +545,7 @@ export function useAIChat(threadId: ID): AIChatState {
 
         // 先落库再发请求。失败了重试才不必让用户把话重打一遍
         try {
-          await appendAIMessage(threadId, 'user', trimmed);
+          await appendAIMessage(threadId, 'user', trimmed, image ? { image } : undefined);
         } catch (err) {
           console.warn('AI 消息保存失败', err);
           setError('发送失败：这条消息没能保存下来');

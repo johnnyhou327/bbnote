@@ -15,7 +15,7 @@ import {
   GOAL_METRIC_UNIT,
   MUSCLE_GROUP_LABEL,
 } from '../db/types';
-import type { ChatTurn } from './llm';
+import type { ChatContentPart, ChatTurn } from './llm';
 
 /**
  * 送给模型的「用户数据」—— 一张几百字的状态卡。
@@ -69,6 +69,18 @@ export const MAX_STATE_CARD_CHARS = 1400;
  */
 export const MAX_HISTORY_TURNS = 20;
 export const MAX_HISTORY_CHARS = 8000;
+
+/**
+ * 历史里最多重放几张图片。
+ *
+ * 图片按 token 计费，每轮都把所有历史图片重发一遍，长会话会悄悄把钱包烧穿。
+ * 只带最近几张：够模型接上「你刚发的那张图」，更早的图片消息退化成纯文字
+ * （当时配的文字还在），原文仍在库里、界面上照常显示。
+ */
+export const MAX_HISTORY_IMAGES = 3;
+
+/** 一张图在历史预算里折算多少字 —— 让它也占位，否则长会话会把几十条图塞进去 */
+export const HISTORY_IMAGE_CHARS = 1200;
 
 export interface AIContextSnapshot {
   today: DateStr;
@@ -228,6 +240,7 @@ export function buildSystemPrompt(): string {
     '20. 状态卡不是完整档案：更早的训练、逐组明细、完整体重/围度历史、全部个人纪录、已结束目标的回顾都不在里面。用户问到这些时先调工具，不要因为卡里没写就说「没有记录」；工具能查任意日期。',
     '21. 「长期记忆」是用户确认过、可以长期沿用的偏好和事实（伤病、器械、作息、称呼等）。用它少问重复的问题，但不要拿它当训练数据的来源；和用户当轮说的话冲突时，以当轮为准。用户明确说「记住…」时，用 save_memory 提议写入 —— 会先弹确认卡，用户点了才会存。',
     '22. 「前情提要」是本会话里较早、已经滑出原文窗口的对话摘要。它让你接上之前聊到哪，但不是用户刚说的话；和当轮原文冲突时以原文为准。需要其中提到的精确数据时，仍然先调工具查。',
+    '23. 用户可能随消息发来图片（训练截图、体脂秤/皮褶读数、动作姿势照片、课表等）。只描述图里真实看得到的内容，看不清就说看不清，不要脑补；图里的数字可以作为讨论依据，但要写进训练或身体数据仍然得走工具和确认卡。图片是用户发给服务商看的，不要在回答里复述「我收到了图片」这类废话。',
   ].join('\n');
 }
 
@@ -477,25 +490,43 @@ function renderState(snap: AIContextSnapshot, view: StateView): string {
 /**
  * 把已落库的消息整理成发给模型的历史。
  *
- * 丢掉**内容为空**的消息：那是我们自己造的出错占位，模型不该看到。
+ * 丢掉**内容为空且没有图片**的消息：那是我们自己造的出错占位，模型不该看到。
+ * 图片-only 的消息内容为空，但它是用户真实发过的一张图，不能丢。
  * 被停止但有内容的照常发 —— 用户确实在屏幕上看到了那段文字，
  * 模型不接着它说反而会让下一轮答非所问。
  *
  * 从最新往回取，直到条数或字符数到顶。第一条无论多长都保留，
- * 不然刚发的那句话可能被它自己挤掉。
+ * 不然刚发的那句话可能被它自己挤掉。图片只重放最近 `MAX_HISTORY_IMAGES`
+ * 张，更早的退化成纯文字。
  */
 export function buildTurns(messages: AIMessage[]): ChatTurn[] {
-  const usable = messages.filter((m) => m.content.trim() !== '');
+  const usable = messages.filter((m) => m.content.trim() !== '' || m.image !== undefined);
   const picked: ChatTurn[] = [];
   let chars = 0;
+  let images = 0;
 
   for (let i = usable.length - 1; i >= 0; i -= 1) {
     const m = usable[i];
     if (!m) continue;
     if (picked.length >= MAX_HISTORY_TURNS) break;
-    if (chars + m.content.length > MAX_HISTORY_CHARS && picked.length > 0) break;
-    picked.push({ role: m.role, content: m.content });
-    chars += m.content.length;
+
+    const withImage = m.image !== undefined && images < MAX_HISTORY_IMAGES;
+    // 预算用超了：图片不再带，纯文字的更早消息也不再进来
+    const weight = m.content.length + (withImage ? HISTORY_IMAGE_CHARS : 0);
+    if (chars + weight > MAX_HISTORY_CHARS && picked.length > 0) break;
+    // 一条既没文字、图片又被预算挤掉的消息不携带任何信息
+    if (m.content.trim() === '' && !withImage) continue;
+
+    if (withImage && m.image) {
+      images += 1;
+      const parts: ChatContentPart[] = [];
+      if (m.content !== '') parts.push({ type: 'text', text: m.content });
+      parts.push({ type: 'image', dataUrl: m.image.dataUrl });
+      picked.push({ role: m.role, content: parts });
+    } else {
+      picked.push({ role: m.role, content: m.content });
+    }
+    chars += weight;
   }
 
   return picked.reverse();

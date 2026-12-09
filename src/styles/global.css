@@ -1011,6 +1011,33 @@ select {
   color: var(--text-faint);
 }
 
+/* 消息里的图片：不撑满整行，圆角和气泡一致 */
+.chat__image {
+  display: block;
+  max-width: min(78%, 320px);
+  max-height: 320px;
+  border-radius: 14px;
+  object-fit: contain;
+  background: var(--surface-2);
+}
+
+/* 待发送的图片预览：横条贴在输入栏上方 */
+.chat__attach {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 0;
+}
+
+.chat__attach-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--surface-2);
+}
+
 /* 输入栏。flex-shrink:0 + 底部安全区，抄 .sheet 页脚与 .tabbar 的写法 */
 .chat-composer {
   flex-shrink: 0;

@@ -123,6 +123,7 @@ import {
 } from '../src/components/bodyData';
 import type { MuscleIntensityLevel } from '../src/lib/calc';
 import {
+  MAX_HISTORY_IMAGES,
   MAX_MEMORY_BLOCK_CHARS,
   MAX_STATE_CARD_CHARS,
   buildFirstUserMessage,
@@ -265,6 +266,13 @@ import {
   resolveCaliper,
 } from '../src/lib/bodyFat';
 import { AVATAR_MAX_INPUT_BYTES, AVATAR_SIZE, fileToAvatarDataUrl, squareCrop } from '../src/lib/avatar';
+import {
+  IMAGE_FALLBACK_MAX_BYTES,
+  MAX_IMAGE_INPUT_BYTES,
+  dataUrlBytes,
+  fileToChatImage,
+  fitInside,
+} from '../src/lib/imageInput';
 import { computeDerived, describeDerived } from '../src/lib/derivedMetrics';
 import {
   DEFAULT_THEME,
@@ -2069,6 +2077,35 @@ async function main() {
   const noDecode = await fileToAvatarDataUrl(new File(['x'], 'a.png', { type: 'image/png' }));
   check('没有解码能力时不会吞掉错误', !noDecode.ok, JSON.stringify(noDecode));
 
+  console.log('\n▸ 聊天图片');
+  eq('长边超限时等比缩到 1024', `${fitInside(2048, 1536, 1024).width}x${fitInside(2048, 1536, 1024).height}`, '1024x768');
+  eq('小图不放大', `${fitInside(300, 200, 1024).width}x${fitInside(300, 200, 1024).height}`, '300x200');
+  eq('竖图按高缩', `${fitInside(600, 2400, 1024).width}x${fitInside(600, 2400, 1024).height}`, '256x1024');
+  eq('data URL 字节数按 base64 折算', dataUrlBytes('data:image/jpeg;base64,AAAA'), 3);
+  const badChatImage = await fileToChatImage(new File(['x'], 'a.txt', { type: 'text/plain' }));
+  check(
+    '聊天图片拒绝非图片',
+    !badChatImage.ok && badChatImage.error.includes('JPG'),
+    JSON.stringify(badChatImage),
+  );
+  const hugeChatImage = await fileToChatImage(
+    new File([new Uint8Array(MAX_IMAGE_INPUT_BYTES + 1)], 'a.jpg', { type: 'image/jpeg' }),
+  );
+  check(
+    '超过 10MB 直接拒绝',
+    !hugeChatImage.ok && hugeChatImage.error.includes('10MB'),
+    JSON.stringify(hugeChatImage),
+  );
+  // Node 里没有 createImageBitmap，也没有 FileReader：不能缩放、不能读，必须明确报错
+  const smallNoReader = await fileToChatImage(
+    new File([new Uint8Array(IMAGE_FALLBACK_MAX_BYTES + 1)], 'a.jpg', { type: 'image/jpeg' }),
+  );
+  check(
+    '环境压不了时，大图给出可操作的提示',
+    !smallNoReader.ok && smallNoReader.error.includes('500KB'),
+    JSON.stringify(smallNoReader),
+  );
+
   console.log('\n▸ 主题');
   eq('六套主题', THEMES.length, 6);
   eq('默认还是黑曜', DEFAULT_THEME, 'obsidian');
@@ -2401,8 +2438,10 @@ async function main() {
     apiKey: secret,
     model: 'claude-sonnet-4-5',
     maxTokens: 0,
+    supportsVision: true,
   });
   eq('第一份配置自动启用', p1.isActive, true);
+  eq('能看图的开关存下来了', p1.supportsVision, true);
   eq('地址规范化去掉了尾斜杠', p1.baseUrl, 'https://api.anthropic.com/v1');
   eq('列表里只有一份配置', (await listAIProviders()).length, 1);
 
@@ -2415,6 +2454,7 @@ async function main() {
     maxTokens: 0,
   });
   eq('第二份不自动启用', p2.isActive, false);
+  eq('没勾能看图时默认关着', p2.supportsVision, undefined);
   eq('本机地址补 http 而不是 https', p2.baseUrl, 'http://localhost:11434/v1');
   eq('启用中的排在列表最前', (await listAIProviders())[0]?.id, p1.id);
 
@@ -2688,6 +2728,45 @@ async function main() {
   eq('两种协议都发 stream', [ab.stream, ob.stream].join(','), 'true,true');
   // 当前 Claude 4.6+ 与部分推理模型收到 temperature 会直接 400
   check('两种协议都不发 temperature', !('temperature' in ab) && !('temperature' in ob));
+
+  console.log('\n▸ AI 助手：图片请求构造');
+  const imageDataUrl = 'data:image/jpeg;base64,QUJD';
+  const imageTurns: ChatTurn[] = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: '看这张体脂秤' },
+        { type: 'image', dataUrl: imageDataUrl },
+      ],
+    },
+  ];
+  const oi = buildRequest(oai, 'SYS', imageTurns, true).body as Record<string, unknown>;
+  const oiMsg = (oi.messages as { role: string; content: unknown }[])[1];
+  const oiParts = oiMsg?.content as { type: string; text?: string; image_url?: { url: string } }[];
+  eq('OpenAI 图片轮发成内容块数组', Array.isArray(oiParts), true);
+  eq('OpenAI 文字块原样带上', oiParts?.[0]?.text, '看这张体脂秤');
+  eq('OpenAI 图片块用 image_url', oiParts?.[1]?.type, 'image_url');
+  eq('OpenAI 的 image_url 直接吃 data URL', oiParts?.[1]?.image_url?.url, imageDataUrl);
+
+  const ai = buildRequest(anth, 'SYS', imageTurns, true).body as Record<string, unknown>;
+  const aiMsg = (ai.messages as { role: string; content: unknown }[])[0];
+  const aiParts = aiMsg?.content as {
+    type: string;
+    text?: string;
+    source?: { type: string; media_type: string; data: string };
+  }[];
+  eq('Anthropic 图片轮也是内容块数组', Array.isArray(aiParts), true);
+  eq('Anthropic 文字块在前', aiParts?.[0]?.text, '看这张体脂秤');
+  eq('Anthropic 图片块拆出 media_type', aiParts?.[1]?.source?.media_type, 'image/jpeg');
+  eq('Anthropic 的 data 只留 base64 部分', aiParts?.[1]?.source?.data, 'QUJD');
+
+  const imageOnly: ChatTurn[] = [
+    { role: 'user', content: [{ type: 'image', dataUrl: imageDataUrl }] },
+  ];
+  const aiOnly = buildRequest(anth, 'SYS', imageOnly, true).body as Record<string, unknown>;
+  const aiOnlyParts = (aiOnly.messages as { content: unknown[] }[])[0]?.content ?? [];
+  eq('图片-only 的轮次不塞空文本块', aiOnlyParts.length, 1);
+  eq('图片-only 的轮次仍然带图', (aiOnlyParts[0] as { type: string }).type, 'image');
 
   console.log('\n▸ AI 助手：带工具的请求构造');
   const toolDefs: ToolDef[] = [
@@ -3091,6 +3170,19 @@ async function main() {
   });
   eq('多行的预览被压成一行', withNewlines?.toolCalls?.[0]?.resultPreview, '第一行 第二行');
 
+  // 只有图片、没有文字的消息：内容为空但不能当成出错占位
+  const imgThread = await createAIThread(activeProvider.id);
+  const imgMsg = await appendAIMessage(imgThread.id, 'user', '', {
+    image: { dataUrl: 'data:image/jpeg;base64,QUJD', width: 8, height: 8 },
+  });
+  eq('图片原样落库', imgMsg?.image?.dataUrl, 'data:image/jpeg;base64,QUJD');
+  eq('图片尺寸跟着存', `${imgMsg?.image?.width}x${imgMsg?.image?.height}`, '8x8');
+  const imgThreadAfter = await getAIThread(imgThread.id);
+  eq('图片-only 的会话预览不是空白', imgThreadAfter?.lastMessagePreview, '［图片］');
+  eq('图片-only 也能定标题', imgThreadAfter?.title, '［图片］');
+  const imgReloaded = (await listAIMessages(imgThread.id))[0];
+  eq('图片跟着消息读得回来', imgReloaded?.image?.dataUrl, 'data:image/jpeg;base64,QUJD');
+
   const doomed2 = await createAIThread(activeProvider.id);
   await appendAIMessage(doomed2.id, 'user', '留下两条');
   await appendAIMessage(doomed2.id, 'assistant', '好的');
@@ -3335,6 +3427,56 @@ async function main() {
     '而且只剩 role 与 content 两个字段',
     Object.keys(withTools[0] ?? {}).sort().join(','),
     'content,role',
+  );
+
+  // 图片消息：内容为空也要保留（它是用户真实发过的图），并且拼成内容块数组
+  const imgOnlyTurn = buildTurns([
+    {
+      ...m0!,
+      content: '',
+      image: { dataUrl: 'data:image/jpeg;base64,QUJD', width: 8, height: 8 },
+    },
+  ]);
+  eq('图片-only 的消息不会被当成空占位丢掉', imgOnlyTurn.length, 1);
+  const imgParts = imgOnlyTurn[0]?.content;
+  eq(
+    '图片-only 的轮次只有图片块',
+    Array.isArray(imgParts) ? imgParts.map((p) => p.type).join(',') : 'string',
+    'image',
+  );
+
+  const textImgParts = buildTurns([
+    {
+      ...m0!,
+      content: '看这张',
+      image: { dataUrl: 'data:image/jpeg;base64,QUJD' },
+    },
+  ])[0]?.content;
+  eq(
+    '带文字的图片轮次先文字后图片',
+    Array.isArray(textImgParts) ? textImgParts.map((p) => p.type).join(',') : 'string',
+    'text,image',
+  );
+
+  // 只重放最近 MAX_HISTORY_IMAGES 张：更早的图片消息退化成纯文字
+  const manyImages = Array.from({ length: MAX_HISTORY_IMAGES + 1 }, (_, i) => ({
+    ...m0!,
+    seq: i,
+    content: `图 ${i}`,
+    image: { dataUrl: `data:image/jpeg;base64,IMG${i}` },
+  }));
+  const replayed = buildTurns(manyImages);
+  const replayArrayCount = replayed.filter((t) => Array.isArray(t.content)).length;
+  eq(`历史里最多重放 ${MAX_HISTORY_IMAGES} 张图`, replayArrayCount, MAX_HISTORY_IMAGES);
+  eq('最早那张退化成纯文字', typeof replayed[0]?.content, 'string');
+  const lastParts = replayed[replayed.length - 1]?.content;
+  const lastImage = Array.isArray(lastParts)
+    ? lastParts.find((p) => p.type === 'image')
+    : undefined;
+  eq(
+    '最新那张图还在',
+    lastImage?.type === 'image' ? lastImage.dataUrl : '',
+    `data:image/jpeg;base64,IMG${MAX_HISTORY_IMAGES}`,
   );
 
   const realSnap = await getAIContextSnapshot();

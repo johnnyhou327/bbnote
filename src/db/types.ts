@@ -300,6 +300,12 @@ export interface AIProvider extends BaseEntity {
    */
   maxTokens: number;
   isActive: boolean;
+  /**
+   * 这份配置用的模型能不能看图。**默认 false**：给纯文本模型发图片块
+   * 多数服务商直接 400，而且报错看不出原因。用户在配置里勾了才显示
+   * 聊天页的图片按钮。
+   */
+  supportsVision?: boolean;
 }
 
 /** 一个会话。消息另存，靠 threadId 关联 */
@@ -349,10 +355,35 @@ export interface AIToolCallRecord {
   resultPreview?: string;
 }
 
+/**
+ * 用户发的一张图片。
+ *
+ * 存的是**压缩过**的 data URL（见 `lib/imageInput.ts`，最长边约 1024px、
+ * JPEG 0.82），不是原图：原图几 MB，进库之后每次读历史、每次备份都要
+ * 带着它走一遍。data URL 自带 `data:image/jpeg;base64,` 前缀，回放成请求
+ * 时要的是前缀后面的东西。
+ */
+export interface AIMessageImage {
+  /** `data:image/jpeg;base64,…` */
+  dataUrl: string;
+  /** 压缩后的像素尺寸，界面上按比例显示、避免加载时跳一下 */
+  width?: number;
+  height?: number;
+}
+
 export interface AIMessage extends BaseEntity {
   threadId: ID;
   role: AIMessageRole;
   content: string;
+  /**
+   * 用户这条消息附带的图片（v1 每条最多一张）。**只有用户消息会有**；
+   * 它是消息的一部分，会随历史一起重放给模型（只重放最近几张，
+   * 见 `aiContext.MAX_HISTORY_IMAGES`），也会跟着备份走。
+   *
+   * 图片-only 的消息 content 可以是空串 —— `buildTurns` 不能因为文本为空
+   * 就把整条消息丢掉。
+   */
+  image?: AIMessageImage;
   /**
    * 会话内序号，0 起。
    *

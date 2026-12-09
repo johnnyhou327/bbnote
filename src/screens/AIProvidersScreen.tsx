@@ -56,6 +56,8 @@ interface Draft {
   model: string;
   /** 输入框里是字符串。空串 = 不填，落到库里是 0（OpenAI 协议下表示不发这个字段） */
   maxTokens: string;
+  /** 这个模型能不能收图片。默认关：给纯文本模型发图片块会直接 400 */
+  supportsVision: boolean;
 }
 
 function draftOf(p?: AIProvider): Draft {
@@ -66,6 +68,7 @@ function draftOf(p?: AIProvider): Draft {
     apiKey: p?.apiKey ?? '',
     model: p?.model ?? '',
     maxTokens: p && p.maxTokens > 0 ? String(p.maxTokens) : '',
+    supportsVision: p?.supportsVision === true,
   };
 }
 
@@ -277,6 +280,7 @@ function ProviderSheet({
       apiKey: draft.apiKey,
       model: draft.model,
       maxTokens: cfgOf(draft).maxTokens,
+      supportsVision: draft.supportsVision,
     };
     // 就地校验。这三样错了都会变成一句看不懂的 404 / 401，
     // 在点保存这一刻拦住，比让用户去猜要好
@@ -447,6 +451,30 @@ function ProviderSheet({
           />
           <div style={{ marginTop: 6, fontSize: 12.5, color: 'var(--text-faint)' }}>
             以服务商文档为准 —— 模型名更新很快，填错了会报 404。
+          </div>
+        </div>
+
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>图片</div>
+          <button
+            className="btn"
+            aria-pressed={draft.supportsVision}
+            aria-label="这个模型能看图"
+            style={{
+              width: '100%',
+              justifyContent: 'space-between',
+              borderColor: draft.supportsVision ? 'var(--accent)' : 'var(--border)',
+            }}
+            onClick={() => patch({ supportsVision: !draft.supportsVision })}
+          >
+            <span>{draft.supportsVision ? '这个模型能看图' : '这个模型只能看文字'}</span>
+            <span style={{ color: draft.supportsVision ? 'var(--accent)' : 'var(--text-faint)' }}>
+              {draft.supportsVision ? '✓' : '关'}
+            </span>
+          </button>
+          <div style={{ marginTop: 6, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+            打开后聊天页才会出现图片按钮。只有多模态模型（GPT-4o、Claude、Gemini、Qwen-VL
+            这类）能收图片；纯文本模型收到图片会直接报错，不确定就先关着。
           </div>
         </div>
 

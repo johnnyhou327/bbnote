@@ -9,7 +9,12 @@ import {
   updateAIThread,
   updateSettings,
 } from '../db/repo';
-import { LLM_PROTOCOL_LABEL, type AIMessage, type ID } from '../db/types';
+import {
+  LLM_PROTOCOL_LABEL,
+  type AIMessage,
+  type AIMessageImage,
+  type ID,
+} from '../db/types';
 import {
   useAIChat,
   type AIConfirmState,
@@ -31,6 +36,7 @@ import {
 } from '../lib/aiContext';
 import { maybeExtractMemories, usePendingMemories } from '../lib/memoryCandidates';
 import { maybeSummarizeThread } from '../lib/threadSummary';
+import { fileToChatImage } from '../lib/imageInput';
 import { humanDay } from '../lib/date';
 import {
   IMPORT_ACCEPT,
@@ -371,7 +377,14 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   const [draft, setDraft] = useState(
     route.name === 'ai-chat' ? (route.prefill ?? '') : '',
   );
-  const [pending, setPending] = useState<string | null>(null);
+  const [pending, setPending] = useState<{
+    text: string;
+    image: AIMessageImage | null;
+  } | null>(null);
+  /** 待发送的图片（v1 每条消息一张）。发送或移除后清空 */
+  const [image, setImage] = useState<AIMessageImage | null>(null);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -390,6 +403,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   const [video, setVideo] = useState<{ link: string; text: string } | null>(null);
 
   const fileRef = useRef<HTMLInputElement>(null);
+  const imageRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   /** 用户往回翻的时候别把他拽回底部 */
   const stickRef = useRef(true);
@@ -451,11 +465,13 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
   const canSend = active !== undefined && thread !== undefined;
 
-  const fire = (text: string) => {
+  const fire = (text: string, img: AIMessageImage | null) => {
     speech.stop();
     setDraft('');
+    setImage(null);
+    setImageError(null);
     // 不接住的话，任何一次 rejection 都会变成 Node 的 unhandled rejection
-    void chat.send(text).catch((err) => console.warn('AI 发送失败', err));
+    void chat.send(text, img ?? undefined).catch((err) => console.warn('AI 发送失败', err));
   };
 
   /** 过完「B 站链接」这一关之后真正发送：同意页 → 请求 */
@@ -463,23 +479,40 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     speech.stop();
     // 第一次联网前必须明确同意。aiConsentedAt 为空时一个请求都不发
     if (settings?.aiConsentedAt == null) {
-      setPending(text);
+      setPending({ text, image });
       return;
     }
-    fire(text);
+    fire(text, image);
   };
 
   const submit = () => {
     const t = draft.trim();
-    if (t === '' || !canSend || chat.streaming) return;
+    if ((t === '' && image === null) || !canSend || chat.streaming) return;
     // 模型打不开 B 站视频。先拦住并给出「怎么把内容弄进来」，而不是让它
-    // 回一句「我无法访问链接」，白等一轮
-    const link = findVideoLink(t);
-    if (link !== null) {
-      setVideo({ link, text: t });
-      return;
+    // 回一句「我无法访问链接」，白等一轮。带图时不拦 —— 图本身就是要发的内容
+    if (image === null) {
+      const link = findVideoLink(t);
+      if (link !== null) {
+        setVideo({ link, text: t });
+        return;
+      }
     }
     deliver(t);
+  };
+
+  const pickImage = (file: File) => {
+    setImageBusy(true);
+    setImageError(null);
+    void fileToChatImage(file)
+      .then((result) => {
+        if (result.ok) setImage(result.image);
+        else setImageError(result.error);
+      })
+      .catch((err) => {
+        console.warn('图片处理失败', err);
+        setImageError('读不出这张图，换一张试试。');
+      })
+      .finally(() => setImageBusy(false));
   };
 
   /** 把整理好的文稿接在草稿后面；返回是否成功，失败原因由调用方展示 */
@@ -586,6 +619,15 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
       <div className="screen chat" ref={listRef} onScroll={onScroll}>
         {messages.map((m) => (
           <div className={`chat__msg chat__msg--${m.role}`} key={m.id}>
+            {m.image && (
+              <img
+                className="chat__image"
+                src={m.image.dataUrl}
+                alt="发送的图片"
+                width={m.image.width}
+                height={m.image.height}
+              />
+            )}
             {m.content !== '' && <div className="chat__bubble">{m.content}</div>}
             {/* 重开 app 后活动行从消息自己身上读回来 —— 那段工具返回没落库，
                 所以这里只能显示「查了什么」，不能显示「查到了什么」 */}
@@ -663,6 +705,22 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
       {speech.error !== null && <div className="chat__hint">{speech.error}</div>}
       {importError !== null && <div className="chat__hint">{importError}</div>}
 
+      {imageError !== null && <div className="chat__hint">{imageError}</div>}
+
+      {image !== null && (
+        <div className="chat__attach">
+          <img className="chat__attach-thumb" src={image.dataUrl} alt="待发送的图片" />
+          <button
+            className="btn btn--ghost"
+            style={{ minHeight: 32, fontSize: 13.5, padding: '0 10px' }}
+            aria-label="移除图片"
+            onClick={() => setImage(null)}
+          >
+            移除
+          </button>
+        </div>
+      )}
+
       <div className="chat-composer">
         <input
           ref={fileRef}
@@ -676,6 +734,31 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
             if (file) readImportFile(file);
           }}
         />
+        <input
+          ref={imageRef}
+          type="file"
+          accept="image/jpeg,image/png,image/webp,image/gif"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) pickImage(file);
+          }}
+        />
+        {active?.supportsVision === true && (
+          <button
+            className="btn btn--ghost chat__round"
+            style={{ flexShrink: 0, minHeight: 44 }}
+            aria-label="添加图片"
+            disabled={!canSend || chat.streaming || imageBusy || image !== null}
+            onClick={() => {
+              setImageError(null);
+              imageRef.current?.click();
+            }}
+          >
+            <AppIcon name="image" size={21} />
+          </button>
+        )}
         <button
           className="btn btn--ghost chat__round"
           style={{ flexShrink: 0, minHeight: 44 }}
@@ -725,7 +808,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           <button
             className="btn btn--primary"
             style={{ flexShrink: 0, minHeight: 44 }}
-            disabled={!canSend || draft.trim() === ''}
+            disabled={!canSend || (draft.trim() === '' && image === null)}
             onClick={submit}
           >
             发送
@@ -739,12 +822,12 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           title="这是本应用第一次联网"
           message={`接下来会把一张训练与身体的状态卡（最近几周的训练量、最近一次训练、主要纪录和进行中的目标）发送到「${
             active?.label ?? '未配置'
-          }」，用于生成回复。回答需要更精确的数据时，它还会自己去查这台设备上的训练与身体记录 —— 范围是任意日期，读不到模型配置和 API Key。它也会**提议**改动（比如往动作库里加一个动作、补录一次训练）：这类改动每次都会先给你看一张确认卡，你点了确认才会写入，取消就什么都不写。如果用语音输入，音频会交给系统语音识别处理（可能由 Apple 完成识别），识别出的文字只填进输入框、不会自动发出。AI 建议仅供参考，不能替代医生或教练，身体不适请就医。`}
+          }」，用于生成回复。回答需要更精确的数据时，它还会自己去查这台设备上的训练与身体记录 —— 范围是任意日期，读不到模型配置和 API Key。它也会**提议**改动（比如往动作库里加一个动作、补录一次训练）：这类改动每次都会先给你看一张确认卡，你点了确认才会写入，取消就什么都不写。如果用语音输入，音频会交给系统语音识别处理（可能由 Apple 完成识别），识别出的文字只填进输入框、不会自动发出。如果你选了图片发送，图片也会压缩后直接发给同一个服务商。AI 建议仅供参考，不能替代医生或教练，身体不适请就医。`}
           confirmLabel="同意并发送"
           onConfirm={() => {
-            const t = pending;
+            const p = pending;
             void updateSettings({ aiConsentedAt: Date.now() })
-              .then(() => fire(t))
+              .then(() => fire(p.text, p.image))
               .catch((err) => console.warn('记录同意时间失败', err));
           }}
           onClose={() => setPending(null)}

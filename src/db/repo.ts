@@ -57,6 +57,7 @@ import {
   type AIMemory,
   type AIMemoryCategory,
   type AIMessage,
+  type AIMessageImage,
   type AIToolCallRecord,
   type AIMessageFinish,
   type AIMessageRole,
@@ -1838,6 +1839,8 @@ export interface AIProviderInput {
   apiKey: string;
   model: string;
   maxTokens: number;
+  /** 模型能不能看图。缺省 false，见 types.ts */
+  supportsVision?: boolean;
 }
 
 export async function listAIProviders(): Promise<AIProvider[]> {
@@ -1887,6 +1890,8 @@ export async function createAIProvider(input: AIProviderInput): Promise<AIProvid
     apiKey: input.apiKey.trim(),
     model: input.model.trim(),
     maxTokens: input.maxTokens,
+    // 条件展开：老配置没有这个字段 = 不能看图，和显式 false 同一个意思
+    ...(input.supportsVision ? { supportsVision: true } : {}),
     // 第一份配置自动启用。不自动启用的话，用户配完还得再点一下「启用」，
     // 而在此之前点发送只会得到一句「没有启用中的配置」—— 白挨一次错
     isActive: existing.length === 0,
@@ -2061,6 +2066,8 @@ export async function appendAIMessage(
     model?: string;
     /** 这条回答查过哪些数据（界面元数据，不参与拼请求，见 types.ts） */
     toolCalls?: AIToolCallRecord[];
+    /** 用户发的图（压缩过的 data URL），见 types.ts 的 AIMessageImage */
+    image?: AIMessageImage;
   },
 ): Promise<AIMessage | undefined> {
   return db.transaction('rw', db.aiMessages, db.aiThreads, async () => {
@@ -2086,6 +2093,7 @@ export async function appendAIMessage(
       ...(opts?.errorText ? { errorText: opts.errorText } : {}),
       ...(opts?.model ? { model: opts.model } : {}),
       ...(toolCalls ? { toolCalls } : {}),
+      ...(opts?.image ? { image: opts.image } : {}),
       createdAt: t,
       updatedAt: t,
       deletedAt: null,
@@ -2093,14 +2101,16 @@ export async function appendAIMessage(
     await db.aiMessages.add(message);
 
     const live = siblings.filter((m) => !m.deletedAt);
+    // 图片-only 的消息没有文字，列表页不能显示空白一行
+    const previewText = content.trim() === '' && opts?.image ? '［图片］' : content;
     await db.aiThreads.update(threadId, {
       lastMessageAt: t,
-      lastMessagePreview: previewOf(content, 40),
+      lastMessagePreview: previewOf(previewText, 40),
       messageCount: live.length + 1,
       // 标题取第一条用户消息。助手先开口的情况不存在，所以只认 role
       title:
         role === 'user' && !live.some((m) => m.role === 'user')
-          ? previewOf(content, 20) || thread.title
+          ? previewOf(previewText, 20) || thread.title
           : thread.title,
       updatedAt: t,
     });

@@ -51,9 +51,59 @@ export function cfgOf(p: {
   };
 }
 
+/**
+ * 一轮消息的内容。纯文字仍是字符串（90% 的轮次都是），带图片的轮次
+ * 才用块数组 —— 两套协议的图片块长得不一样，由 buildRequest 各拼各的。
+ */
+export type ChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; dataUrl: string };
+
 export interface ChatTurn {
   role: 'user' | 'assistant';
-  content: string;
+  content: string | ChatContentPart[];
+}
+
+/** `data:image/jpeg;base64,…` → Anthropic 要的两半。解析不了返回 null */
+function parseDataUrl(dataUrl: string): { mediaType: string; data: string } | null {
+  const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(dataUrl);
+  if (!m || !m[1] || !m[2]) return null;
+  return { mediaType: m[1], data: m[2] };
+}
+
+/** OpenAI 兼容协议的块：图片是 `image_url`，URL 直接吃 data URL */
+function openAIContent(content: string | ChatContentPart[]): unknown {
+  if (typeof content === 'string') return content;
+  return content.map((p) =>
+    p.type === 'text'
+      ? { type: 'text', text: p.text }
+      : { type: 'image_url', image_url: { url: p.dataUrl } },
+  );
+}
+
+/**
+ * Anthropic 的块：图片要拆成 media_type + 纯 base64。
+ * 空文本块非法（见工具轮次那条注释），所以空串直接不塞。
+ */
+function anthropicContent(content: string | ChatContentPart[]): unknown {
+  if (typeof content === 'string') return content;
+  const blocks: Record<string, unknown>[] = [];
+  for (const p of content) {
+    if (p.type === 'text') {
+      if (p.text !== '') blocks.push({ type: 'text', text: p.text });
+      continue;
+    }
+    const parsed = parseDataUrl(p.dataUrl);
+    if (parsed) {
+      blocks.push({
+        type: 'image',
+        source: { type: 'base64', media_type: parsed.mediaType, data: parsed.data },
+      });
+    }
+  }
+  // content: [] 是非法请求。真出现这个形态（图坏了、文字也空）就退回空串，
+  // 至少不会把整轮 400 掉
+  return blocks.length > 0 ? blocks : '';
 }
 
 /**
@@ -230,7 +280,7 @@ export function buildRequest(
               },
             ];
           }
-          return [{ role: t.role, content: t.content }];
+          return [{ role: t.role, content: openAIContent(t.content) }];
         },
       );
 
@@ -293,7 +343,7 @@ export function buildRequest(
               ],
             };
           }
-          return { role: t.role, content: t.content };
+          return { role: t.role, content: anthropicContent(t.content) };
         });
 
       return {

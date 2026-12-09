@@ -2771,6 +2771,7 @@ async function main() {
       apiKey: 'sk-ui-secret',
       model: 'test-model',
       maxTokens: 0,
+      supportsVision: true,
     });
     const thread = await createAIThread(prov.id);
     await appendAIMessage(thread.id, 'user', '我最近三个月进步了吗？');
@@ -2873,6 +2874,7 @@ async function main() {
       apiKey: 'sk-ant-ui',
       model: 'claude-sonnet-4-5',
       maxTokens: 0,
+      supportsVision: true,
     });
     await setActiveProvider(anthProv.id);
     await settle();
@@ -3026,6 +3028,88 @@ async function main() {
     check('取消后说明关掉', !dialogOpen());
     eq('取消后草稿原样保留', boxNow(), '学一下这个 https://www.bilibili.com/video/BV1xx411c7mD');
     await typeIntoTextarea('输入消息', '');
+
+    // ── 图片输入：选图 → 预览 → 只带图片也能发 ──
+    check(
+      '能看图的模型显示图片按钮',
+      rootEl.querySelector('button[aria-label="添加图片"]') !== null,
+    );
+    const picCalls: { url: string; body: any }[] = [];
+    stubFetch(async (url, init) => {
+      picCalls.push({ url, body: JSON.parse(init.body) });
+      // 当前启用的是 Anthropic 配置，帧格式得按 Anthropic 来 ——
+      // OpenAI 的 choices/delta 它一个字都不认
+      const athSse = (t: string) =>
+        `data: ${JSON.stringify({
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: t },
+        })}\n\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`;
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(enc.encode(athSse('看到了，体脂秤显示 20.1%')));
+          c.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+
+    const imgInput = rootEl.querySelector(
+      'input[type=file][accept*="image"]',
+    ) as HTMLInputElement | null;
+    check('聊天页有隐藏的选图框', imgInput !== null);
+    // 必须用 jsdom 的 File：Node 全局的 File 和 jsdom 的 FileReader 不是同一套 Blob
+    const png = new dom.window.File(['tiny-png'], 'scale.png', { type: 'image/png' });
+    Object.defineProperty(imgInput!, 'files', { value: [png], configurable: true });
+    await act(async () => {
+      imgInput!.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+    await settle();
+    check(
+      '选完图出现待发送预览',
+      rootEl.querySelector('img[alt="待发送的图片"]') !== null,
+    );
+    check(
+      '预览旁边有移除按钮',
+      rootEl.querySelector('button[aria-label="移除图片"]') !== null,
+    );
+    check(
+      '只有图片、没有文字时也能点发送',
+      (rootEl.querySelector('.chat-composer .btn--primary') as HTMLButtonElement | null)
+        ?.disabled === false,
+    );
+
+    await click('发送');
+    const picOk = await waitFor(() => has('体脂秤显示 20.1%'));
+    check('图片消息发出后拿到回复', picOk, text().slice(-160));
+    eq('图片请求只发了一次', picCalls.length, 1);
+    const picMsgs = (picCalls[0]?.body.messages ?? []) as {
+      role: string;
+      content: string | { type: string; source?: { media_type: string; data: string } }[];
+    }[];
+    const picUser = [...picMsgs].reverse().find((m) => m.role === 'user');
+    check(
+      '图片按 Anthropic 的 image 块发出去',
+      Array.isArray(picUser?.content) &&
+        picUser.content.some(
+          (p) => p.type === 'image' && p.source?.media_type === 'image/png',
+        ),
+      JSON.stringify(picUser?.content).slice(0, 200),
+    );
+    const picSaved = await waitForAsync(async () =>
+      (await listAIMessages(thread.id)).some((m) => m.image !== undefined),
+    );
+    check('图片跟着消息落了库', picSaved);
+    const picStored = (await listAIMessages(thread.id)).find((m) => m.image !== undefined);
+    check('落库的是 data URL', picStored?.image?.dataUrl.startsWith('data:image/png;base64,') === true);
+    check(
+      '历史里按图片渲染',
+      rootEl.querySelector('img[alt="发送的图片"]') !== null,
+    );
+    check(
+      '发送后待发送预览清空了',
+      rootEl.querySelector('img[alt="待发送的图片"]') === null,
+    );
 
     // ── 配置被删 / 没有启用的配置 ──
     await deleteAIProvider(prov.id);
@@ -3970,6 +4054,16 @@ async function main() {
       check('进入了模型配置页', headerTitle() === '模型配置', `实际「${headerTitle()}」`);
       await clickExactButton('新建');
       check('弹出了新建配置表单', has('新建配置'), `实际：${text().slice(0, 160)}`);
+
+      // 图片开关默认关着：给纯文本模型发图会直接 400
+      const visionBtn = () =>
+        rootEl.querySelector('button[aria-label="这个模型能看图"]');
+      check('配置表单里有「能看图」开关', visionBtn() !== null);
+      eq('默认是关的', visionBtn()?.getAttribute('aria-pressed'), 'false');
+      await clickAria('这个模型能看图');
+      eq('点一下会打开', visionBtn()?.getAttribute('aria-pressed'), 'true');
+      await clickAria('这个模型能看图');
+      eq('再点一下又关上', visionBtn()?.getAttribute('aria-pressed'), 'false');
 
       const warn = 'iOS 默认不允许发出明文 http 请求';
       await typeInto('接口地址', 'http://example.com/v1');
