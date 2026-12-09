@@ -58,7 +58,7 @@ import {
  * - **按计划**：计划要求做到没有。计划卡默认收起，只留一行摘要；展开后
  *   逐动作看完成组数和质量合格率，再点开才是逐组明细。
  * - **按项目**：这次到底练了什么。每个动作一张卡，所有组按顺序列出，
- *   计划内的动作带绿色标签，计划外的带黄色标签。
+ *   计划内的动作带绿色标签，计划外的带黄色「自定义」标签。
  *
  * 历史里的编辑入口两边共用：点任意一组都能改数值、补质量和备注。
  */
@@ -189,9 +189,9 @@ function ExerciseCard({
           <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {we.exerciseNameSnapshot}
           </span>
-          {/* 两个标签同一套 badge 尺寸，只换颜色：计划内绿色，计划外黄色 */}
+          {/* 两个标签同一套 badge 尺寸，只换颜色：计划内绿色，自定义黄色 */}
           <span className={`badge ${fromPlan ? 'badge--green' : 'badge--pr'}`}>
-            {fromPlan ? '计划内' : '计划外'}
+            {fromPlan ? '计划内' : '自定义'}
           </span>
         </div>
         {maxWeight > 0 && <span className="badge">最重 {maxWeight}kg</span>}
@@ -742,7 +742,7 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
                                     </span>
                                   )}
                                 </div>
-                                <div className="row__sub">计划外</div>
+                                <div className="row__sub">自定义</div>
                               </div>
                               <span className="row__chevron">›</span>
                             </button>

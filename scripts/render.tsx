@@ -2742,9 +2742,9 @@ async function main() {
 
     await click('按项目');
     check(
-      '按项目视图把组平铺，并给计划内/计划外标签',
+      '按项目视图把组平铺，并给计划内/自定义标签',
       has('计划内') &&
-        has('计划外') &&
+        has('自定义') &&
         has('100kg × 5') &&
         has('80kg × 8') &&
         !has('计划内动作'),
@@ -2752,9 +2752,9 @@ async function main() {
     );
     const planTags = [...rootEl.querySelectorAll('.badge')];
     const planInTag = planTags.find((b) => (b.textContent ?? '').trim() === '计划内');
-    const planOutTag = planTags.find((b) => (b.textContent ?? '').trim() === '计划外');
+    const planOutTag = planTags.find((b) => (b.textContent ?? '').trim() === '自定义');
     check('计划内标签是绿色', planInTag?.classList.contains('badge--green') === true);
-    check('计划外标签是黄色', planOutTag?.classList.contains('badge--pr') === true);
+    check('自定义标签是黄色', planOutTag?.classList.contains('badge--pr') === true);
     check(
       '按项目视图不再重复计划逐组要求',
       !has('实际 100kg × 5'),
