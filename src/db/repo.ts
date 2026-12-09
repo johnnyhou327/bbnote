@@ -1983,7 +1983,12 @@ export async function createAIThread(providerId: ID): Promise<AIThread> {
 
 export async function updateAIThread(
   id: ID,
-  patch: { title?: string; providerId?: ID },
+  patch: {
+    title?: string;
+    providerId?: ID;
+    summary?: string | null;
+    summaryUpToSeq?: number | null;
+  },
 ): Promise<void> {
   const existing = await db.aiThreads.get(id);
   if (!existing) return;

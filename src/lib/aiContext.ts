@@ -227,6 +227,7 @@ export function buildSystemPrompt(): string {
     '19. 回顾备注是用户自己写的一段文字，有多次修改记录。**想改它之前先把当前内容念给他听**，改完的版本要一字不差地和他说清楚（`set_goal_review` 的确认卡上就是这么写的），不要概括成「我帮你润色了一下」。',
     '20. 状态卡不是完整档案：更早的训练、逐组明细、完整体重/围度历史、全部个人纪录、已结束目标的回顾都不在里面。用户问到这些时先调工具，不要因为卡里没写就说「没有记录」；工具能查任意日期。',
     '21. 「长期记忆」是用户确认过、可以长期沿用的偏好和事实（伤病、器械、作息、称呼等）。用它少问重复的问题，但不要拿它当训练数据的来源；和用户当轮说的话冲突时，以当轮为准。用户明确说「记住…」时，用 save_memory 提议写入 —— 会先弹确认卡，用户点了才会存。',
+    '22. 「前情提要」是本会话里较早、已经滑出原文窗口的对话摘要。它让你接上之前聊到哪，但不是用户刚说的话；和当轮原文冲突时以原文为准。需要其中提到的精确数据时，仍然先调工具查。',
   ].join('\n');
 }
 
@@ -236,10 +237,21 @@ export function buildSystemPrompt(): string {
  * OpenAI 是 messages[0]），首条 user 消息则两边都吃。这段也不落库、
  * 每轮重新生成 —— 所以模型每一轮看到的都是最新数据。
  */
-export function buildFirstUserMessage(context: string, memories: AIMemory[] = []): string {
-  const memoryBlock = formatMemoryBlock(memories);
+export function formatSummaryBlock(summary: string | null): string {
+  if (summary === null || summary.trim() === '') return '';
+  return `## 这次会话的前情提要（较早的原文已经不在窗口里）\n${summary.trim()}`;
+}
+
+export function buildFirstUserMessage(
+  context: string,
+  memories: AIMemory[] = [],
+  summary: string | null = null,
+): string {
+  const extras = [formatMemoryBlock(memories), formatSummaryBlock(summary)].filter(
+    (b) => b !== '',
+  );
   return `[以下是用户的最新数据概览（状态卡），每次对话都会重新生成；精确数据请用工具查]\n${context}${
-    memoryBlock === '' ? '' : `\n\n${memoryBlock}`
+    extras.length > 0 ? `\n\n${extras.join('\n\n')}` : ''
   }\n[数据概览结束。下面是正常的对话]`;
 }
 

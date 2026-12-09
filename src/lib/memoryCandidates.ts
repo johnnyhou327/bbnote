@@ -10,7 +10,7 @@
 import { useSyncExternalStore } from 'react';
 import { getActiveProvider, listAIMemories } from '../db/repo';
 import type { AIMessage, ID } from '../db/types';
-import { cfgOf } from '../hooks/useAIChat';
+import { cfgOf } from './llm';
 import { extractMemories, type PendingMemory } from './memoryExtract';
 
 let pending: PendingMemory[] = [];

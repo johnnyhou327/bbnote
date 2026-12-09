@@ -31,6 +31,26 @@ export interface LLMConfig {
   maxTokens: number;
 }
 
+/**
+ * 只挑协议需要的字段。后台请求（记忆提炼、会话摘要）和聊天走同一条路，
+ * 但都不该把 provider 里那堆时间戳、启用标记带出去。
+ */
+export function cfgOf(p: {
+  protocol: LLMProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  maxTokens: number;
+}): LLMConfig {
+  return {
+    protocol: p.protocol,
+    baseUrl: p.baseUrl,
+    apiKey: p.apiKey,
+    model: p.model,
+    maxTokens: p.maxTokens,
+  };
+}
+
 export interface ChatTurn {
   role: 'user' | 'assistant';
   content: string;

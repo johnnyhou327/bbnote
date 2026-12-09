@@ -5,6 +5,7 @@ import {
   deleteAIMessage,
   getActiveProvider,
   getAIContextSnapshot,
+  getAIThread,
   listAIMemories,
   listAIMessages,
   markGoalAchievements,
@@ -28,6 +29,7 @@ import {
   type WriteIntent,
 } from '../lib/aiTools';
 import {
+  cfgOf,
   describeLLMError,
   streamRequest,
   type ChatToolCall,
@@ -335,14 +337,22 @@ export function useAIChat(threadId: ID): AIChatState {
         // 每次发送重新采集：模型看到的是最新数据，而不是打开会话那天的。
         // 发出的是一张很小的状态卡 —— 它只是「该去查什么」的索引，
         // 精确数字一律走工具，连工具轮次一起重发时也不会把钱包烧穿
-        const [snapshot, memories] = await Promise.all([
+        const [snapshot, memories, thread] = await Promise.all([
           getAIContextSnapshot(),
           listAIMemories(),
+          getAIThread(threadId),
         ]);
         const context = formatAIStateCard(snapshot);
+        // 摘要覆盖到的旧消息不再逐条重发：它们已经被压成一段前情提要，
+        // 再发一遍既浪费预算，又可能把最近几轮挤出窗口
+        const covered = thread?.summaryUpToSeq ?? 0;
+        const windowMessages = covered > 0 ? history.filter((m) => m.seq > covered) : history;
         const turns: WireTurn[] = [
-          { role: 'user', content: buildFirstUserMessage(context, memories) },
-          ...buildTurns(history),
+          {
+            role: 'user',
+            content: buildFirstUserMessage(context, memories, thread?.summary ?? null),
+          },
+          ...buildTurns(windowMessages),
         ];
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
@@ -597,22 +607,5 @@ export function useAIChat(threadId: ID): AIChatState {
     stop,
     retry,
     canRetry,
-  };
-}
-
-/** 只挑协议需要的字段传给网络层 —— provider 里那堆时间戳不该跟着跑 */
-export function cfgOf(p: {
-  protocol: LLMConfig['protocol'];
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  maxTokens: number;
-}): LLMConfig {
-  return {
-    protocol: p.protocol,
-    baseUrl: p.baseUrl,
-    apiKey: p.apiKey,
-    model: p.model,
-    maxTokens: p.maxTokens,
   };
 }

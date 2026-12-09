@@ -5,6 +5,7 @@ import {
   createAIThread,
   deleteAIThread,
   getAIContextSnapshot,
+  listAIMemories,
   updateAIThread,
   updateSettings,
 } from '../db/repo';
@@ -23,8 +24,13 @@ import {
   useSettings,
 } from '../hooks/useData';
 import { useSpeechInput } from '../hooks/useSpeechInput';
-import { formatAIStateCard } from '../lib/aiContext';
+import {
+  formatAIStateCard,
+  formatMemoryBlock,
+  formatSummaryBlock,
+} from '../lib/aiContext';
 import { maybeExtractMemories, usePendingMemories } from '../lib/memoryCandidates';
+import { maybeSummarizeThread } from '../lib/threadSummary';
 import { humanDay } from '../lib/date';
 import {
   IMPORT_ACCEPT,
@@ -404,9 +410,10 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   }, [chat.streaming, stopSpeech]);
 
   /**
-   * 离开会话时才提炼长期记忆。用 ref 存最新状态：卸载的 cleanup 读到的是
-   * 最后一次渲染的值，而不是 effect 创建时的旧值。会话被删掉时 thread 先变
-   * undefined，这里自然置空，不会为一个已经删掉的会话提炼候选。
+   * 离开会话时才做两件后台事：提炼长期记忆、给长会话补前情提要。
+   * 用 ref 存最新状态：卸载的 cleanup 读到的是最后一次渲染的值，而不是
+   * effect 创建时的旧值。会话被删掉时 thread 先变 undefined，这里自然置空，
+   * 不会为一个已经删掉的会话发请求。
    */
   const extractRef = useRef<{
     threadTitle: string;
@@ -427,6 +434,12 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
       const input = extractRef.current;
       if (input === null) return;
       maybeExtractMemories({ threadId, ...input });
+      // 摘要要的是「这次聊到哪」，会话标题用不上
+      maybeSummarizeThread({
+        threadId,
+        messages: input.messages,
+        consented: input.consented,
+      });
     };
   }, [threadId]);
 
@@ -514,8 +527,20 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   const openContext = () => {
     setCtxOpen(true);
     setCtx(null);
-    void getAIContextSnapshot()
-      .then((snap) => setCtx(formatAIStateCard(snap)))
+    void Promise.all([getAIContextSnapshot(), listAIMemories()])
+      .then(([snap, memories]) => {
+        // 预览必须和真发出去的一致：记忆块、前情提要也是每轮都带的，
+        // 只展示状态卡会让用户以为这些没发出去
+        setCtx(
+          [
+            formatAIStateCard(snap),
+            formatMemoryBlock(memories),
+            formatSummaryBlock(thread?.summary ?? null),
+          ]
+            .filter((part) => part !== '')
+            .join('\n\n'),
+        );
+      })
       .catch((err) => console.warn('整理上下文失败', err));
   };
 
@@ -735,7 +760,9 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
                 <br />
               </>
             ) : null}
-            下面是每次提问时附带的状态卡。它不落库，每次发送重新生成，所以数字永远是最新的。
+            下面是每次提问时附带的内容。它不落库，每次发送重新生成，所以数字永远是最新的。
+            如果有，还会带上你确认过的长期记忆，以及这次长会话的前情提要（较早的原文不在窗口里，
+            已被压缩成摘要）。
             <br />
             状态卡只是概览：只列最近几周的训练量、最近一次训练、几个主要纪录和进行中的目标。
             需要精确数字时，它用工具去查本机库里的逐组记录、完整历史、身体指标与目标 ——

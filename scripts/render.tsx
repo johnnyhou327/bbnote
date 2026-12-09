@@ -116,6 +116,8 @@ const {
   listAIMessages,
   listAIMemories,
   setActiveProvider,
+  getActiveProvider,
+  updateAIThread,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
 // 达成横幅是一个全局队列。测试要能手动塞一条、并在用例之间清空 ——
@@ -143,9 +145,11 @@ const {
   resetMemoryExtraction,
   setMemoryExtractionEnabled,
 } = await import('../src/lib/memoryCandidates');
-// 聊天段结束时离开会话会触发后台提炼。这里没有为它准备网络桩，
-// 任它跑会打到真实地址，也会把别的用例的请求计数搅乱
+const { setThreadSummaryEnabled } = await import('../src/lib/threadSummary');
+// 聊天段结束时离开会话会触发后台提炼 / 会话摘要。这里没有为它们准备网络桩，
+// 任它们跑会打到真实地址，也会把别的用例的请求计数搅乱
 setMemoryExtractionEnabled(false);
+setThreadSummaryEnabled(false);
 // 版本号（构建期由 vite 的 define 注入）。这里 import 而不是写死字符串：
 // 断言要证明的是「设置页读的是注入进来的那个值」，不是「等于 1.3.0」
 const { APP_VERSION } = await import('../src/lib/version');
@@ -3130,6 +3134,63 @@ async function main() {
     await clickAria('返回');
     check('回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
     check('列表里出现长期记忆入口', has('助手记住的 2 条事实'));
+  });
+
+  console.log('\n▸ 会话压缩');
+  await step('会话压缩', async () => {
+    const prov = await getActiveProvider();
+    const thread = await createAIThread(prov!.id);
+    for (let i = 1; i <= 16; i += 1) {
+      await appendAIMessage(thread.id, i % 2 === 1 ? 'user' : 'assistant', `旧消息 ${i}`);
+    }
+    const msgs = await listAIMessages(thread.id);
+    // 只覆盖前 4 条；第 5 条起应该仍然按原文发送
+    await updateAIThread(thread.id, {
+      summary: '用户之前说要备战半马，每周跑三次。',
+      summaryUpToSeq: msgs[3]!.seq,
+    });
+    await settle();
+    check('会话列表能看到这条长会话', has('旧消息 1'));
+    await clickRow('旧消息 1');
+    check('历史消息照常全部显示', has('旧消息 16'));
+
+    const calls: { body: any }[] = [];
+    const enc = new TextEncoder();
+    stubFetch(async (_url, init) => {
+      calls.push({ body: JSON.parse(init.body) });
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(
+            enc.encode(
+              `data: {"choices":[{"delta":{"content":"收到"}}]}\n\ndata: [DONE]\n\n`,
+            ),
+          );
+          c.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+
+    await typeIntoTextarea('输入消息', '继续');
+    await click('发送');
+    const sentOk = await waitFor(() => calls.length === 1);
+    check('请求发出去了', sentOk);
+    const bodyMessages = calls[0]?.body.messages as { role: string; content: string }[];
+    const firstUser = bodyMessages.find((m) => m.role === 'user');
+    check('首条用户消息带上了前情提要', firstUser?.content.includes('## 这次会话的前情提要') === true);
+    check('摘要内容在里面', firstUser?.content.includes('备战半马') === true);
+    check(
+      '摘要覆盖到的旧消息不再逐条重发',
+      !bodyMessages.some((m) => m.content === '旧消息 1'),
+    );
+    check(
+      '摘要之后的原文照常发送',
+      bodyMessages.some((m) => m.content === '旧消息 5'),
+    );
+    check('刚问的那句也在里面', bodyMessages.some((m) => m.content === '继续'));
+
+    await clickAria('返回');
+    restoreFetch();
   });
 
   console.log('\n▸ AI 助手：工具调用');

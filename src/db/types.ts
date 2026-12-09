@@ -311,6 +311,14 @@ export interface AIThread extends BaseEntity {
   lastMessageAt: Millis;
   lastMessagePreview: string;
   messageCount: number;
+  /**
+   * 早于原文窗口的那部分对话的摘要。长会话里旧消息会被历史窗口挤掉，
+   * 没有它模型就「忘了」前面聊过什么；有它就把旧的那段压成几句带上。
+   * 只存摘要，不存原文 —— 原文一直在 aiMessages 里。
+   */
+  summary?: string | null;
+  /** 摘要覆盖到哪条消息（含该 seq）。之后的消息仍然按原文发送 */
+  summaryUpToSeq?: number | null;
 }
 
 export type AIMessageRole = 'user' | 'assistant';

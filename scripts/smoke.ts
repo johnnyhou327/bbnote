@@ -97,6 +97,7 @@ import {
   startSession,
   startSessionWithExercises,
   updateAIMemory,
+  updateAIThread,
   updateExercise,
   updateGoal,
   updateMeasureType,
@@ -143,6 +144,15 @@ import {
   maybeExtractMemories,
   resetMemoryExtraction,
 } from '../src/lib/memoryCandidates';
+import {
+  MAX_THREAD_SUMMARY_CHARS,
+  MIN_SUMMARY_MESSAGES,
+  SUMMARY_RECENT_MESSAGES,
+  formatSummaryInput,
+  maybeSummarizeThread,
+  parseThreadSummary,
+  summaryCandidates,
+} from '../src/lib/threadSummary';
 import {
   SPEECH_LANGUAGE,
   composeSpeechText,
@@ -286,6 +296,7 @@ import {
   MAX_MEMORY_CHARS,
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
+  type AIMessage,
   type BodyMetric,
   type DateStr,
   type DerivedAgg,
@@ -1680,6 +1691,48 @@ async function main() {
   const firstMsgNoMem = buildFirstUserMessage('## 今天', []);
   check('没有记忆时不出现空标题', !firstMsgNoMem.includes('## 长期记忆'));
 
+  // —— 会话压缩：摘要选择、解析、注入 ——
+  const mkSummaryMsg = (i: number): AIMessage => ({
+    id: `sum-${i}`,
+    threadId: 'sum-thread',
+    role: i % 2 === 1 ? 'user' : 'assistant',
+    content: `第 ${i} 条消息`,
+    seq: i,
+    finish: 'ok',
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+  });
+  const longHistory = Array.from({ length: 24 }, (_, i) => mkSummaryMsg(i + 1));
+  const cand = summaryCandidates(longHistory, null);
+  eq('摘要只取原文窗口之外的部分', cand.length, 24 - SUMMARY_RECENT_MESSAGES);
+  eq('第一条候选是最早那条', cand[0]?.seq, 1);
+  eq('最后一条候选紧挨着原文窗口', cand.at(-1)?.seq, 24 - SUMMARY_RECENT_MESSAGES);
+  eq('已经覆盖过的不再重复摘要', summaryCandidates(longHistory, 10).length, 24 - SUMMARY_RECENT_MESSAGES - 10);
+  eq(
+    '消息还不够长时没有候选',
+    summaryCandidates(longHistory.slice(0, SUMMARY_RECENT_MESSAGES), null).length,
+    0,
+  );
+
+  const sumInput = formatSummaryInput(cand.slice(0, 3), '之前的摘要内容');
+  check('摘要输入带上一版摘要', sumInput.includes('之前的摘要内容'));
+  check('摘要输入带上了新增对话', sumInput.includes('用户：第 1 条消息'));
+
+  eq('去掉代码围栏', parseThreadSummary('```text\n用户想减脂\n```'), '用户想减脂');
+  eq('去掉开头客套', parseThreadSummary('好的，摘要如下：用户想减脂'), '用户想减脂');
+  eq('空摘要返回 null', parseThreadSummary('   '), null);
+  eq(
+    '摘要不超过上限',
+    parseThreadSummary('字'.repeat(MAX_THREAD_SUMMARY_CHARS + 50))?.length,
+    MAX_THREAD_SUMMARY_CHARS,
+  );
+
+  const fumSummary = buildFirstUserMessage('## 今天', [kneeMemory], '用户想把深蹲提到 120kg');
+  check('首条消息带上前情提要', fumSummary.includes('## 这次会话的前情提要'));
+  check('摘要内容在里面', fumSummary.includes('深蹲提到 120kg'));
+  check('记忆和摘要都在结束标记之前', fumSummary.indexOf('深蹲提到 120kg') < fumSummary.indexOf('[数据概览结束'));
+
   console.log('\n▸ 备份导出与导入');
   // 先软删除一组，验证它仍然出现在备份里。
   // 如果备份漏掉软删除的记录，「删除」这个动作到了新设备上就会丢失，
@@ -2500,6 +2553,84 @@ async function main() {
     globalThis.fetch = realFetch;
     resetMemoryExtraction();
     clearPendingMemories();
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 长会话压缩：只压原文窗口之外的部分，增量更新
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 长会话压缩');
+  const sumThread = await createAIThread(p2.id);
+  for (let i = 1; i <= 24; i += 1) {
+    await appendAIMessage(sumThread.id, i % 2 === 1 ? 'user' : 'assistant', `第 ${i} 句`);
+  }
+  const sumMessages = await listAIMessages(sumThread.id);
+
+  const realFetch2 = globalThis.fetch;
+  let summaryCalls = 0;
+  globalThis.fetch = (async () => {
+    summaryCalls += 1;
+    const enc = new TextEncoder();
+    const text =
+      summaryCalls === 1
+        ? '用户计划三个月内把深蹲提到 120kg。'
+        : '用户计划三个月内把深蹲提到 120kg；左膝有旧伤，避免高次数深蹲。';
+    const payload = `data: ${JSON.stringify({
+      choices: [{ delta: { content: text } }],
+    })}\n\ndata: [DONE]\n\n`;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(enc.encode(payload));
+          c.close();
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    maybeSummarizeThread({ threadId: sumThread.id, messages: sumMessages, consented: true });
+    for (let i = 0; i < 100; i += 1) {
+      const t = await getAIThread(sumThread.id);
+      if (t?.summary) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const afterFirst = await getAIThread(sumThread.id);
+    check('摘要落库了', afterFirst?.summary?.includes('120kg') === true);
+    eq(
+      '摘要覆盖到最后一条原文窗口之外的消息',
+      afterFirst?.summaryUpToSeq,
+      sumMessages[sumMessages.length - SUMMARY_RECENT_MESSAGES - 1]?.seq,
+    );
+    eq('消息一条都没被删', (await listAIMessages(sumThread.id)).length, 24);
+    eq('发了一次摘要请求', summaryCalls, 1);
+
+    maybeSummarizeThread({ threadId: sumThread.id, messages: sumMessages, consented: true });
+    await new Promise((r) => setTimeout(r, 80));
+    eq('同一批消息不重复摘要', summaryCalls, 1);
+
+    // 再攒 8 条 —— 刚够触发一次增量摘要
+    for (let i = 25; i <= 32; i += 1) {
+      await appendAIMessage(sumThread.id, i % 2 === 1 ? 'user' : 'assistant', `第 ${i} 句`);
+    }
+    const newer = await listAIMessages(sumThread.id);
+    eq('攒够了才值得再摘要', summaryCandidates(newer, afterFirst?.summaryUpToSeq ?? null).length, MIN_SUMMARY_MESSAGES);
+    maybeSummarizeThread({ threadId: sumThread.id, messages: newer, consented: true });
+    for (let i = 0; i < 100; i += 1) {
+      const t = await getAIThread(sumThread.id);
+      if (t?.summary?.includes('旧伤')) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const afterSecond = await getAIThread(sumThread.id);
+    check('摘要增量更新了', afterSecond?.summary?.includes('旧伤') === true);
+    eq(
+      '水位前移到新的边界',
+      afterSecond?.summaryUpToSeq,
+      newer[newer.length - SUMMARY_RECENT_MESSAGES - 1]?.seq,
+    );
+    eq('第二次摘要请求发出去了', summaryCalls, 2);
+  } finally {
+    globalThis.fetch = realFetch2;
   }
 
   console.log('\n▸ AI 助手：地址规范化');
