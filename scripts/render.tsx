@@ -3328,6 +3328,72 @@ async function main() {
     restoreFetch();
   });
 
+  console.log('\n▸ 切走页面后继续接收');
+  await step('切走页面后继续接收', async () => {
+    // 上一段用的可能是 Anthropic 协议；这里明着用一份 OpenAI 的，桩只造了它的 SSE
+    const prov = await createAIProvider({
+      label: '后台冒烟',
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-ui-bg',
+      model: 'bg-model',
+      maxTokens: 0,
+    });
+    await setActiveProvider(prov.id);
+    const thread = await createAIThread(prov.id);
+    await appendAIMessage(thread.id, 'user', '后台接收测试');
+    await settle();
+    await clickThread('后台接收测试');
+
+    const enc = new TextEncoder();
+    const sse = (text: string) => `data: {"choices":[{"delta":{"content":"${text}"}}]}\n\n`;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    stubFetch(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        async start(c) {
+          c.enqueue(enc.encode(sse('后台也能')));
+          await gate;
+          c.enqueue(enc.encode(`${sse('答完')}data: [DONE]\n\n`));
+          c.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+
+    await typeIntoTextarea('输入消息', '切走会不会断？');
+    await click('发送');
+    const started = await waitFor(() => has('后台也能'));
+    check('流开始吐字了', started);
+
+    // 关键动作：回到会话列表（这会卸载聊天界面）
+    await clickAria('返回');
+    check('已经离开会话', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
+    const mid = await listAIMessages(thread.id);
+    check('半截回复此刻还没落库', !mid.some((m) => m.content.includes('后台也能')));
+
+    // 组件走了，请求这边才吐出后半段
+    release();
+    const saved = await waitForAsync(async () =>
+      (await listAIMessages(thread.id)).some(
+        (m) => m.role === 'assistant' && m.content === '后台也能答完',
+      ),
+    );
+    check('切走后流仍然跑完并完整落库', saved);
+
+    // 回来还能看到这条回答，且不是停在「停止」状态
+    await clickThread('后台接收测试');
+    const shown = await waitFor(() => has('后台也能答完'));
+    check('重新进入会话能看到完整回答', shown);
+    check('没有残留的流式状态', !has('停止'));
+
+    // 下一段从标签根开始找会话
+    await clickAria('返回');
+    restoreFetch();
+  });
+
   console.log('\n▸ AI 助手：工具调用');
   await step('AI 助手：工具调用', async () => {
     // 造一场 10-13 的硬拉：8 组重量次数各不相同。摘要里它只会显示成

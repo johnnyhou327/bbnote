@@ -6,6 +6,7 @@ import {
   deleteAIThread,
   getAIContextSnapshot,
   listAIMemories,
+  listAIMessages,
   updateAIThread,
   updateSettings,
 } from '../db/repo';
@@ -39,6 +40,7 @@ import {
 } from '../lib/aiContext';
 import { maybeExtractMemories, usePendingMemories } from '../lib/memoryCandidates';
 import { maybeSummarizeThread } from '../lib/threadSummary';
+import { whenThreadIdle } from '../lib/aiChatSession';
 import { fileToChatImage } from '../lib/imageInput';
 import { humanDay } from '../lib/date';
 import {
@@ -478,14 +480,12 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
    */
   const extractRef = useRef<{
     threadTitle: string;
-    messages: AIMessage[];
     consented: boolean;
   } | null>(null);
   extractRef.current =
     thread !== undefined && settings !== undefined
       ? {
           threadTitle: thread.title,
-          messages: chat.messages ?? [],
           consented: settings.aiConsentedAt != null,
         }
       : null;
@@ -494,12 +494,21 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     return () => {
       const input = extractRef.current;
       if (input === null) return;
-      maybeExtractMemories({ threadId, ...input });
-      // 摘要要的是「这次聊到哪」，会话标题用不上
-      maybeSummarizeThread({
-        threadId,
-        messages: input.messages,
-        consented: input.consented,
+      /**
+       * 流还在这边跑的时候不能马上提炼：读到的历史里会缺最后那条回复，
+       * 摘要也会停在半句话上。等这一轮彻底结束（回复已落库）再读一次。
+       */
+      whenThreadIdle(threadId, () => {
+        void listAIMessages(threadId).then((messages) => {
+          maybeExtractMemories({
+            threadId,
+            threadTitle: input.threadTitle,
+            messages,
+            consented: input.consented,
+          });
+          // 摘要要的是「这次聊到哪」，会话标题用不上
+          maybeSummarizeThread({ threadId, messages, consented: input.consented });
+        });
       });
     };
   }, [threadId]);
