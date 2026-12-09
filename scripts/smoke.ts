@@ -134,6 +134,14 @@ import {
   type SpeechBackend,
 } from '../src/lib/speech';
 import {
+  MAX_IMPORT_CHARS,
+  buildImportBlock,
+  findVideoLink,
+  prepareImport,
+  preparePastedText,
+  stripSubtitle,
+} from '../src/lib/textImport';
+import {
   LLMError,
   applyToolCallDelta,
   buildRequest,
@@ -5243,6 +5251,103 @@ async function main() {
   check(
     'Info.plist 有麦克风用途说明',
     plistText.includes('<key>NSMicrophoneUsageDescription</key>'),
+  );
+
+  // ─────────────────────────────────────────────────────────
+  // 文稿导入
+  //
+  // B 站没有稳定的公开字幕接口，模型也看不了链接里的视频。真正能拿到手的是
+  // 字幕文本 —— 但 SRT 里一半的字符是序号和时间轴。这一段钉的就是：
+  // 时间轴和序号被丢掉、正文一字不少、超长的不偷偷截断。
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 文稿导入');
+
+  const srt = [
+    '1',
+    '00:00:01,000 --> 00:00:03,500',
+    '<i>大家好</i>',
+    '今天讲深蹲',
+    '',
+    '2',
+    '00:00:03,500 --> 00:00:06,000',
+    '第一，膝盖方向',
+  ].join('\r\n');
+  eq(
+    'SRT 去掉序号与时间轴，保留正文',
+    stripSubtitle(srt),
+    '大家好\n今天讲深蹲\n第一，膝盖方向',
+  );
+
+  const vtt = [
+    'WEBVTT',
+    '',
+    '00:01.000 --> 00:03.000 align:start',
+    '第一条',
+    '00:03.000 --> 00:05.000',
+    '第二条',
+  ].join('\n');
+  eq('VTT 去掉头部与时间轴', stripSubtitle(vtt), '第一条\n第二条');
+
+  const srtImport = prepareImport('视频字幕.srt', srt);
+  check('字幕文件能导入', srtImport.ok);
+  if (srtImport.ok) {
+    eq('导入结果指出了这是字幕', srtImport.value.subtitle, true);
+    eq('字数按去掉时间轴之后算', srtImport.value.chars, 17);
+    check('正文里没有时间轴', !srtImport.value.text.includes('-->'));
+  }
+
+  const mdImport = prepareImport('训练笔记.md', '﻿# 腿日\n\n\n\n深蹲 5×5\n');
+  check('Markdown 能导入', mdImport.ok);
+  if (mdImport.ok) {
+    eq('开头的 BOM 被清掉', mdImport.value.text, '# 腿日\n\n深蹲 5×5');
+    eq('普通文本不算字幕', mdImport.value.subtitle, false);
+  }
+
+  check(
+    'PDF 之类的二进制文件被拒绝',
+    prepareImport('计划.pdf', 'fake').ok === false,
+  );
+  const emptyImport = prepareImport('空的.txt', ' \n\n ');
+  check(
+    '空文件给出明确原因',
+    emptyImport.ok === false && emptyImport.error.includes('没有可读'),
+  );
+  const tooLong = prepareImport('长.txt', '字'.repeat(MAX_IMPORT_CHARS + 1));
+  check(
+    '超过上限不悄悄截断，而是拒绝',
+    tooLong.ok === false && tooLong.error.includes(String(MAX_IMPORT_CHARS)),
+  );
+  check(
+    '刚好到上限可以导入',
+    prepareImport('长.txt', '字'.repeat(MAX_IMPORT_CHARS)).ok === true,
+  );
+
+  const pasted = preparePastedText('1\n00:00:00,000 --> 00:00:01,000\n粘贴来的字幕');
+  check('粘贴的内容也按文本校验', pasted.ok);
+  if (pasted.ok) eq('粘贴框里贴 SRT 也能导入正文', pasted.value.text, '粘贴来的字幕');
+
+  const block = buildImportBlock('视频字幕.srt', '深蹲 5×5');
+  check('导入块有开头标记', block.startsWith('【导入文件：视频字幕.srt】'));
+  check('导入块有结束标记', block.endsWith('【文件结束】'));
+
+  eq(
+    '认得出 B 站视频链接',
+    findVideoLink('帮我学一下 https://www.bilibili.com/video/BV1xx411c7mD 的训练计划'),
+    'https://www.bilibili.com/video/BV1xx411c7mD',
+  );
+  eq(
+    '认得出 b23 短链',
+    findVideoLink('https://b23.tv/abc123'),
+    'https://b23.tv/abc123',
+  );
+  eq(
+    '认得出手机版链接',
+    findVideoLink('https://m.bilibili.com/video/BV1xx411c7mD'),
+    'https://m.bilibili.com/video/BV1xx411c7mD',
+  );
+  check(
+    '普通链接不会误拦',
+    findVideoLink('看看 https://example.com/video/123') === null,
   );
 
   // ─────────────────────────────────────────────────────────

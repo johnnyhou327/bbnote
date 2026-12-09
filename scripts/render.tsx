@@ -2966,6 +2966,47 @@ async function main() {
       rootEl.querySelector('button[aria-label="语音输入"]') === null,
     );
 
+    // ── 文稿导入：文件/字幕内容要能变成一条消息 ──
+    await clickAria('导入文稿');
+    check('导入文稿的入口打开了', dialogOpen() && has('选择文件') && has('粘贴字幕或文稿'));
+    await clickDialogButton('粘贴字幕或文稿');
+    check('粘贴字幕的面板打开了', dialogOpen() && has('粘贴字幕或文稿'));
+
+    // 带时间轴的 SRT 直接贴进来，插入后只留正文
+    await typeIntoTextarea(
+      '粘贴的文稿',
+      '1\n00:00:01,000 --> 00:00:02,000\n<i>深蹲 5×5</i>\n\n2\n00:00:02,000 --> 00:00:04,000\n组间休息 3 分钟',
+    );
+    await clickDialogButton('插入输入框');
+    check('粘贴面板插完就关掉', !dialogOpen());
+    const imported = boxNow();
+    check('导入块有文件名标记', imported.includes('【导入文件：粘贴的文稿】'));
+    check('字幕正文进了输入框', imported.includes('深蹲 5×5'));
+    check('正文第二行也在', imported.includes('组间休息 3 分钟'));
+    check('时间轴被去掉了', !imported.includes('-->'));
+    check('格式标签被去掉了', !imported.includes('<i>'));
+
+    // 再贴一段超长的：不悄悄截断，面板里说明原因，输入框不动
+    await clickAria('导入文稿');
+    await clickDialogButton('粘贴字幕或文稿');
+    await typeIntoTextarea('粘贴的文稿', '字'.repeat(20001));
+    await clickDialogButton('插入输入框');
+    check('超长文稿留在面板里并说明原因', has('超过 20000 字的上限'));
+    await clickDialogButton('关闭');
+    eq('被拒绝的导入没有改输入框', boxNow(), imported);
+
+    // ── B 站链接：先解释看不了，再给字幕入口 ──
+    const beforeVideo = (await listAIMessages(thread.id)).length;
+    await typeIntoTextarea('输入消息', '学一下这个 https://www.bilibili.com/video/BV1xx411c7mD');
+    await click('发送');
+    check('发 B 站链接时先弹说明', dialogOpen() && has('这个链接我读不到内容'));
+    check('说明里给了字幕入口', has('粘贴字幕或文稿'));
+    eq('说明阶段一条消息都没发', (await listAIMessages(thread.id)).length, beforeVideo);
+    await clickDialogButton('取消');
+    check('取消后说明关掉', !dialogOpen());
+    eq('取消后草稿原样保留', boxNow(), '学一下这个 https://www.bilibili.com/video/BV1xx411c7mD');
+    await typeIntoTextarea('输入消息', '');
+
     // ── 配置被删 / 没有启用的配置 ──
     await deleteAIProvider(prov.id);
     await settle();

@@ -1034,9 +1034,9 @@ select {
   /* 字号刻意不写：全局那条 16px 是防 iOS 聚焦时整页放大的 */
 }
 
-/* 麦克风：圆形、和输入框同高。正在听的时候换成强调色并做一圈呼吸光，
-   让「还在收音」是余光能看见的状态，而不是只换了个图标 */
-.chat__mic {
+/* 输入框两侧的圆形工具键（导入、语音）：和输入框同高。
+   语音正在听的时候换成强调色并做一圈呼吸光，让「还在收音」是余光能看见的状态 */
+.chat__round {
   width: 44px;
   min-width: 44px;
   padding: 0;
@@ -1044,7 +1044,7 @@ select {
   color: var(--text-dim);
 }
 
-.chat__mic--on {
+.chat__round--on {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-ink);

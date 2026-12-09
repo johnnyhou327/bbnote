@@ -19,6 +19,15 @@ import { useAIProviders, useAIThread, useAIThreads, useSettings } from '../hooks
 import { useSpeechInput } from '../hooks/useSpeechInput';
 import { formatAIStateCard } from '../lib/aiContext';
 import { humanDay } from '../lib/date';
+import {
+  IMPORT_ACCEPT,
+  MAX_IMPORT_BYTES,
+  MAX_IMPORT_CHARS,
+  buildImportBlock,
+  findVideoLink,
+  prepareImport,
+  preparePastedText,
+} from '../lib/textImport';
 import { useNav } from '../nav';
 
 /**
@@ -318,6 +327,15 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   // 语音识别出来的文字直接替换草稿；用户自己打字时 stop()，避免两边抢输入框
   const speech = useSpeechInput(setDraft);
 
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const [pasteError, setPasteError] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  /** 识别到 B 站链接时先解释看不了，再给字幕导入的入口；text 是待发原文 */
+  const [video, setVideo] = useState<{ link: string; text: string } | null>(null);
+
+  const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   /** 用户往回翻的时候别把他拽回底部 */
   const stickRef = useRef(true);
@@ -352,16 +370,70 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     void chat.send(text).catch((err) => console.warn('AI 发送失败', err));
   };
 
-  const submit = () => {
-    const t = draft.trim();
-    if (t === '' || !canSend || chat.streaming) return;
+  /** 过完「B 站链接」这一关之后真正发送：同意页 → 请求 */
+  const deliver = (text: string) => {
     speech.stop();
     // 第一次联网前必须明确同意。aiConsentedAt 为空时一个请求都不发
     if (settings?.aiConsentedAt == null) {
-      setPending(t);
+      setPending(text);
       return;
     }
-    fire(t);
+    fire(text);
+  };
+
+  const submit = () => {
+    const t = draft.trim();
+    if (t === '' || !canSend || chat.streaming) return;
+    // 模型打不开 B 站视频。先拦住并给出「怎么把内容弄进来」，而不是让它
+    // 回一句「我无法访问链接」，白等一轮
+    const link = findVideoLink(t);
+    if (link !== null) {
+      setVideo({ link, text: t });
+      return;
+    }
+    deliver(t);
+  };
+
+  /** 把整理好的文稿接在草稿后面；返回是否成功，失败原因由调用方展示 */
+  const mergeImport = (fileName: string, text: string): void => {
+    const block = buildImportBlock(fileName, text);
+    setDraft((prev) =>
+      prev.trim() === ''
+        ? `${block}\n\n`
+        : `${prev.replace(/\s+$/, '')}\n\n${block}\n\n`,
+    );
+  };
+
+  const applyPaste = () => {
+    const result = preparePastedText(pasteText);
+    if (!result.ok) {
+      setPasteError(result.error);
+      return;
+    }
+    mergeImport('粘贴的文稿', result.value.text);
+    setPasteOpen(false);
+    setPasteText('');
+    setPasteError(null);
+    setImportError(null);
+  };
+
+  const readImportFile = (file: File) => {
+    if (file.size > MAX_IMPORT_BYTES) {
+      setImportError('文件超过 2MB，先精简一下再导入。');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = prepareImport(file.name, String(reader.result ?? ''));
+      if (!result.ok) {
+        setImportError(result.error);
+        return;
+      }
+      mergeImport(file.name, result.value.text);
+      setImportError(null);
+    };
+    reader.onerror = () => setImportError('读不了这个文件，换一个试试。');
+    reader.readAsText(file);
   };
 
   const openContext = () => {
@@ -489,11 +561,36 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
       )}
 
       {speech.error !== null && <div className="chat__hint">{speech.error}</div>}
+      {importError !== null && <div className="chat__hint">{importError}</div>}
 
       <div className="chat-composer">
+        <input
+          ref={fileRef}
+          type="file"
+          accept={IMPORT_ACCEPT}
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            // 清空 value，否则同一个文件选第二次不会触发 change
+            e.target.value = '';
+            if (file) readImportFile(file);
+          }}
+        />
+        <button
+          className="btn btn--ghost chat__round"
+          style={{ flexShrink: 0, minHeight: 44 }}
+          aria-label="导入文稿"
+          disabled={!canSend || chat.streaming}
+          onClick={() => {
+            setImportError(null);
+            setAttachOpen(true);
+          }}
+        >
+          <AppIcon name="paperclip" size={21} />
+        </button>
         {speech.supported && (
           <button
-            className={`btn btn--ghost chat__mic${speech.listening ? ' chat__mic--on' : ''}`}
+            className={`btn btn--ghost chat__round${speech.listening ? ' chat__round--on' : ''}`}
             style={{ flexShrink: 0, minHeight: 44 }}
             aria-label={speech.listening ? '停止语音输入' : '语音输入'}
             aria-pressed={speech.listening}
@@ -573,6 +670,122 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
             你点确认才写入；取消就什么都不写。它没有删除能力，动作只能归档。
           </div>
           <div className="chat__ctx">{ctx ?? '正在整理…'}</div>
+        </Sheet>
+      )}
+
+      {attachOpen && (
+        <Sheet title="导入文稿" onClose={() => setAttachOpen(false)}>
+          <div style={{ fontSize: 13.5, color: 'var(--text-dim)', lineHeight: 1.7 }}>
+            可以把训练笔记、CSV，或视频字幕（txt / md / csv / srt / vtt）导入成一条消息。
+            srt 和 vtt 会自动去掉时间轴与序号，最多 {MAX_IMPORT_CHARS} 字。
+          </div>
+          <button
+            className="btn btn--block"
+            style={{ marginTop: 12 }}
+            onClick={() => {
+              setAttachOpen(false);
+              fileRef.current?.click();
+            }}
+          >
+            选择文件
+          </button>
+          <button
+            className="btn btn--block"
+            style={{ marginTop: 8 }}
+            onClick={() => {
+              setAttachOpen(false);
+              setPasteError(null);
+              setPasteOpen(true);
+            }}
+          >
+            粘贴字幕或文稿
+          </button>
+        </Sheet>
+      )}
+
+      {pasteOpen && (
+        <Sheet
+          title="粘贴字幕或文稿"
+          onClose={() => setPasteOpen(false)}
+          footer={
+            <button
+              className="btn btn--primary btn--block"
+              disabled={pasteText.trim() === ''}
+              onClick={applyPaste}
+            >
+              插入输入框
+            </button>
+          }
+        >
+          <div style={{ fontSize: 13.5, color: 'var(--text-dim)', lineHeight: 1.7 }}>
+            从 B 站视频页复制字幕，或把训练计划、笔记贴进来。最多 {MAX_IMPORT_CHARS} 字，
+            插入后可以接着在输入框里写问题。
+          </div>
+          <textarea
+            className="input"
+            aria-label="粘贴的文稿"
+            rows={8}
+            style={{ marginTop: 10, minHeight: 180, lineHeight: 1.6 }}
+            placeholder="在这里粘贴……"
+            value={pasteText}
+            onChange={(e) => {
+              setPasteText(e.target.value);
+              setPasteError(null);
+            }}
+          />
+          <div
+            style={{
+              marginTop: 6,
+              fontSize: 12.5,
+              color: pasteText.length > MAX_IMPORT_CHARS ? 'var(--red)' : 'var(--text-faint)',
+            }}
+          >
+            {pasteText.length} / {MAX_IMPORT_CHARS} 字
+          </div>
+          {pasteError !== null && (
+            <div style={{ marginTop: 6, fontSize: 13, color: 'var(--red)' }}>{pasteError}</div>
+          )}
+        </Sheet>
+      )}
+
+      {video !== null && (
+        <Sheet
+          title="这个链接我读不到内容"
+          onClose={() => setVideo(null)}
+          footer={
+            <div className="btn-row">
+              <button className="btn btn--ghost" onClick={() => setVideo(null)}>
+                取消
+              </button>
+              <button
+                className="btn btn--primary btn--block"
+                onClick={() => {
+                  const text = video.text;
+                  setVideo(null);
+                  deliver(text);
+                }}
+              >
+                仍然发送链接
+              </button>
+            </div>
+          }
+        >
+          <div style={{ fontSize: 13.5, color: 'var(--text-dim)', lineHeight: 1.7 }}>
+            模型打不开视频，也听不到里面的声音，只能看到这条链接
+            <span style={{ color: 'var(--text-faint)' }}>（{video.link}）</span>。
+            想让它学视频里的训练计划，可以在 B 站视频页把「字幕」复制下来，或把简介、文稿贴进来。
+          </div>
+          <button
+            className="btn btn--primary btn--block"
+            style={{ marginTop: 12 }}
+            onClick={() => {
+              setVideo(null);
+              setPasteError(null);
+              setPasteOpen(true);
+            }}
+          >
+            粘贴字幕或文稿
+          </button>
         </Sheet>
       )}
 

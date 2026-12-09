@@ -23,7 +23,8 @@ export type IconName =
   | 'check'
   | 'settings'
   | 'phone'
-  | 'mic';
+  | 'mic'
+  | 'paperclip';
 
 export function AppIcon({
   name,
@@ -195,6 +196,14 @@ export function AppIcon({
           <rect x="9" y="3" width="6" height="11" rx="3" />
           <path d="M5.5 11a6.5 6.5 0 0 0 13 0" />
           <path d="M12 17.5V21" />
+        </svg>
+      );
+
+    case 'paperclip':
+      // 回形针：导入文稿/字幕
+      return (
+        <svg {...common}>
+          <path d="M20 11.5 12.3 19.2a4.5 4.5 0 0 1-6.4-6.4l8.3-8.3a3 3 0 0 1 4.2 4.2l-8 8a1.5 1.5 0 0 1-2.1-2.1l7.3-7.3" />
         </svg>
       );
 
