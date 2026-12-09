@@ -57,6 +57,9 @@ export function SetupScreen() {
 
   const [pickedIds, setPickedIds] = useState<ID[]>([]);
   const [targets, setTargets] = useState<Record<ID, ItemTarget>>({});
+  // 从计划带进来的动作。计划条目可能没有目标，不能只靠 targetPlan 判断
+  // 历史里该标「计划内」还是「计划外」
+  const [fromPlanIds, setFromPlanIds] = useState<ID[]>([]);
   const [title, setTitle] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -86,6 +89,8 @@ export function SetupScreen() {
       delete next[id];
       return next;
     });
+    // 取消勾选后再手动加回来，就不再算「从计划带进来」的动作
+    setFromPlanIds((ids) => ids.filter((x) => x !== id));
   };
 
   const applyTemplate = () => {
@@ -94,6 +99,7 @@ export function SetupScreen() {
     // 复制上次训练没有计划目标，清掉之前从计划里带过来的目标，
     // 否则界面上会挂着一些和这次无关的要求
     setTargets({});
+    setFromPlanIds([]);
     // 用户自己已经敲了名字就别覆盖 —— 复制动作不该顺手改掉他写的东西
     setTitle((v) => v || template.session.title || '');
   };
@@ -122,6 +128,10 @@ export function SetupScreen() {
       }
       return next;
     });
+    const planExerciseIds = plan.items
+      .map((item) => item.exerciseId)
+      .filter((id) => byId.has(id));
+    setFromPlanIds((ids) => [...new Set([...ids, ...planExerciseIds])]);
     setTitle((v) => v || plan.title);
   };
 
@@ -133,6 +143,7 @@ export function SetupScreen() {
         const t = targets[exerciseId];
         return {
           exerciseId,
+          ...(fromPlanIds.includes(exerciseId) ? { fromPlan: true } : {}),
           ...(t?.targets ? { targetPlan: t.targets } : {}),
           ...(t?.targetSets != null ? { targetSets: t.targetSets } : {}),
           ...(t?.targetReps != null ? { targetReps: t.targetReps } : {}),

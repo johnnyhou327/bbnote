@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   createWorkoutPlan,
   deleteWorkoutPlan,
+  restoreWorkoutPlan,
   startSessionFromPlan,
   updateWorkoutPlan,
 } from '../db/repo';
@@ -14,7 +15,12 @@ import type {
 } from '../db/types';
 import { ExercisePicker } from '../components/ExercisePicker';
 import { ChipGroup, ConfirmSheet, Empty, Header } from '../components/ui';
-import { useExercises, useWorkoutPlan, useWorkoutPlans } from '../hooks/useData';
+import {
+  useDeletedWorkoutPlans,
+  useExercises,
+  useWorkoutPlan,
+  useWorkoutPlans,
+} from '../hooks/useData';
 import { humanDay, todayStr } from '../lib/date';
 import { planTargetsOfItem, planTargetsText } from '../lib/planTargets';
 import { useNav } from '../nav';
@@ -43,6 +49,8 @@ export function PlansScreen() {
   // 已完成也要列出来：单次计划一开始就变 done，不列的话「当时要求每组做什么」
   // 在库里就再也找不到了（用户 1.16 实练后的反馈）
   const plans = useWorkoutPlans(true) ?? [];
+  // 软删除的计划还在库里。给一个「最近删除」，误删不用重新录入
+  const deleted = useDeletedWorkoutPlans() ?? [];
   const [startingId, setStartingId] = useState<ID | null>(null);
 
   const planned = plans.filter((p) => p.status === 'planned');
@@ -152,7 +160,7 @@ export function PlansScreen() {
       />
 
       <div className="screen">
-        {plans.length === 0 && (
+        {plans.length === 0 && deleted.length === 0 && (
           <Empty
             icon="list"
             title="还没有训练计划"
@@ -176,6 +184,14 @@ export function PlansScreen() {
           />
         )}
 
+        {plans.length === 0 && deleted.length > 0 && (
+          <div className="card">
+            <div className="card__hint">
+              没有可用的计划。下面「最近删除」里有 {deleted.length} 份可以恢复。
+            </div>
+          </div>
+        )}
+
         {planned.length > 0 && (
           <>
             <div className="section-label">待执行</div>
@@ -197,7 +213,33 @@ export function PlansScreen() {
           </>
         )}
 
-        {plans.length > 0 && (
+        {deleted.length > 0 && (
+          <>
+            <div className="section-label">最近删除</div>
+            {deleted.map((plan) => (
+              <div className="card" key={plan.id} style={{ marginBottom: 12 }}>
+                <div className="card__head">
+                  <div style={{ minWidth: 0 }}>
+                    <div className="card__title">{plan.title}</div>
+                    <div className="card__hint" style={{ marginTop: 3 }}>
+                      {plan.deletedAt != null ? `${humanDay(plan.deletedAt)}删除 · ` : ''}
+                      {plan.items.length} 个动作
+                    </div>
+                  </div>
+                  <button
+                    className="btn"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => void restoreWorkoutPlan(plan.id)}
+                  >
+                    恢复
+                  </button>
+                </div>
+              </div>
+            ))}
+          </>
+        )}
+
+        {(plans.length > 0 || deleted.length > 0) && (
           <button
             className="btn btn--dashed btn--block"
             style={{ marginTop: 4 }}
@@ -702,7 +744,7 @@ export function PlanEditorScreen({ planId, template }: { planId: ID | undefined;
       {confirmDelete && planId !== undefined && (
         <ConfirmSheet
           title="删除计划"
-          message="已用它开始过的训练不受影响，动作和目标都已经留在那次训练里。"
+          message="已用它开始过的训练不受影响，动作和目标都已经留在那次训练里。删除后可以在计划库的「最近删除」里恢复。"
           confirmLabel="删除"
           danger
           onConfirm={() => {

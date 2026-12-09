@@ -659,6 +659,11 @@ async function main() {
       `${rows0[0]?.text ?? '(没有第一行)'} → ${rows0[0]?.pr.join('｜')}`,
     );
 
+    // 手动训练没有计划目标，但每一组同样可以记质量（1.18）
+    await click('100kg × 5');
+    check('手动训练的一组也能记质量', has('质量达标（可选）'));
+    await clickDialogButton('关闭');
+
     const before = setRowCount();
     check(`读到了 ${before} 组`, before === 3);
     await click('＋ 添加一组');
@@ -2546,6 +2551,25 @@ async function main() {
     eq('逐组行数没被顺手清掉', edited.items[0]?.targets?.length, 3);
     await waitFor(() => headerTitle() === '训练计划');
 
+    // ── 误删恢复：删除后进「最近删除」，点恢复能回到列表 ──
+    await click('编辑');
+    check('编辑页有删除入口', has('删除这份计划'));
+    await click('删除这份计划');
+    await clickDialogButton('删除');
+    check('删除后回到计划库', await waitFor(() => headerTitle() === '训练计划'));
+    check(
+      '删除的计划进「最近删除」并给出恢复入口',
+      await waitFor(() => has('最近删除') && has('恢复')),
+      text().slice(0, 400),
+    );
+    await click('恢复');
+    check(
+      '恢复后「最近删除」消失',
+      await waitFor(() => !has('最近删除')),
+      text().slice(0, 400),
+    );
+    await waitFor(() => headerTitle() === '训练计划');
+
     // ── 准备页加载模板：动作和目标都要带过来 ──
     await click('‹');
     check('返回训练页', headerTitle() === '训练', `实际落在「${headerTitle()}」`);
@@ -2658,14 +2682,68 @@ async function main() {
     check('详情页有「计划达标」卡', has('计划达标'), text().slice(0, 300));
     check(
       '达标动作数与计划/实际容量并列',
-      has('1/1 个动作达标') && has('计划容量 1,000 kg · 实际 1,000 kg'),
+      has('1/1 个动作达标') &&
+        has('2/2 组达标') &&
+        has('计划容量 1,000 kg · 实际 1,000 kg'),
       text().slice(0, 400),
     );
     check(
-      '计划卡逐组给出实际与质量',
-      has('2/2 组达标') && has('实际 100kg × 5') && has('质量✓'),
+      '摘要把质量合格率算成百分比',
+      has('质量合格率 100%'),
       text().slice(0, 400),
     );
+    check('有按计划/按项目切换', has('按计划') && has('按项目'));
+    check(
+      '计划卡默认收起，不直接铺逐组明细',
+      !has('实际 100kg × 5'),
+      text().slice(0, 400),
+    );
+
+    await click('计划达标');
+    check('展开后有全部展开/收起按钮', has('全部展开'));
+    await click('全部展开');
+    check(
+      '计划卡展开后逐组给出实际与质量',
+      has('实际 100kg × 5') && has('质量✓') && has('全部收起'),
+      text().slice(0, 500),
+    );
+    check('动作行标出完成组数和质量率', has('2/2 组') && has('质量 100%'));
+
+    // 训练中手动加进计划训练里的动作：不占计划行，应该出现在「其他动作」
+    const extraWe = await addWorkoutExercise(active.id, bench.id);
+    await addSet({
+      workoutExerciseId: extraWe.id,
+      sessionId: active.id,
+      exerciseId: bench.id,
+      weightKg: 80,
+      reps: 8,
+      planRow: null,
+      qualityMet: true,
+    });
+    check(
+      '计划外动作列在「其他动作」并标计划外',
+      await waitFor(() => has('其他动作（1）') && has('计划外') && has('80kg × 8')),
+      text().slice(0, 600),
+    );
+
+    await click('按项目');
+    check(
+      '按项目视图把组平铺，并给计划内/计划外标签',
+      has('计划内') &&
+        has('计划外') &&
+        has('100kg × 5') &&
+        has('80kg × 8') &&
+        !has('计划达标'),
+      text().slice(0, 600),
+    );
+    check(
+      '按项目视图不再重复计划逐组要求',
+      !has('实际 100kg × 5'),
+      text().slice(0, 500),
+    );
+
+    await click('按计划');
+    check('切回按计划视图', has('计划达标'));
     // 练完才发现的旧名字（自动沿用了计划名）在这里就能改
     await clickTitleRename();
     await typeInto('训练名称', '腿日改名');
@@ -2682,6 +2760,21 @@ async function main() {
     check(
       '跳回计划明细能看到每组要求',
       await waitFor(() => has('动作与要求（1）') && has('第1组')),
+      text().slice(0, 300),
+    );
+    await click('‹');
+
+    // 用户实机上误删了训练对应的计划：训练详情要能把软删除的计划捞回来
+    await deleteWorkoutPlan(due.id);
+    check(
+      '原计划被删后，训练详情给出恢复入口',
+      await waitFor(() => has('恢复原计划')),
+      text().slice(0, 400),
+    );
+    await click('恢复原计划');
+    check(
+      '恢复原计划后直接打开计划明细',
+      await waitFor(() => has('动作与要求（1）')),
       text().slice(0, 300),
     );
     await click('‹');

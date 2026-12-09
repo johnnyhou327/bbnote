@@ -314,6 +314,8 @@ export async function startSessionWithExercises(
 /** 准备页/计划带下来的一个动作条目。目标为空 = 只加动作，不设要求 */
 export interface SessionPlanEntry {
   exerciseId: ID;
+  /** 这个动作来自计划（用于历史里的「计划内」标签；没有目标也要标） */
+  fromPlan?: boolean;
   /** 逐组目标快照。有它时下面的标量由它派生，不必调用方再算一遍 */
   targetPlan?: PlanSetTarget[];
   targetSets?: number | null;
@@ -330,6 +332,7 @@ function targetFields(entry: SessionPlanEntry): Partial<WorkoutExercise> {
   // 而旧界面/旧读法还指望 targetSets 等字段拿得到摘要
   const derived = plan ? deriveTargetScalars(plan) : null;
   return {
+    ...(entry.fromPlan ? { fromPlan: true } : {}),
     ...(plan ? { targetPlan: plan } : {}),
     ...(derived
       ? {
@@ -905,6 +908,24 @@ export async function deleteWorkoutPlan(id: ID): Promise<void> {
   await db.workoutPlans.update(id, { deletedAt: t, updatedAt: t });
 }
 
+/** 从「最近删除」里恢复一份计划。返回恢复后的计划，找不到就是 undefined */
+export async function restoreWorkoutPlan(id: ID): Promise<WorkoutPlan | undefined> {
+  const plan = await db.workoutPlans.get(id);
+  if (!plan) return undefined;
+  const t = now();
+  const restored: WorkoutPlan = { ...plan, deletedAt: null, updatedAt: t };
+  await db.workoutPlans.put(restored);
+  return restored;
+}
+
+/** 最近删除的计划，删除时间近的在前 */
+export async function listDeletedWorkoutPlans(limit = 20): Promise<WorkoutPlan[]> {
+  const deleted = (await db.workoutPlans.toArray())
+    .filter((p) => p.deletedAt != null)
+    .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
+  return deleted.slice(0, Math.max(0, limit));
+}
+
 /**
  * 按计划开始训练。
  *
@@ -924,6 +945,7 @@ export async function startSessionFromPlan(
       const targetPlan = planTargetsOfItem(item);
       return {
         exerciseId: item.exerciseId,
+        fromPlan: true,
         ...(targetPlan ? { targetPlan } : {}),
         targetSets: item.targetSets,
         targetReps: item.targetReps,
@@ -1001,6 +1023,8 @@ export async function addWorkoutExercise(sessionId: ID, exerciseId: ID): Promise
     order: nextOrder(siblings),
     // 存名字快照，动作改名后历史记录仍显示当时的名字
     exerciseNameSnapshot: exercise.name,
+    // 训练中手动加的动作：历史里标「计划外」
+    fromPlan: false,
     createdAt: t,
     updatedAt: t,
     deletedAt: null,

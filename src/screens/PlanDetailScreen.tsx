@@ -198,7 +198,7 @@ export function PlanDetailScreen({ planId }: { planId: ID }) {
       {confirmDelete && (
         <ConfirmSheet
           title="删除计划"
-          message="已用它开始过的训练不受影响，动作和目标都已经留在那次训练里。"
+          message="已用它开始过的训练不受影响，动作和目标都已经留在那次训练里。删除后可以在计划库的「最近删除」里恢复。"
           confirmLabel="删除"
           danger
           onConfirm={() => {

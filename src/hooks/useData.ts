@@ -30,6 +30,7 @@ import {
   listAIMessages,
   listAIProviders,
   listAIThreads,
+  listDeletedWorkoutPlans,
   listMeasureTypes,
   listMeasures,
   listMeasuresByDate,
@@ -80,6 +81,23 @@ export function useWorkoutPlan(id: ID | undefined): WorkoutPlan | undefined {
     if (!id) return undefined;
     return getWorkoutPlan(id);
   }, [id]);
+}
+
+/**
+ * 连软删除的计划一起取。历史详情用它判断「原计划是不是被删了」，
+ * 删了还能给一个恢复入口，而不是只显示一句「找不到了」。
+ */
+export function useWorkoutPlanIncludingDeleted(
+  id: ID | undefined,
+): WorkoutPlan | undefined {
+  return useLiveQuery(async () => {
+    if (!id) return undefined;
+    return db.workoutPlans.get(id);
+  }, [id]);
+}
+
+export function useDeletedWorkoutPlans(): WorkoutPlan[] | undefined {
+  return useLiveQuery(() => listDeletedWorkoutPlans(), []);
 }
 
 export function useExercises(includeArchived = false): Exercise[] | undefined {

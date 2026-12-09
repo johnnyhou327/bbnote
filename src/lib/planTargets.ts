@@ -327,6 +327,41 @@ export function planRowsProgress(
   };
 }
 
+export interface QualitySummary {
+  /** 明确标为「达标」的组数 */
+  met: number;
+  /** 记录过质量（达标或不达标）的组数 */
+  recorded: number;
+  /** 合格率；一组都没记录时为 null，界面显示「缺失」而不是 0% */
+  pct: number | null;
+}
+
+/**
+ * 质量合格率。分母只算**记录过**的组 —— 没记录不等于没做到，
+ * 把它算成失败会让用户看到凭空出现的低分。
+ */
+export function qualitySummary(
+  values: (boolean | null | undefined)[],
+): QualitySummary {
+  let met = 0;
+  let recorded = 0;
+  for (const v of values) {
+    if (v == null) continue;
+    recorded += 1;
+    if (v === true) met += 1;
+  }
+  return {
+    met,
+    recorded,
+    pct: recorded > 0 ? Math.round((met / recorded) * 100) : null,
+  };
+}
+
+/** 质量率文案：`90%` / `缺失`。括号里的计数由调用方决定要不要展示 */
+export function qualityRateText(q: QualitySummary): string {
+  return q.pct === null ? '缺失' : `${q.pct}%`;
+}
+
 export interface PlanRowsSessionSummary {
   /** 带目标的动作数 */
   targetExercises: number;

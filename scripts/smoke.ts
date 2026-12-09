@@ -65,6 +65,7 @@ import {
   listAIProviders,
   listAIThreads,
   listBodyMetrics,
+  listDeletedWorkoutPlans,
   listExercises,
   listGoals,
   listMeasureTypes,
@@ -92,6 +93,7 @@ import {
   removeWorkoutExercise,
   renameComponentLabel,
   resolveTrackedExerciseIds,
+  restoreWorkoutPlan,
   setActiveProvider,
   setDerivedAgg,
   setExerciseArchived,
@@ -242,6 +244,8 @@ import {
   planTargetsOfExercise,
   planTargetsOfItem,
   planTargetsText,
+  qualityRateText,
+  qualitySummary,
 } from '../src/lib/planTargets';
 import {
   goalMatchesFilter,
@@ -413,6 +417,7 @@ async function main() {
 
   const we = await addWorkoutExercise(session.id, squat.id);
   eq('动作名做了快照', we.exerciseNameSnapshot, '杠铃深蹲');
+  eq('手动加的动作标了计划外', we.fromPlan, false);
 
   const s1 = await addSet({ workoutExerciseId: we.id, sessionId: session.id, exerciseId: squat.id, weightKg: 100, reps: 5 });
   const s2 = await addSet({ workoutExerciseId: we.id, sessionId: session.id, exerciseId: squat.id, weightKg: 100, reps: 5 });
@@ -2623,6 +2628,15 @@ async function main() {
   eq('质量记录过的行数', rowSum.qualityCheckedRows, 2);
   eq('总结容量包含无目标动作', rowSum.volume, 100 * 5 + 95 * 5 + 60 * 10);
 
+  const qs = qualitySummary([true, true, false, null, undefined]);
+  eq('质量合格数', qs.met, 2);
+  eq('质量分母只算记录过的', qs.recorded, 3);
+  eq('质量合格率', qs.pct, 67);
+  eq('质量率文案', qualityRateText(qs), '67%');
+  const qsNone = qualitySummary([null, undefined]);
+  eq('一组质量都没记录时不算 0%', qsNone.pct, null);
+  eq('没记录显示缺失', qualityRateText(qsNone), '缺失');
+
   // 逐组目标落库后：标量由行派生，空行保留为「只要求做几组」
   const perSetPlan = await createWorkoutPlan({
     title: '逐组计划',
@@ -2749,6 +2763,11 @@ async function main() {
   });
   const fromPlanned = await startSessionFromPlan(planned.id);
   check('按单次计划开始训练', fromPlanned?.created === true);
+  eq(
+    '计划带进来的动作标了 fromPlan',
+    (await listWorkoutExercises(fromPlanned!.session.id)).every((we) => we.fromPlan === true),
+    true,
+  );
   eq('单次计划开始后标记为已用', (await getWorkoutPlan(planned.id))?.status, 'done');
   eq(
     '记下用了它的那次训练',
@@ -2778,6 +2797,20 @@ async function main() {
     !(await listWorkoutPlans()).some((p) => p.id === warmupPlan.id),
   );
   eq('删除是软删除', (await db.workoutPlans.get(warmupPlan.id))?.deletedAt != null, true);
+  check(
+    '最近删除里能查到误删的计划',
+    (await listDeletedWorkoutPlans()).some((p) => p.id === warmupPlan.id),
+  );
+  const restoredPlan = await restoreWorkoutPlan(warmupPlan.id);
+  eq('恢复后 deletedAt 清空', restoredPlan?.deletedAt, null);
+  check(
+    '恢复后重新出现在计划库',
+    (await listWorkoutPlans()).some((p) => p.id === warmupPlan.id),
+  );
+  check(
+    '恢复后 getWorkoutPlan 能取到',
+    (await getWorkoutPlan(warmupPlan.id))?.id === warmupPlan.id,
+  );
   eq('删计划不影响已开始的训练', (await listWorkoutExercises(fromTemplate!.session.id)).length, 2);
 
   // —— AI 建计划：确认前一个字节都不写 ——

@@ -246,44 +246,42 @@ export function SetEditor({
         这组做完还剩几次力。0 表示力竭。留 1–3 次是增肌的常见练法，长期力竭会拖累恢复。
       </div>
 
-      {planTarget && (
-        <>
-          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
-            质量达标（可选）
-          </div>
-          <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
-            {(
-              [
-                [true, '达标'],
-                [false, '没做到'],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={label}
-                className="btn"
-                style={{
-                  flex: 1,
-                  minHeight: 44,
-                  background: local.qualityMet === value ? 'var(--accent)' : 'var(--surface-2)',
-                  borderColor: local.qualityMet === value ? 'var(--accent)' : 'var(--border)',
-                  fontWeight: 650,
-                }}
-                onClick={() =>
-                  setLocal((prev) => ({
-                    ...prev,
-                    qualityMet: prev.qualityMet === value ? null : value,
-                  }))
-                }
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginBottom: 16, lineHeight: 1.5 }}>
-            对照计划里这一组的质量要求（例如底部停顿）。再点一次可以取消记录。
-          </div>
-        </>
-      )}
+      <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
+        质量达标（可选）
+      </div>
+      <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+        {(
+          [
+            [true, '达标'],
+            [false, '没做到'],
+          ] as const
+        ).map(([value, label]) => (
+          <button
+            key={label}
+            className="btn"
+            style={{
+              flex: 1,
+              minHeight: 44,
+              background: local.qualityMet === value ? 'var(--accent)' : 'var(--surface-2)',
+              borderColor: local.qualityMet === value ? 'var(--accent)' : 'var(--border)',
+              fontWeight: 650,
+            }}
+            onClick={() =>
+              setLocal((prev) => ({
+                ...prev,
+                qualityMet: prev.qualityMet === value ? null : value,
+              }))
+            }
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginBottom: 16, lineHeight: 1.5 }}>
+        {planTarget
+          ? '对照计划里这一组的质量要求（例如底部停顿）。再点一次可以取消记录。'
+          : '按动作幅度、节奏、停顿等自己的标准判断。再点一次可以取消记录。'}
+      </div>
 
       <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
         本组备注（可选）

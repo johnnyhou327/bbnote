@@ -112,6 +112,12 @@ export interface WorkoutExercise extends BaseEntity {
    * 老备份）使用。没有它 = 1.17.0 之前开始的训练，界面会用 target* 合成行。
    */
   targetPlan?: PlanSetTarget[] | null;
+  /**
+   * 这个动作是不是从计划里带进来的。只用于历史里的「计划内 / 计划外」标签：
+   * 计划里的条目可能没有目标（只加载动作），光看 target* 判断不出来。
+   * 1.18 之前的老数据没有这个字段，读取时按 targetPlan / planRow 回退。
+   */
+  fromPlan?: boolean;
 }
 
 /**

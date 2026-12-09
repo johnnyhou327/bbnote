@@ -462,6 +462,10 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
                     {verdict.isStrengthPR && (
                       <span className="badge badge--green">📈 力量PB</span>
                     )}
+                    {s.qualityMet === true && (
+                      <span className="badge badge--green">质量✓</span>
+                    )}
+                    {s.qualityMet === false && <span className="badge">质量✗</span>}
                   </div>
                   {s.note && (
                     <div className="row__sub" style={{ marginTop: 2 }}>
