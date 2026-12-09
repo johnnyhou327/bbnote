@@ -58,7 +58,7 @@ import {
  * - **按计划**：计划要求做到没有。计划卡默认收起，只留一行摘要；展开后
  *   逐动作看完成组数和质量合格率，再点开才是逐组明细。
  * - **按项目**：这次到底练了什么。每个动作一张卡，所有组按顺序列出，
- *   计划内的动作多一个金色标签。
+ *   计划内的动作带绿色标签，计划外的带黄色标签。
  *
  * 历史里的编辑入口两边共用：点任意一组都能改数值、补质量和备注。
  */
@@ -94,46 +94,17 @@ function isFromPlan(
   return targets !== null || sets.some((s) => typeof s.planRow === 'number');
 }
 
-/** 按项目视图（也用于「按计划」下面没有目标的其他动作） */
-function ExerciseCard({
+/** 一个动作的全部组。按项目视图和「计划外动作」展开后共用这一套行样式 */
+function SetRows({
   block,
   onEdit,
 }: {
   block: ExerciseBlock;
   onEdit: (set: SetEntry, we: WorkoutExercise, target: PlanSetTarget | null) => void;
 }) {
-  const { we, sets, targets, metricType, fromPlan } = block;
-  const maxWeight = Math.max(
-    0,
-    ...sets.filter((s) => !s.isWarmup).map((s) => s.weightKg),
-  );
-
+  const { we, sets, targets, metricType } = block;
   return (
-    <div className="card" style={{ marginTop: 12 }}>
-      <div className="card__head">
-        <div
-          className="card__title"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 7,
-            flexWrap: 'wrap',
-            minWidth: 0,
-          }}
-        >
-          <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {we.exerciseNameSnapshot}
-          </span>
-          {/* 两个标签同一套 badge 尺寸，只换颜色：计划内金色，计划外中性灰 */}
-          <span className={`badge ${fromPlan ? 'badge--pr' : ''}`}>
-            {fromPlan ? '计划内' : '计划外'}
-          </span>
-        </div>
-        {maxWeight > 0 && <span className="badge">最重 {maxWeight}kg</span>}
-      </div>
-
-      {sets.length === 0 && <div className="card__hint">这次没有记录任何组。</div>}
-
+    <>
       {sets.map((s, i) => {
         const target =
           typeof s.planRow === 'number' ? targets?.[s.planRow] ?? null : null;
@@ -184,6 +155,51 @@ function ExerciseCard({
           </button>
         );
       })}
+    </>
+  );
+}
+
+/** 按项目视图的动作卡 */
+function ExerciseCard({
+  block,
+  onEdit,
+}: {
+  block: ExerciseBlock;
+  onEdit: (set: SetEntry, we: WorkoutExercise, target: PlanSetTarget | null) => void;
+}) {
+  const { we, sets, fromPlan } = block;
+  const maxWeight = Math.max(
+    0,
+    ...sets.filter((s) => !s.isWarmup).map((s) => s.weightKg),
+  );
+
+  return (
+    <div className="card" style={{ marginTop: 12 }}>
+      <div className="card__head">
+        <div
+          className="card__title"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 7,
+            flexWrap: 'wrap',
+            minWidth: 0,
+          }}
+        >
+          <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {we.exerciseNameSnapshot}
+          </span>
+          {/* 两个标签同一套 badge 尺寸，只换颜色：计划内绿色，计划外黄色 */}
+          <span className={`badge ${fromPlan ? 'badge--green' : 'badge--pr'}`}>
+            {fromPlan ? '计划内' : '计划外'}
+          </span>
+        </div>
+        {maxWeight > 0 && <span className="badge">最重 {maxWeight}kg</span>}
+      </div>
+
+      {sets.length === 0 && <div className="card__hint">这次没有记录任何组。</div>}
+
+      <SetRows block={block} onEdit={onEdit} />
 
       <button
         className="btn btn--danger btn--block"
@@ -223,6 +239,9 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   const [mode, setMode] = useState<'plan' | 'items' | null>(null);
   const [planOpen, setPlanOpen] = useState(false);
   const [openActions, setOpenActions] = useState<Set<ID>>(() => new Set());
+  // 「计划外动作」和计划内动作一样：先收起，展开后再逐个动作看组
+  const [otherOpen, setOtherOpen] = useState(false);
+  const [openOtherActions, setOpenOtherActions] = useState<Set<ID>>(() => new Set());
   const [restoringPlan, setRestoringPlan] = useState(false);
   const metrics = useBodyMetrics() ?? [];
 
@@ -298,8 +317,12 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   const planBlocks = blocks.filter(
     (b): b is PlanBlock => b.progress !== null && b.targets !== null,
   );
-  const otherBlocks = blocks.filter((b) => b.progress === null);
-  const hasPlan = planBlocks.length > 0;
+  // 计划里只加载动作、没设目标的条目也算计划内，只是没有「完成几组」可对照
+  const planNoTargetBlocks = blocks.filter(
+    (b) => b.progress === null && b.fromPlan,
+  );
+  const otherBlocks = blocks.filter((b) => b.progress === null && !b.fromPlan);
+  const hasPlan = planBlocks.length > 0 || planNoTargetBlocks.length > 0;
   const effectiveMode: 'plan' | 'items' = hasPlan ? (mode ?? 'plan') : 'items';
 
   const planTotal = planRowsSummary(
@@ -330,8 +353,26 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   );
   const summaryText = summaryBits.join(' · ');
 
+  const otherSetCount = otherBlocks.reduce((n, b) => n + b.sets.length, 0);
+  const otherVolume = workingSets(otherBlocks.flatMap((b) => b.sets)).reduce(
+    (n, s) => n + setVolume(s, bodyweightOf),
+    0,
+  );
+  const otherSummaryBits = [
+    `${otherBlocks.length} 个动作`,
+    `${otherSetCount} 组`,
+  ];
+  if (otherVolume > 0) {
+    otherSummaryBits.push(
+      `实际 ${Math.round(otherVolume).toLocaleString('zh-CN')} kg`,
+    );
+  }
+  const otherSummary = otherSummaryBits.join(' · ');
+
+  const planActionBlocks: ExerciseBlock[] = [...planBlocks, ...planNoTargetBlocks];
   const allActionsOpen =
-    planBlocks.length > 0 && planBlocks.every((b) => openActions.has(b.we.id));
+    planActionBlocks.length > 0 &&
+    planActionBlocks.every((b) => openActions.has(b.we.id));
 
   const toggleAction = (id: ID) => {
     setOpenActions((prev) => {
@@ -344,7 +385,26 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
 
   const toggleAllActions = () => {
     setOpenActions(
-      allActionsOpen ? new Set() : new Set(planBlocks.map((b) => b.we.id)),
+      allActionsOpen ? new Set() : new Set(planActionBlocks.map((b) => b.we.id)),
+    );
+  };
+
+  const allOtherOpen =
+    otherBlocks.length > 0 &&
+    otherBlocks.every((b) => openOtherActions.has(b.we.id));
+
+  const toggleOtherAction = (id: ID) => {
+    setOpenOtherActions((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAllOtherActions = () => {
+    setOpenOtherActions(
+      allOtherOpen ? new Set() : new Set(otherBlocks.map((b) => b.we.id)),
     );
   };
 
@@ -424,7 +484,7 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
               <button
                 className="row row--tap"
                 aria-expanded={planOpen}
-                aria-label={planOpen ? '收起计划达标' : '展开计划达标'}
+                aria-label={planOpen ? '收起计划内动作' : '展开计划内动作'}
                 style={{
                   flex: 1,
                   minWidth: 0,
@@ -441,14 +501,19 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
                     className="card__title"
                     style={{ display: 'flex', alignItems: 'center', gap: 6 }}
                   >
-                    计划达标
+                    计划内动作
                     <span style={{ color: 'var(--text-faint)', fontSize: 13 }}>
                       {planOpen ? '▾' : '›'}
                     </span>
                   </div>
-                  <div className="card__hint" style={{ marginTop: 3, lineHeight: 1.55 }}>
-                    {summaryText}
-                  </div>
+                  {planBlocks.length > 0 && (
+                    <div
+                      className="card__hint"
+                      style={{ marginTop: 3, lineHeight: 1.55 }}
+                    >
+                      {summaryText}
+                    </div>
+                  )}
                 </div>
               </button>
 
@@ -699,20 +764,207 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
                     </div>
                   );
                 })}
+
+                {planNoTargetBlocks.map((b) => {
+                  const { we, sets: weSets } = b;
+                  const open = openActions.has(we.id);
+                  return (
+                    <div
+                      key={we.id}
+                      style={{
+                        borderTop: '1px solid var(--border)',
+                        paddingTop: 10,
+                        marginTop: 10,
+                      }}
+                    >
+                      <button
+                        className="row row--tap"
+                        aria-expanded={open}
+                        aria-label={`${we.exerciseNameSnapshot} 明细`}
+                        style={{
+                          width: '100%',
+                          paddingLeft: 0,
+                          paddingRight: 0,
+                          textAlign: 'left',
+                        }}
+                        onClick={() => toggleAction(we.id)}
+                      >
+                        <div className="row__main">
+                          <div
+                            className="row__title"
+                            style={{
+                              minWidth: 0,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              fontWeight: 650,
+                            }}
+                          >
+                            {we.exerciseNameSnapshot}
+                          </div>
+                          <div className="row__sub">
+                            未设目标 · {weSets.length} 组
+                          </div>
+                        </div>
+                        <span className="row__chevron">{open ? '▾' : '›'}</span>
+                      </button>
+
+                      {open && (
+                        <div style={{ marginTop: 4 }}>
+                          {we.planNote && (
+                            <div
+                              className="card__hint"
+                              style={{ color: 'var(--gold)', marginTop: 2 }}
+                            >
+                              {we.planNote}
+                            </div>
+                          )}
+                          <SetRows block={b} onEdit={editSet} />
+                          <button
+                            className="btn btn--ghost btn--block"
+                            style={{
+                              marginTop: 8,
+                              color: 'var(--red)',
+                              fontSize: 13,
+                            }}
+                            onClick={() => void removeWorkoutExercise(we.id)}
+                          >
+                            移除这个动作及其全部组
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </>
             )}
           </div>
         )}
 
         {effectiveMode === 'plan' && hasPlan && otherBlocks.length > 0 && (
-          <>
-            <div className="section-label" style={{ marginTop: 18 }}>
-              其他动作（{otherBlocks.length}）
+          <div className="card" style={{ marginTop: 12 }}>
+            <div className="card__head">
+              <button
+                className="row row--tap"
+                aria-expanded={otherOpen}
+                aria-label={otherOpen ? '收起计划外动作' : '展开计划外动作'}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  padding: 0,
+                  border: 'none',
+                  background: 'none',
+                  color: 'inherit',
+                  textAlign: 'left',
+                }}
+                onClick={() => setOtherOpen((v) => !v)}
+              >
+                <div className="row__main">
+                  <div
+                    className="card__title"
+                    style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                  >
+                    计划外动作（{otherBlocks.length}）
+                    <span style={{ color: 'var(--text-faint)', fontSize: 13 }}>
+                      {otherOpen ? '▾' : '›'}
+                    </span>
+                  </div>
+                  <div className="card__hint" style={{ marginTop: 3, lineHeight: 1.55 }}>
+                    {otherSummary}
+                  </div>
+                </div>
+              </button>
             </div>
-            {otherBlocks.map((b) => (
-              <ExerciseCard key={b.we.id} block={b} onEdit={editSet} />
-            ))}
-          </>
+
+            {otherOpen && (
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'flex-end',
+                    marginTop: 8,
+                  }}
+                >
+                  <button
+                    className="btn btn--ghost"
+                    style={{ minHeight: 32, fontSize: 13 }}
+                    onClick={toggleAllOtherActions}
+                  >
+                    {allOtherOpen ? '全部收起' : '全部展开'}
+                  </button>
+                </div>
+
+                {otherBlocks.map((b) => {
+                  const { we } = b;
+                  const open = openOtherActions.has(we.id);
+                  const maxWeight = Math.max(
+                    0,
+                    ...b.sets.filter((s) => !s.isWarmup).map((s) => s.weightKg),
+                  );
+                  return (
+                    <div
+                      key={we.id}
+                      style={{
+                        borderTop: '1px solid var(--border)',
+                        paddingTop: 10,
+                        marginTop: 10,
+                      }}
+                    >
+                      <button
+                        className="row row--tap"
+                        aria-expanded={open}
+                        aria-label={`${we.exerciseNameSnapshot} 明细`}
+                        style={{
+                          width: '100%',
+                          paddingLeft: 0,
+                          paddingRight: 0,
+                          textAlign: 'left',
+                        }}
+                        onClick={() => toggleOtherAction(we.id)}
+                      >
+                        <div className="row__main">
+                          <div
+                            className="row__title"
+                            style={{
+                              minWidth: 0,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              fontWeight: 650,
+                            }}
+                          >
+                            {we.exerciseNameSnapshot}
+                          </div>
+                          <div className="row__sub">
+                            {b.sets.length} 组
+                            {maxWeight > 0 ? ` · 最重 ${maxWeight}kg` : ''}
+                          </div>
+                        </div>
+                        <span className="row__chevron">{open ? '▾' : '›'}</span>
+                      </button>
+
+                      {open && (
+                        <div style={{ marginTop: 4 }}>
+                          <SetRows block={b} onEdit={editSet} />
+                          <button
+                            className="btn btn--ghost btn--block"
+                            style={{
+                              marginTop: 8,
+                              color: 'var(--red)',
+                              fontSize: 13,
+                            }}
+                            onClick={() => void removeWorkoutExercise(we.id)}
+                          >
+                            移除这个动作及其全部组
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </div>
         )}
 
         {effectiveMode === 'plan' && hasPlan && (

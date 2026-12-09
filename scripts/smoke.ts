@@ -90,6 +90,7 @@ import {
   getWorkoutLogInRange,
   MAX_VOLUME_WEEKS,
   newId,
+  purgeWorkoutPlan,
   removeWorkoutExercise,
   renameComponentLabel,
   resolveTrackedExerciseIds,
@@ -2811,6 +2812,19 @@ async function main() {
     '恢复后 getWorkoutPlan 能取到',
     (await getWorkoutPlan(warmupPlan.id))?.id === warmupPlan.id,
   );
+  eq(
+    '没软删除的计划不能被彻底删除',
+    await purgeWorkoutPlan(warmupPlan.id),
+    false,
+  );
+  await deleteWorkoutPlan(warmupPlan.id);
+  eq('彻底删除一份软删除的计划', await purgeWorkoutPlan(warmupPlan.id), true);
+  eq('彻底删除后记录真的没了', await db.workoutPlans.get(warmupPlan.id), undefined);
+  check(
+    '彻底删除后不在最近删除里',
+    !(await listDeletedWorkoutPlans()).some((p) => p.id === warmupPlan.id),
+  );
+  eq('彻底删除不存在的计划返回 false', await purgeWorkoutPlan('no-such-plan'), false);
   eq('删计划不影响已开始的训练', (await listWorkoutExercises(fromTemplate!.session.id)).length, 2);
 
   // —— AI 建计划：确认前一个字节都不写 ——

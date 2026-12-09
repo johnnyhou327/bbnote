@@ -123,6 +123,8 @@ const {
   getWorkoutPlan,
   listWorkoutPlans,
   deleteWorkoutPlan,
+  listDeletedWorkoutPlans,
+  purgeWorkoutPlan,
   listWorkoutExercises,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
@@ -2679,7 +2681,7 @@ async function main() {
     await clickTab('历史');
     check('历史日历里能点进这次训练', has('今日腿日'), text().slice(0, 240));
     await click('今日腿日');
-    check('详情页有「计划达标」卡', has('计划达标'), text().slice(0, 300));
+    check('详情页有「计划内动作」卡', has('计划内动作'), text().slice(0, 300));
     check(
       '达标动作数与计划/实际容量并列',
       has('1/1 个动作达标') &&
@@ -2699,7 +2701,7 @@ async function main() {
       text().slice(0, 400),
     );
 
-    await click('计划达标');
+    await click('计划内动作');
     check('展开后有全部展开/收起按钮', has('全部展开'));
     await click('全部展开');
     check(
@@ -2709,7 +2711,7 @@ async function main() {
     );
     check('动作行标出完成组数和质量率', has('2/2 组') && has('质量 100%'));
 
-    // 训练中手动加进计划训练里的动作：不占计划行，应该出现在「其他动作」
+    // 训练中手动加进计划训练里的动作：不占计划行，应该出现在「计划外动作」
     const extraWe = await addWorkoutExercise(active.id, bench.id);
     await addSet({
       workoutExerciseId: extraWe.id,
@@ -2721,8 +2723,20 @@ async function main() {
       qualityMet: true,
     });
     check(
-      '计划外动作列在「其他动作」并标计划外',
-      await waitFor(() => has('其他动作（1）') && has('计划外') && has('80kg × 8')),
+      '计划外动作单独成卡，和计划内动作一样默认收起',
+      await waitFor(() => has('计划外动作（1）') && !has('80kg × 8')),
+      text().slice(0, 600),
+    );
+    await click('计划外动作（1）');
+    check(
+      '展开计划外动作后列出动作摘要',
+      has('杠铃卧推') && has('1 组 · 最重 80kg'),
+      text().slice(0, 600),
+    );
+    await click('杠铃卧推');
+    check(
+      '计划外动作再展开是逐组明细',
+      await waitFor(() => has('80kg × 8') && has('质量✓')),
       text().slice(0, 600),
     );
 
@@ -2733,9 +2747,14 @@ async function main() {
         has('计划外') &&
         has('100kg × 5') &&
         has('80kg × 8') &&
-        !has('计划达标'),
+        !has('计划内动作'),
       text().slice(0, 600),
     );
+    const planTags = [...rootEl.querySelectorAll('.badge')];
+    const planInTag = planTags.find((b) => (b.textContent ?? '').trim() === '计划内');
+    const planOutTag = planTags.find((b) => (b.textContent ?? '').trim() === '计划外');
+    check('计划内标签是绿色', planInTag?.classList.contains('badge--green') === true);
+    check('计划外标签是黄色', planOutTag?.classList.contains('badge--pr') === true);
     check(
       '按项目视图不再重复计划逐组要求',
       !has('实际 100kg × 5'),
@@ -2743,7 +2762,7 @@ async function main() {
     );
 
     await click('按计划');
-    check('切回按计划视图', has('计划达标'));
+    check('切回按计划视图', has('计划内动作'));
     // 练完才发现的旧名字（自动沿用了计划名）在这里就能改
     await clickTitleRename();
     await typeInto('训练名称', '腿日改名');
@@ -2787,6 +2806,37 @@ async function main() {
       if (p.title === '热身模板' || p.title === '腿日 B') await deleteWorkoutPlan(p.id);
     }
     eq('收尾后计划库清空', (await listWorkoutPlans()).length, 0);
+
+    // ── 最近删除：彻底删除要二次确认 ──
+    for (const p of await listDeletedWorkoutPlans()) await purgeWorkoutPlan(p.id);
+    const purgeMe = await createWorkoutPlan({
+      title: '待彻底删除',
+      role: 'session',
+      status: 'template',
+      items: [],
+    });
+    await deleteWorkoutPlan(purgeMe.id);
+    await clickTab('训练');
+    await click('训练计划');
+    check(
+      '最近删除里提供彻底删除',
+      await waitFor(() => has('待彻底删除') && has('彻底删除')),
+      text().slice(0, 400),
+    );
+    await click('彻底删除');
+    check(
+      '彻底删除前要先确认',
+      has('彻底删除计划') && has('无法恢复'),
+      text().slice(0, 400),
+    );
+    await clickDialogButton('彻底删除');
+    check(
+      '确认后从最近删除消失',
+      await waitFor(() => !has('待彻底删除')),
+      text().slice(0, 400),
+    );
+    eq('彻底删除后数据库里也没有', await db.workoutPlans.get(purgeMe.id), undefined);
+    await click('‹');
     await settle();
   });
 

@@ -927,6 +927,20 @@ export async function listDeletedWorkoutPlans(limit = 20): Promise<WorkoutPlan[]
 }
 
 /**
+ * 彻底删除一份计划，无法恢复。
+ *
+ * 只处理「最近删除」里的计划：还在用的计划必须先软删除，免得一次误触
+ * 就绕过确认直接丢数据。已经用它开始过的训练不受影响，目标早就在开练时
+ * 快照到 workoutExercises 上了。
+ */
+export async function purgeWorkoutPlan(id: ID): Promise<boolean> {
+  const plan = await db.workoutPlans.get(id);
+  if (!plan || plan.deletedAt == null) return false;
+  await db.workoutPlans.delete(id);
+  return true;
+}
+
+/**
  * 按计划开始训练。
  *
  * 计划条目的目标在 startSessionWithEntries 里被抄到这次训练的动作上；

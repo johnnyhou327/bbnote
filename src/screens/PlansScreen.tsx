@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   createWorkoutPlan,
   deleteWorkoutPlan,
+  purgeWorkoutPlan,
   restoreWorkoutPlan,
   startSessionFromPlan,
   updateWorkoutPlan,
@@ -52,6 +53,7 @@ export function PlansScreen() {
   // 软删除的计划还在库里。给一个「最近删除」，误删不用重新录入
   const deleted = useDeletedWorkoutPlans() ?? [];
   const [startingId, setStartingId] = useState<ID | null>(null);
+  const [purgeTarget, setPurgeTarget] = useState<WorkoutPlan | null>(null);
 
   const planned = plans.filter((p) => p.status === 'planned');
   const templates = plans.filter((p) => p.status === 'template');
@@ -226,12 +228,19 @@ export function PlansScreen() {
                       {plan.items.length} 个动作
                     </div>
                   </div>
+                </div>
+                <div className="btn-row" style={{ marginTop: 10 }}>
                   <button
-                    className="btn"
-                    style={{ flexShrink: 0 }}
+                    className="btn btn--block"
                     onClick={() => void restoreWorkoutPlan(plan.id)}
                   >
                     恢复
+                  </button>
+                  <button
+                    className="btn btn--danger btn--block"
+                    onClick={() => setPurgeTarget(plan)}
+                  >
+                    彻底删除
                   </button>
                 </div>
               </div>
@@ -265,6 +274,21 @@ export function PlansScreen() {
           </div>
         )}
       </div>
+
+      {purgeTarget && (
+        <ConfirmSheet
+          title="彻底删除计划"
+          message={`「${purgeTarget.title}」将从本机永久删除，无法恢复。已经用它开始过的训练不受影响，动作和目标都已经留在那次训练里。`}
+          confirmLabel="彻底删除"
+          danger
+          onConfirm={() => {
+            const target = purgeTarget;
+            setPurgeTarget(null);
+            void purgeWorkoutPlan(target.id);
+          }}
+          onClose={() => setPurgeTarget(null)}
+        />
+      )}
     </>
   );
 }
