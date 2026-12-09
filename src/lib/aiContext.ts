@@ -116,13 +116,13 @@ export interface AIContextSnapshot {
     unit: string;
     decimals: number;
     date: DateStr;
-    /** 分项。label 为空串表示单值指标，不显示分项名 */
+    /** 分项。label 为空串表示单值指标；状态卡只列指标名，数值由工具查 */
     parts: { label: string; value: number }[];
   }[];
   /**
    * 自动计算的指标（例如「最大握力」= 当日握力的全历史最大值）。
-   * 值是现算的，不是某一天的一条记录 —— 摘要里必须带上来源和算法，
-   * 否则模型会把它当成「某天测出来的一个数」
+   * 值是现算的，不是某一天的一条记录 —— 工具和界面必须带上来源和算法，
+   * 否则会被当成「某天测出来的一个数」
    */
   derivedMetrics: {
     label: string;
