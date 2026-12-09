@@ -80,6 +80,8 @@ export interface WorkoutSession extends BaseEntity {
   notes?: string;
   /** 当天体重快照，用于自重动作的容量估算 */
   bodyweightKg?: number | null;
+  /** 从哪份计划开始的。计划之后被改/删都不影响这次训练的目标快照 */
+  planId?: ID | null;
 }
 
 /** 一次训练里的某个动作（与动作库是多对一） */
@@ -93,6 +95,64 @@ export interface WorkoutExercise extends BaseEntity {
    * 否则回看三个月前的训练会看到一堆陌生的新名字。
    */
   exerciseNameSnapshot: string;
+  /**
+   * 计划目标快照。从计划开始训练时一次性抄下来，**之后改计划不会回头改它** ——
+   * 历史回看必须看到当时的计划，而不是被后来编辑过的版本。
+   * 三个都为空 = 这个动作没有目标（只从模板加载了动作）。
+   */
+  targetSets?: number | null;
+  targetReps?: number | null;
+  targetWeightKg?: number | null;
+  targetRir?: number | null;
+  /** 计划里为这个动作写的备注 */
+  planNote?: string;
+}
+
+/**
+ * 计划里的一个动作条目。它存在于计划上，开始训练时才快照到
+ * `WorkoutExercise.target*`。
+ */
+export interface PlanItem {
+  exerciseId: ID;
+  /** 计划创建时的动作名快照 —— 动作改名/归档后计划里仍显示得出来 */
+  exerciseName: string;
+  targetSets?: number | null;
+  targetReps?: number | null;
+  targetWeightKg?: number | null;
+  targetRir?: number | null;
+  note?: string;
+}
+
+/** 热身包还是正式训练。只影响展示分组，不参与达标计算 */
+export type PlanRole = 'warmup' | 'session';
+
+/**
+ * 计划的生命周期：
+ * - `template` —— 可复用模板，没有日期，可在准备页反复加载
+ * - `planned`  —— 某一次的训练计划，开始训练后变 done
+ * - `done`     —— 已经用来开始过一次训练；动作和目标已快照进那次训练
+ */
+export type PlanStatus = 'template' | 'planned' | 'done';
+
+/** 计划是谁写的。AI 写的会在界面上标出来，用户知道该不该逐条核对 */
+export type PlanSource = 'manual' | 'ai';
+
+/**
+ * 训练计划。**模板和当次计划是同一个实体**，只是 status 不同 ——
+ * 同一套编辑器、同一套 AI 工具、同一份备份，不必维护两个几乎一样的结构。
+ */
+export interface WorkoutPlan extends BaseEntity {
+  title: string;
+  role: PlanRole;
+  status: PlanStatus;
+  /** `planned` 的日期；模板和已用的计划为 null */
+  scheduledFor?: DateStr | null;
+  /** 动作清单，顺序就是训练顺序 */
+  items: PlanItem[];
+  notes?: string;
+  source: PlanSource;
+  /** 开始训练后记下是哪一次，便于回看「这个计划实际练成什么样」 */
+  usedSessionId?: ID | null;
 }
 
 /** 单组记录 —— 整个应用最核心的一张表 */
@@ -536,11 +596,13 @@ export interface BackupFile {
     aiMessages: AIMessage[];
     // v4 新增。v1~v3 的备份里没有，导入时按空数组处理
     aiMemories: AIMemory[];
+    // v5 新增。v1~v4 的备份里没有，导入时按空数组处理
+    workoutPlans: WorkoutPlan[];
   };
 }
 
-/** v4：长期记忆（AI 助手记住用户确认过的事实） */
-export const SCHEMA_VERSION = 4;
+/** v5：训练计划与可复用模板 */
+export const SCHEMA_VERSION = 5;
 
 /**
  * 肌群的**规范顺序**：胸 背 肩 腿 臀 手臂 核心 有氧 其他。

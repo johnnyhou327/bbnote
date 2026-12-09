@@ -17,6 +17,9 @@ export type Route =
   | { name: 'setup' }
   | { name: 'log'; sessionId: ID }
   | { name: 'session'; sessionId: ID }
+  // 计划库与计划编辑。planId 省略 = 新建；template 决定新建时的默认形态
+  | { name: 'plans' }
+  | { name: 'plan-edit'; planId?: ID; template?: boolean }
   | { name: 'settings' }
   | { name: 'avatar' }
   | { name: 'theme' }

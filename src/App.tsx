@@ -16,6 +16,7 @@ import { HistoryScreen, SessionDetailScreen } from './screens/HistoryScreen';
 import { LogScreen } from './screens/LogScreen';
 import { MeasureDetailScreen, MeasureTypesScreen } from './screens/MeasuresScreen';
 import { MemoriesScreen } from './screens/MemoriesScreen';
+import { PlanEditorScreen, PlansScreen } from './screens/PlansScreen';
 import { ProgressScreen } from './screens/ProgressScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { SetupScreen } from './screens/SetupScreen';
@@ -52,6 +53,10 @@ function CurrentScreen() {
       return <LogScreen sessionId={route.sessionId} />;
     case 'session':
       return <SessionDetailScreen sessionId={route.sessionId} />;
+    case 'plans':
+      return <PlansScreen />;
+    case 'plan-edit':
+      return <PlanEditorScreen planId={route.planId} template={route.template} />;
     case 'settings':
       return <SettingsScreen />;
     case 'avatar':

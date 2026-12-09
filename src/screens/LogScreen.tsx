@@ -35,6 +35,7 @@ import {
   computeRecord,
   detectPR,
   estimate1RM,
+  planProgress,
   roundTo,
   setVolume,
 } from '../lib/calc';
@@ -341,6 +342,25 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
           // 上次训练（不含今天这次）的组，作为「上次 60×8」的提示来源
           const prevSessionSets = history.filter((s) => s.sessionId !== sessionId && !s.isWarmup);
           const lastTimeSummary = prevSessionSets.slice(-3);
+          const plan = planProgress(
+            {
+              targetSets: we.targetSets,
+              targetReps: we.targetReps,
+              targetWeightKg: we.targetWeightKg,
+              targetRir: we.targetRir,
+            },
+            sets,
+            bodyweightOf,
+          );
+          const targetParts: string[] = [];
+          if (we.targetSets != null && we.targetReps != null) {
+            targetParts.push(`${we.targetSets}×${we.targetReps}`);
+          } else if (we.targetSets != null) {
+            targetParts.push(`${we.targetSets} 组`);
+          } else if (we.targetReps != null) {
+            targetParts.push(`${we.targetReps} 次`);
+          }
+          if (we.targetWeightKg != null) targetParts.push(`@${we.targetWeightKg}kg`);
 
           return (
             <div className="card" key={we.id} style={{ marginBottom: 12 }}>
@@ -361,6 +381,27 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
                       {lastTimeSummary
                         .map((s) => `${s.weightKg > 0 ? `${s.weightKg}kg×` : ''}${s.reps}`)
                         .join('、')}
+                    </div>
+                  )}
+                  {plan.hasTarget && (
+                    <div
+                      className="card__hint"
+                      style={{
+                        marginTop: 3,
+                        color: plan.achieved ? 'var(--green)' : 'var(--gold)',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {plan.achieved ? '✓ 已达标 · ' : ''}
+                      目标 {targetParts.join(' ')} ·{' '}
+                      {we.targetSets != null
+                        ? `达标 ${plan.doneSets}/${we.targetSets} 组`
+                        : `已做 ${plan.doneSets} 组`}
+                    </div>
+                  )}
+                  {!plan.hasTarget && we.planNote && (
+                    <div className="card__hint" style={{ marginTop: 3 }}>
+                      {we.planNote}
                     </div>
                   )}
                 </div>

@@ -44,6 +44,8 @@ import {
   bySetOrder,
   forgottenSessionGap,
   lastActivityAt,
+  planProgress,
+  planSessionSummary,
   setVolume,
   workingSets,
 } from '../lib/calc';
@@ -516,6 +518,23 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   const lastSetAt = lastActivityAt(sets);
   const staleGap = forgottenSessionGap(session.endedAt, lastSetAt);
 
+  // 计划达标：动作上的目标是从开始训练那一刻快照下来的，
+  // 之后计划被改/删都不影响这里
+  const targetRows = (data?.wes ?? []).map((we) => {
+    const weSets = sets.filter((s) => s.workoutExerciseId === we.id);
+    const target = {
+      targetSets: we.targetSets,
+      targetReps: we.targetReps,
+      targetWeightKg: we.targetWeightKg,
+      targetRir: we.targetRir,
+    };
+    return { we, sets: weSets, target, progress: planProgress(target, weSets, bodyweightOf) };
+  });
+  const withTarget = targetRows.filter((r) => r.progress.hasTarget);
+  const planTotal = planSessionSummary(
+    targetRows.map((r) => ({ target: r.target, sets: r.sets, bodyweight: bodyweightOf })),
+  );
+
   return (
     <>
       <Header
@@ -558,6 +577,51 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
             />
           </StatRow>
         </div>
+
+        {withTarget.length > 0 && (
+          <div className="card" style={{ marginTop: 12 }}>
+            <div className="card__head">
+              <div>
+                <div className="card__title">计划达标</div>
+                <div className="card__hint" style={{ marginTop: 3 }}>
+                  {planTotal.achievedExercises}/{planTotal.targetExercises} 个动作达标
+                  {planTotal.targetVolume != null
+                    ? ` · 计划容量 ${Math.round(planTotal.targetVolume).toLocaleString('zh-CN')} kg · 实际 ${Math.round(planTotal.volume).toLocaleString('zh-CN')} kg`
+                    : ''}
+                </div>
+              </div>
+            </div>
+            {withTarget.map(({ we, progress }) => (
+              <div
+                key={we.id}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '7px 0',
+                  borderTop: '1px solid var(--border)',
+                  fontSize: 14.5,
+                }}
+              >
+                <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {we.exerciseNameSnapshot}
+                </span>
+                <span
+                  style={{
+                    flexShrink: 0,
+                    color: progress.achieved ? 'var(--green)' : 'var(--text-faint)',
+                    fontWeight: 600,
+                  }}
+                >
+                  {progress.achieved ? '已达标' : '未达标'} ·{' '}
+                  {we.targetSets != null
+                    ? `${progress.doneSets}/${we.targetSets} 组`
+                    : `已做 ${progress.doneSets} 组`}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {staleGap !== null && lastSetAt !== null && (
           <div className="card" style={{ marginTop: 12 }}>

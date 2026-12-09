@@ -30,6 +30,9 @@ import {
   type MeasureType,
   type MetricType,
   type MuscleGroup,
+  type PlanItem,
+  type PlanRole,
+  type WorkoutPlan,
 } from '../db/types';
 import {
   appendToSession,
@@ -38,6 +41,7 @@ import {
   createExercise,
   createGoal,
   createMeasureType,
+  createWorkoutPlan,
   getAIContextSnapshot,
   getBodyMetricByDate,
   getExerciseHistory,
@@ -56,6 +60,7 @@ import {
   listSessions,
   listSetsBySession,
   listWorkoutExercises,
+  listWorkoutPlans,
   logWorkout,
   type LogWorkoutSetInput,
   renameComponentLabel,
@@ -65,6 +70,7 @@ import {
   updateExercise,
   updateGoal,
   updateMeasureType,
+  updateWorkoutPlan,
   upsertBodyMetric,
   upsertMeasure,
 } from '../db/repo';
@@ -238,6 +244,20 @@ export const AI_READ_TOOLS: ToolDef[] = [
       '已达成（已归档）、已放弃。已结束的带上回顾备注和达标日 —— 复盘时先看这张表。',
     parameters: { type: 'object', properties: {} },
   },
+  {
+    name: 'list_training_plans',
+    description:
+      '训练计划库：可复用的热身/正式训练模板，以及待执行的单次计划，包含每个动作的目标组数、次数、重量。用户问「今天练什么计划」「我有哪些模板」「上次给你排的计划呢」时先查它，不要凭记忆编。',
+    parameters: {
+      type: 'object',
+      properties: {
+        includeDone: {
+          type: 'boolean',
+          description: '是否包含已经用过的单次计划（status=done），默认 false',
+        },
+      },
+    },
+  },
 ];
 
 /** 每个写工具的 description 都以此开头 —— 模型必须先知道「这不会立刻生效」 */
@@ -271,6 +291,24 @@ const EXERCISES_PARAM = {
       },
     },
     required: ['exercise', 'sets'],
+  },
+};
+
+/** 计划里的一个动作条目。目标全填 = 组数 × 次数 × 重量都能对照；也可以只填一部分 */
+const PLAN_ITEMS_PARAM = {
+  type: 'array',
+  description: '计划里的动作，顺序就是训练顺序',
+  items: {
+    type: 'object',
+    properties: {
+      exercise: { type: 'string', description: '动作名或动作 id' },
+      targetSets: { type: 'number', description: '目标组数，1–20。只数非热身组' },
+      targetReps: { type: 'number', description: '每组最低次数，1–100' },
+      targetWeightKg: { type: 'number', description: '每组最低重量（kg），0–1000' },
+      targetRir: { type: 'number', description: '目标余力 RIR，0–10，只作参考不参与达标判定' },
+      note: { type: 'string', description: '给这个动作的一句话备注，例如「最后一组留 1 次余力」' },
+    },
+    required: ['exercise'],
   },
 };
 
@@ -602,6 +640,55 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
         },
       },
       required: ['content', 'category'],
+    },
+  },
+  {
+    name: 'create_training_plan',
+    description: `${WRITE_PREFIX}创建一份训练计划或可复用模板。**先调 list_training_plans 查重**，同一套流程已经有模板就改用 update_training_plan。动作名不确定时先 search_exercises，不要编动作。目标只提示、不拦截：用户实际练的时候可以超出或没做到，不会改训练记录。计划建好后由用户自己点「开始」才会启动训练，你不要声称已经开始了训练。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '计划名，例如「腿日 A」「训练前热身」' },
+        kind: {
+          type: 'string',
+          enum: ['planned', 'template'],
+          description:
+            'planned = 某一次的训练计划，开始一次后标记完成；template = 可反复加载的模板。默认 planned',
+        },
+        role: {
+          type: 'string',
+          enum: ['session', 'warmup'],
+          description: 'session = 正式训练，warmup = 热身。默认 session',
+        },
+        scheduledFor: {
+          type: 'string',
+          description: `计划哪天执行，kind=planned 时用；省略就是今天。${DATE_DESC}`,
+        },
+        items: PLAN_ITEMS_PARAM,
+        notes: { type: 'string', description: '整份计划的备注' },
+      },
+      required: ['title', 'items'],
+    },
+  },
+  {
+    name: 'update_training_plan',
+    description: `${WRITE_PREFIX}修改一份已有的训练计划或模板：名字、形态、用途、日期、备注，或者**整体替换**动作清单。只想改一个动作的目标也要把完整清单重新给出来 —— 没列出的动作会被移除。已经用它开始的训练不受影响，目标在开始那一刻就快照下来了。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        plan: { type: 'string', description: '计划名或计划 id' },
+        title: { type: 'string', description: '新的计划名' },
+        kind: {
+          type: 'string',
+          enum: ['planned', 'template'],
+          description: '把计划改成单次计划或可复用模板',
+        },
+        role: { type: 'string', enum: ['session', 'warmup'], description: '正式训练或热身' },
+        scheduledFor: { type: 'string', description: `新的执行日期。${DATE_DESC}` },
+        items: PLAN_ITEMS_PARAM,
+        notes: { type: 'string', description: '新的备注，空字符串表示清空' },
+      },
+      required: ['plan'],
     },
   },
 ];
@@ -1342,6 +1429,48 @@ async function toolGetGoals(): Promise<ToolOutcome> {
       })),
     },
     label: '当前目标',
+  };
+}
+
+const PLAN_STATUS_LABEL: Record<WorkoutPlan['status'], string> = {
+  template: '模板',
+  planned: '待执行',
+  done: '已用过',
+};
+
+async function toolGetTrainingPlans(args: Args): Promise<ToolOutcome> {
+  const includeDone = readBool(args, 'includeDone', false);
+  const [plans, exercises] = await Promise.all([
+    listWorkoutPlans(includeDone),
+    listExercises(true),
+  ]);
+  const nameOf = new Map(exercises.map((e) => [e.id, e.name]));
+
+  return {
+    payload: {
+      today: todayStr(),
+      count: plans.length,
+      plans: plans.map((p) => ({
+        id: p.id,
+        title: p.title,
+        status: PLAN_STATUS_LABEL[p.status],
+        kind: p.status === 'template' ? 'template' : 'planned',
+        role: p.role === 'warmup' ? '热身' : '正式',
+        scheduledFor: p.scheduledFor,
+        notes: p.notes ?? null,
+        items: p.items.map((it) => ({
+          exerciseId: it.exerciseId,
+          // 用动作库的当前名字；动作改名后计划里的快照可能已经旧了
+          exercise: nameOf.get(it.exerciseId) ?? it.exerciseName,
+          targetSets: it.targetSets ?? null,
+          targetReps: it.targetReps ?? null,
+          targetWeightKg: it.targetWeightKg ?? null,
+          targetRir: it.targetRir ?? null,
+          note: it.note ?? null,
+        })),
+      })),
+    },
+    label: `训练计划 ${plans.length} 份`,
   };
 }
 
@@ -3247,6 +3376,393 @@ const GOAL_VALUE_RANGE: Record<GoalMetric, [number, number]> = {
   weekly_volume: [0, 10_000_000],
 };
 
+// —— 训练计划 ——
+
+const PLAN_ROLE_OPTIONS = ['session', 'warmup'] as const;
+const PLAN_KIND_OPTIONS = ['planned', 'template'] as const;
+const PLAN_TARGET_SPECS = [
+  ['targetSets', 1, 20, '目标组数'],
+  ['targetReps', 1, 100, '目标次数'],
+  ['targetWeightKg', 0, 1000, '目标重量'],
+  ['targetRir', 0, 10, '目标 RIR'],
+] as const;
+const PLAN_ITEM_FIELDS = ['exercise', 'targetSets', 'targetReps', 'targetWeightKg', 'targetRir', 'note'];
+const MAX_PLAN_ITEMS = 30;
+
+interface PlanCandidate {
+  id: ID;
+  title: string;
+  status: string;
+}
+
+type ParsedPlanItems =
+  | { ok: true; items: PlanItem[]; ignored: string[] }
+  | { ok: false; error: string; candidates?: ExerciseCandidate[] };
+
+/** 计划条目 → 确认卡/工具结果上的一行摘要 */
+function planItemTargetText(item: PlanItem): string {
+  const parts: string[] = [];
+  if (item.targetSets != null && item.targetReps != null) {
+    parts.push(`${item.targetSets}×${item.targetReps}`);
+  } else if (item.targetSets != null) {
+    parts.push(`${item.targetSets} 组`);
+  } else if (item.targetReps != null) {
+    parts.push(`${item.targetReps} 次`);
+  }
+  if (item.targetWeightKg != null) parts.push(`@${item.targetWeightKg}kg`);
+  if (item.targetRir != null) parts.push(`RIR ${item.targetRir}`);
+  return parts.join(' ') || '只加载动作，不设目标';
+}
+
+/**
+ * 解析模型给的计划动作清单。
+ *
+ * 动作照 `matchExercise` 的规矩解析：命中多个不猜，把候选交回去。
+ * 同一动作在一份计划里出现两次只保留第一次 —— 计划里的顺序就是训练顺序，
+ * 重复项除了让确认卡看起来像出了错之外没有意义。
+ */
+async function parsePlanItems(raw: unknown): Promise<ParsedPlanItems> {
+  if (!Array.isArray(raw)) return { ok: false, error: 'items 要是一个数组' };
+  if (raw.length === 0) return { ok: false, error: 'items 不能为空，一份计划至少要有一个动作' };
+  if (raw.length > MAX_PLAN_ITEMS) {
+    return { ok: false, error: `一份计划最多 ${MAX_PLAN_ITEMS} 个动作，收到 ${raw.length} 个` };
+  }
+
+  const items: PlanItem[] = [];
+  const seen = new Set<ID>();
+  const ignored = new Set<string>();
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { ok: false, error: `第 ${i + 1} 个动作不是对象` };
+    }
+    const a = entry as Args;
+    for (const f of extraFields(a, PLAN_ITEM_FIELDS)) ignored.add(f);
+
+    const q = readString(a, 'exercise');
+    if (q === null) return { ok: false, error: `第 ${i + 1} 个动作缺少 exercise（动作名或 id）` };
+    const m = await matchExercise(q);
+    if (!m.ok) {
+      return {
+        ok: false,
+        error: `第 ${i + 1} 个动作：${m.error}`,
+        ...(m.candidates.length > 0 ? { candidates: m.candidates } : {}),
+      };
+    }
+    if (seen.has(m.exercise.id)) continue;
+    seen.add(m.exercise.id);
+
+    const item: PlanItem = { exerciseId: m.exercise.id, exerciseName: m.exercise.name };
+    for (const [key, lo, hi, what] of PLAN_TARGET_SPECS) {
+      const v = readNumber(a, key);
+      if (v === 'bad') {
+        return { ok: false, error: `第 ${i + 1} 个动作的 ${key} 要是数字` };
+      }
+      if (v === null) continue;
+      const err = rangeError(v, lo, hi, `第 ${i + 1} 个动作的${what}`);
+      if (err !== null) return { ok: false, error: err };
+      item[key] = v;
+    }
+    const note = readString(a, 'note');
+    if (note !== null) item.note = note;
+    items.push(item);
+  }
+
+  return { ok: true, items, ignored: [...ignored] };
+}
+
+type PlanMatch =
+  | { ok: true; plan: WorkoutPlan }
+  | { ok: false; error: string; candidates: PlanCandidate[] };
+
+function toPlanCandidate(p: WorkoutPlan): PlanCandidate {
+  return { id: p.id, title: p.title, status: PLAN_STATUS_LABEL[p.status] };
+}
+
+/** 计划名 → 计划。和 resolveExercise 一样：不猜，多个命中就交候选 */
+export function resolvePlan(query: string, plans: WorkoutPlan[]): PlanMatch {
+  const q = query.trim();
+  if (q === '') return { ok: false, error: '计划名不能为空', candidates: [] };
+
+  const byId = plans.find((p) => p.id === q);
+  if (byId) return { ok: true, plan: byId };
+
+  const ql = q.toLowerCase();
+  const exact = plans.filter((p) => p.title.trim().toLowerCase() === ql);
+  if (exact.length === 1 && exact[0]) return { ok: true, plan: exact[0] };
+  if (exact.length > 1) {
+    return {
+      ok: false,
+      error: `「${q}」精确匹配到 ${exact.length} 份计划，挑一个用它的 id 重试`,
+      candidates: exact.map(toPlanCandidate),
+    };
+  }
+
+  const hits = plans.filter((p) => p.title.toLowerCase().includes(ql));
+  if (hits.length === 1 && hits[0]) return { ok: true, plan: hits[0] };
+  if (hits.length === 0) {
+    return {
+      ok: false,
+      error: `没有叫做「${q}」的计划。先用 list_training_plans 查一下`,
+      candidates: [],
+    };
+  }
+  return {
+    ok: false,
+    error: `「${q}」匹配到 ${hits.length} 份计划，不要猜，挑一个用它的 id 重试`,
+    candidates: hits.slice(0, 20).map(toPlanCandidate),
+  };
+}
+
+async function planCreateTrainingPlan(args: Args): Promise<PrepareResult> {
+  const NAME = 'create_training_plan';
+  const LABEL = '建训练计划';
+  const title = readString(args, 'title');
+  if (title === null) return plain(NAME, LABEL, { error: '必须给 title（计划名）' });
+  if (title.length > 60) return plain(NAME, LABEL, { error: '计划名最多 60 个字' });
+
+  const kind = readEnum(args, 'kind', PLAN_KIND_OPTIONS);
+  if (kind === 'bad') {
+    return plain(NAME, LABEL, { error: 'kind 只能是 planned（单次计划）或 template（模板）' });
+  }
+  const status: 'planned' | 'template' = kind ?? 'planned';
+
+  const role = readEnum(args, 'role', PLAN_ROLE_OPTIONS);
+  if (role === 'bad') return plain(NAME, LABEL, { error: 'role 只能是 session（正式）或 warmup（热身）' });
+  const planRole: PlanRole = role ?? 'session';
+
+  const parsed = await parsePlanItems(args['items']);
+  if (!parsed.ok) {
+    return plain(NAME, LABEL, {
+      error: parsed.error,
+      ...(parsed.candidates ? { candidates: parsed.candidates } : {}),
+    });
+  }
+
+  let scheduledFor: DateStr | null = null;
+  if (status === 'planned') {
+    const raw = args['scheduledFor'];
+    const d = raw === undefined || raw === null ? new Date() : readDateOrError(args, 'scheduledFor');
+    if (typeof d === 'string') return plain(NAME, LABEL, { error: d });
+    scheduledFor = toDateStr(d);
+  } else if (args['scheduledFor'] !== undefined && args['scheduledFor'] !== null) {
+    // 模板没有「哪天执行」这回事，给了也不该悄悄塞进字段里
+    return plain(NAME, LABEL, { error: '模板不设执行日期；要指定日期就把 kind 设成 planned' });
+  }
+
+  const notes = readText(args, 'notes');
+  if (notes.given && notes.value !== null && notes.value.length > 300) {
+    return plain(NAME, LABEL, { error: '备注最多 300 个字' });
+  }
+
+  const existing = await listWorkoutPlans(false);
+  const dup = existing.find((p) => p.title.trim().toLowerCase() === title.toLowerCase());
+
+  const ignored = extraFields(args, ['title', 'kind', 'role', 'scheduledFor', 'items', 'notes']);
+  const rows: WriteRow[] = [
+    { label: '计划', value: title },
+    { label: '形态', value: status === 'template' ? '可复用模板' : '单次计划' },
+    { label: '用途', value: planRole === 'warmup' ? '热身' : '正式训练' },
+    ...(scheduledFor !== null ? [{ label: '日期', value: scheduledFor }] : []),
+    ...parsed.items.map((it) => ({
+      label: it.exerciseName,
+      value: planItemTargetText(it),
+    })),
+    ...(notes.value ? [{ label: '备注', value: notes.value }] : []),
+  ];
+
+  const ignoredList = [...ignored, ...parsed.ignored];
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '新建训练计划',
+      label: `新建计划「${title}」（${parsed.items.length} 个动作）`,
+      rows,
+      ...(dup ? { warning: `已经有一份叫做「${dup.title}」的计划，确认后会多出一份同名计划` } : {}),
+      ...(ignoredList.length > 0 ? { note: ignoredNote(ignoredList) } : {}),
+      apply: async () => {
+        const plan = await createWorkoutPlan({
+          title,
+          role: planRole,
+          status,
+          scheduledFor,
+          items: parsed.items,
+          ...(notes.value !== null ? { notes: notes.value } : {}),
+          source: 'ai',
+        });
+        return {
+          payload: {
+            id: plan.id,
+            title: plan.title,
+            kind: status,
+            itemCount: plan.items.length,
+            note: '计划已保存。启动训练需要用户自己在计划库或首页点「开始」',
+          },
+          label: `建计划 ${plan.title}`,
+        };
+      },
+    },
+  };
+}
+
+async function planUpdateTrainingPlan(args: Args): Promise<PrepareResult> {
+  const NAME = 'update_training_plan';
+  const LABEL = '改训练计划';
+  const q = readString(args, 'plan');
+  if (q === null) return plain(NAME, LABEL, { error: '必须给 plan（计划名或 id）' });
+
+  const plans = await listWorkoutPlans(false);
+  const m = resolvePlan(q, plans);
+  if (!m.ok) {
+    return plain(NAME, LABEL, {
+      error: m.error,
+      ...(m.candidates.length > 0 ? { candidates: m.candidates } : {}),
+    });
+  }
+  const plan = m.plan;
+
+  const title = readText(args, 'title');
+  if (title.given && title.value === null) return plain(NAME, LABEL, { error: '计划名不能是空字符串' });
+  if (title.value !== null && title.value.length > 60) {
+    return plain(NAME, LABEL, { error: '计划名最多 60 个字' });
+  }
+
+  const kind = readEnum(args, 'kind', PLAN_KIND_OPTIONS);
+  if (kind === 'bad') {
+    return plain(NAME, LABEL, { error: 'kind 只能是 planned（单次计划）或 template（模板）' });
+  }
+  const role = readEnum(args, 'role', PLAN_ROLE_OPTIONS);
+  if (role === 'bad') return plain(NAME, LABEL, { error: 'role 只能是 session 或 warmup' });
+
+  let items: PlanItem[] | null = null;
+  let ignoredItems: string[] = [];
+  if (args['items'] !== undefined && args['items'] !== null) {
+    const parsed = await parsePlanItems(args['items']);
+    if (!parsed.ok) {
+      return plain(NAME, LABEL, {
+        error: parsed.error,
+        ...(parsed.candidates ? { candidates: parsed.candidates } : {}),
+      });
+    }
+    items = parsed.items;
+    ignoredItems = parsed.ignored;
+  }
+
+  const scheduled = readText(args, 'scheduledFor');
+  let scheduledFor: DateStr | null | undefined;
+  if (scheduled.given && scheduled.value === null) {
+    scheduledFor = null;
+  } else if (scheduled.value !== null) {
+    const d = readDateOrError(args, 'scheduledFor');
+    if (typeof d === 'string') return plain(NAME, LABEL, { error: d });
+    scheduledFor = toDateStr(d);
+  }
+
+  const notes = readText(args, 'notes');
+  if (notes.value !== null && notes.value.length > 300) {
+    return plain(NAME, LABEL, { error: '备注最多 300 个字' });
+  }
+
+  const nextStatus: 'planned' | 'template' =
+    kind ?? (plan.status === 'template' ? 'template' : 'planned');
+  const nextRole: PlanRole = role ?? plan.role;
+  const nextTitle = title.value ?? plan.title;
+  const nextItems = items ?? plan.items;
+  const nextScheduled =
+    scheduledFor !== undefined
+      ? scheduledFor
+      : plan.status === 'planned'
+        ? plan.scheduledFor
+        : nextStatus === 'planned'
+          ? todayStr()
+          : null;
+
+  const changes: string[] = [];
+  if (nextTitle !== plan.title) changes.push('name');
+  if (nextStatus !== plan.status) changes.push('kind');
+  if (nextRole !== plan.role) changes.push('role');
+  if (nextScheduled !== plan.scheduledFor) changes.push('date');
+  if (items !== null) changes.push('items');
+  if (notes.given) changes.push('notes');
+  if (changes.length === 0) {
+    return plain(NAME, LABEL, { note: `「${plan.title}」没有改动` }, true);
+  }
+
+  const existing = plans.filter((p) => p.id !== plan.id);
+  const dup = existing.find((p) => p.title.trim().toLowerCase() === nextTitle.toLowerCase());
+
+  const ignored = extraFields(args, ['plan', 'title', 'kind', 'role', 'scheduledFor', 'items', 'notes']);
+  const rows: WriteRow[] = [{ label: '计划', value: `#${plan.title}` }];
+  if (nextTitle !== plan.title) {
+    rows.push({ label: '名称', from: plan.title, value: nextTitle });
+  }
+  if (nextStatus !== plan.status) {
+    rows.push({
+      label: '形态',
+      from: PLAN_STATUS_LABEL[plan.status],
+      value: PLAN_STATUS_LABEL[nextStatus],
+    });
+  }
+  if (nextRole !== plan.role) {
+    rows.push({
+      label: '用途',
+      from: plan.role === 'warmup' ? '热身' : '正式训练',
+      value: nextRole === 'warmup' ? '热身' : '正式训练',
+    });
+  }
+  if (nextScheduled !== plan.scheduledFor) {
+    rows.push({ label: '日期', from: plan.scheduledFor ?? '—', value: nextScheduled ?? '—' });
+  }
+  if (items !== null) {
+    rows.push({ label: '动作清单', from: `${plan.items.length} 个`, value: `${items.length} 个` });
+    for (const it of items) rows.push({ label: it.exerciseName, value: planItemTargetText(it) });
+  }
+  if (notes.given) {
+    rows.push({ label: '备注', from: plan.notes ?? '—', value: notes.value ?? '（清空）' });
+  }
+
+  const ignoredList = [...ignored, ...ignoredItems];
+  const noteText = [
+    '已经用这份计划开始过的训练不受影响：目标在开始那一刻就快照在那次训练里了。',
+    ignoredList.length > 0 ? ignoredNote(ignoredList) : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: NAME,
+      title: '修改训练计划',
+      label: `修改计划「${nextTitle}」`,
+      rows,
+      ...(dup ? { warning: `已经有一份叫做「${dup.title}」的计划，确认后会有两份同名计划` } : {}),
+      note: noteText,
+      apply: async () => {
+        await updateWorkoutPlan(plan.id, {
+          ...(title.value !== null ? { title: title.value } : {}),
+          ...(kind !== null ? { status: kind } : {}),
+          ...(role !== null ? { role } : {}),
+          ...(nextScheduled !== undefined ? { scheduledFor: nextScheduled } : {}),
+          ...(items !== null ? { items } : {}),
+          ...(notes.given ? { notes: notes.value } : {}),
+        });
+        return {
+          payload: {
+            id: plan.id,
+            title: nextTitle,
+            kind: nextStatus,
+            itemCount: nextItems.length,
+            note: '已保存。目标变化不会回头改已经开始的训练',
+          },
+          label: `改计划 ${nextTitle}`,
+        };
+      },
+    },
+  };
+}
+
 async function planCreateGoal(args: Args): Promise<PrepareResult> {
   const NAME = 'create_goal';
   const LABEL = '建目标';
@@ -3756,6 +4272,8 @@ const WRITE_PLANS: Record<string, (args: Args) => Promise<PrepareResult>> = {
   update_goal: planUpdateGoal,
   set_goal_review: planSetGoalReview,
   save_memory: planSaveMemory,
+  create_training_plan: planCreateTrainingPlan,
+  update_training_plan: planUpdateTrainingPlan,
 };
 
 const WRITE_LABELS: Record<string, string> = {
@@ -3774,6 +4292,8 @@ const WRITE_LABELS: Record<string, string> = {
   update_goal: '修改目标',
   set_goal_review: '写回顾备注',
   save_memory: '记入长期记忆',
+  create_training_plan: '新建训练计划',
+  update_training_plan: '修改训练计划',
 };
 
 /**
@@ -3810,6 +4330,7 @@ const HANDLERS: Record<string, { handler: Handler; label: string }> = {
   get_body_metrics: { handler: toolGetBodyMetrics, label: '查身体数据' },
   get_measurements: { handler: toolGetMeasurements, label: '查身体指标' },
   get_goals: { handler: toolGetGoals, label: '查目标' },
+  list_training_plans: { handler: toolGetTrainingPlans, label: '查训练计划' },
 };
 
 /**

@@ -1,5 +1,7 @@
+import { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
+import { startSessionFromPlan } from '../db/repo';
 import { Header, Stat, StatRow } from '../components/ui';
 import { AppIcon } from '../components/icons';
 import {
@@ -7,10 +9,11 @@ import {
   useBodyMetrics,
   useSettings,
   useThisWeekSets,
+  useWorkoutPlans,
 } from '../hooks/useData';
 import { useNow } from '../hooks/useNow';
 import { useNav } from '../nav';
-import { formatDuration, formatTime } from '../lib/date';
+import { formatDuration, formatTime, todayStr } from '../lib/date';
 import {
   bodyweightEstimateWarning,
   bodyweightLookup,
@@ -27,6 +30,23 @@ export function WorkoutScreen() {
   const weekSets = useThisWeekSets();
   const settings = useSettings();
   const now = useNow(15_000);
+  const plans = useWorkoutPlans() ?? [];
+  const [startingPlan, setStartingPlan] = useState(false);
+
+  // 今天及以前还没执行的单次计划。模板不算 —— 模板没有「今天该练」这回事
+  const duePlan = active
+    ? undefined
+    : plans.find(
+        (p) => p.status === 'planned' && p.scheduledFor != null && p.scheduledFor <= todayStr(),
+      );
+
+  const startDuePlan = async () => {
+    if (!duePlan || startingPlan) return;
+    setStartingPlan(true);
+    const result = await startSessionFromPlan(duePlan.id);
+    setStartingPlan(false);
+    if (result) nav.replace({ name: 'log', sessionId: result.session.id });
+  };
 
   // 有数据才值得提醒备份。空库弹「请备份」只会让人困惑
   const hasData = useLiveQuery(() => db.sets.count(), []) ?? 0;
@@ -99,14 +119,44 @@ export function WorkoutScreen() {
             </button>
           </div>
         ) : (
-          // 这里只进准备页，不写任何数据。真正的 startSession 发生在
-          // 准备页点「开始训练」那一刻 —— 否则挑动作的时间会被算进训练时长
-          <button
-            className="btn btn--primary btn--lg btn--block"
-            onClick={() => nav.push({ name: 'setup' })}
-          >
-            ＋ 新建训练
-          </button>
+          <>
+            {duePlan && (
+              <div className="card" style={{ borderColor: 'var(--gold)' }}>
+                <div className="card__head">
+                  <div style={{ minWidth: 0 }}>
+                    <div className="card__title">{duePlan.title}</div>
+                    <div className="card__hint">
+                      今天的计划 · {duePlan.items.length} 个动作
+                    </div>
+                  </div>
+                  <span className="badge">计划</span>
+                </div>
+                <button
+                  className="btn btn--primary btn--lg btn--block"
+                  disabled={startingPlan}
+                  onClick={() => void startDuePlan()}
+                >
+                  按计划开始
+                </button>
+                <button
+                  className="btn btn--ghost btn--block"
+                  style={{ marginTop: 8 }}
+                  onClick={() => nav.push({ name: 'plans' })}
+                >
+                  查看训练计划
+                </button>
+              </div>
+            )}
+            {/* 这里只进准备页，不写任何数据。真正的 startSession 发生在
+                准备页点「开始训练」那一刻 —— 否则挑动作的时间会被算进训练时长 */}
+            <button
+              className="btn btn--primary btn--lg btn--block"
+              style={{ marginTop: duePlan ? 10 : 0 }}
+              onClick={() => nav.push({ name: 'setup' })}
+            >
+              ＋ 新建训练
+            </button>
+          </>
         )}
 
         <div className="section-label">本周</div>
@@ -162,6 +212,18 @@ export function WorkoutScreen() {
             <div className="row__main">
               <div className="row__title">动作库</div>
               <div className="row__sub">添加、编辑、归档你的训练动作</div>
+            </div>
+            <span className="row__chevron">›</span>
+          </button>
+          <button
+            className="row row--tap"
+            style={{ width: '100%', textAlign: 'left' }}
+            onClick={() => nav.push({ name: 'plans' })}
+          >
+            <AppIcon name="check" size={22} />
+            <div className="row__main">
+              <div className="row__title">训练计划</div>
+              <div className="row__sub">热身/正式训练模板，以及今天的计划</div>
             </div>
             <span className="row__chevron">›</span>
           </button>

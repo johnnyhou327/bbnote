@@ -1,11 +1,42 @@
 import { useMemo, useState } from 'react';
 import { ExercisePicker } from '../components/ExercisePicker';
-import { Empty, Header } from '../components/ui';
-import { startSessionWithExercises } from '../db/repo';
-import { EQUIPMENT_LABEL, type ID } from '../db/types';
-import { useExercises, useLastSessionTemplate } from '../hooks/useData';
+import { ChipGroup, Empty, Header, Sheet } from '../components/ui';
+import { createWorkoutPlan, startSessionWithEntries } from '../db/repo';
+import {
+  EQUIPMENT_LABEL,
+  type ID,
+  type PlanItem,
+  type PlanRole,
+  type WorkoutPlan,
+} from '../db/types';
+import { useExercises, useLastSessionTemplate, useWorkoutPlans } from '../hooks/useData';
 import { humanDay } from '../lib/date';
 import { useNav } from '../nav';
+
+/** 从计划/模板带过来的目标准；动作本身单独存在 pickedIds 里 */
+type ItemTarget = Pick<
+  PlanItem,
+  'targetSets' | 'targetReps' | 'targetWeightKg' | 'targetRir' | 'note'
+>;
+
+function targetOf(item: PlanItem): ItemTarget {
+  return {
+    ...(item.targetSets != null ? { targetSets: item.targetSets } : {}),
+    ...(item.targetReps != null ? { targetReps: item.targetReps } : {}),
+    ...(item.targetWeightKg != null ? { targetWeightKg: item.targetWeightKg } : {}),
+    ...(item.targetRir != null ? { targetRir: item.targetRir } : {}),
+    ...(item.note ? { note: item.note } : {}),
+  };
+}
+
+function targetLabel(target: ItemTarget): string {
+  const parts: string[] = [];
+  if (target.targetSets != null || target.targetReps != null) {
+    parts.push(`${target.targetSets ?? '?'}×${target.targetReps ?? '?'}`);
+  }
+  if (target.targetWeightKg != null) parts.push(`@${target.targetWeightKg}kg`);
+  return parts.join(' ');
+}
 
 /**
  * 训练准备页：挑好这次要练的动作，点「开始训练」才真正开始。
@@ -21,11 +52,18 @@ export function SetupScreen() {
   // 复制过来之后仍然得显示得出名字
   const exercises = useExercises(true);
   const template = useLastSessionTemplate();
+  const plans = useWorkoutPlans() ?? [];
+  const templates = plans.filter((p) => p.status === 'template');
 
   const [pickedIds, setPickedIds] = useState<ID[]>([]);
+  const [targets, setTargets] = useState<Record<ID, ItemTarget>>({});
   const [title, setTitle] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [saveTitle, setSaveTitle] = useState('');
+  const [saveRole, setSaveRole] = useState<PlanRole>('session');
+  const [savingTemplate, setSavingTemplate] = useState(false);
 
   const byId = useMemo(() => new Map((exercises ?? []).map((e) => [e.id, e])), [exercises]);
 
@@ -42,19 +80,58 @@ export function SetupScreen() {
       const alive = ids.filter((x) => byId.has(x));
       return alive.includes(id) ? alive.filter((x) => x !== id) : [...alive, id];
     });
+    setTargets((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   };
 
   const applyTemplate = () => {
     if (!template) return;
     setPickedIds(template.exerciseIds);
+    // 复制上次训练没有计划目标，清掉之前从计划里带过来的目标，
+    // 否则界面上会挂着一些和这次无关的要求
+    setTargets({});
     // 用户自己已经敲了名字就别覆盖 —— 复制动作不该顺手改掉他写的东西
     setTitle((v) => v || template.session.title || '');
+  };
+
+  /**
+   * 加载计划/模板：追加到当前清单，去重、保持顺序。
+   * 已经在清单里的动作不重复加；它原来没有目标的话，用模板里的目标补上。
+   */
+  const applyPlan = (plan: WorkoutPlan) => {
+    setPickedIds((ids) => {
+      const alive = ids.filter((x) => byId.has(x));
+      const next = [...alive];
+      for (const item of plan.items) {
+        if (byId.has(item.exerciseId) && !next.includes(item.exerciseId)) {
+          next.push(item.exerciseId);
+        }
+      }
+      return next;
+    });
+    setTargets((prev) => {
+      const next = { ...prev };
+      for (const item of plan.items) {
+        if (!byId.has(item.exerciseId)) continue;
+        if (next[item.exerciseId]) continue;
+        next[item.exerciseId] = targetOf(item);
+      }
+      return next;
+    });
+    setTitle((v) => v || plan.title);
   };
 
   const start = async () => {
     if (busy || aliveIds.length === 0) return;
     setBusy(true);
-    const result = await startSessionWithExercises(aliveIds, title.trim() || undefined);
+    const result = await startSessionWithEntries(
+      aliveIds.map((exerciseId) => ({ exerciseId, ...(targets[exerciseId] ?? {}) })),
+      title.trim() || undefined,
+    );
     if (!result) {
       // 一个动作都没解析出来（挑完之后又被删了）。留在准备页让用户重挑，
       // 而不是跳进一个空白的记录页
@@ -64,6 +141,31 @@ export function SetupScreen() {
     }
     // replace 而不是 push：训练已经开始，返回键不该回到这张已经过期的清单
     nav.replace({ name: 'log', sessionId: result.session.id });
+  };
+
+  const openSaveTemplate = () => {
+    setSaveTitle(title.trim() || `${picked.length} 个动作的模板`);
+    setSaveRole('session');
+    setSaveOpen(true);
+  };
+
+  const saveAsTemplate = async () => {
+    if (savingTemplate || aliveIds.length === 0) return;
+    const items: PlanItem[] = [];
+    for (const id of aliveIds) {
+      const e = byId.get(id);
+      if (!e) continue;
+      items.push({ exerciseId: id, exerciseName: e.name, ...(targets[id] ?? {}) });
+    }
+    setSavingTemplate(true);
+    await createWorkoutPlan({
+      title: saveTitle.trim() || '未命名模板',
+      role: saveRole,
+      status: 'template',
+      items,
+    });
+    setSavingTemplate(false);
+    setSaveOpen(false);
   };
 
   // 上次训练没写标题时用「日期 · 几个动作」代替。原本这里会掉出「未命名训练」
@@ -112,6 +214,20 @@ export function SetupScreen() {
                     {templateLabel}
                   </button>
                 )}
+                {templates.map((plan) => (
+                  <button
+                    key={plan.id}
+                    className="btn btn--block"
+                    onClick={() => applyPlan(plan)}
+                  >
+                    加载模板：{plan.title}（{plan.items.length} 个动作）
+                  </button>
+                ))}
+                {templates.length === 0 && (
+                  <button className="btn btn--block" onClick={() => nav.push({ name: 'plans' })}>
+                    管理训练计划
+                  </button>
+                )}
               </div>
             }
           />
@@ -123,28 +239,44 @@ export function SetupScreen() {
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="例如：腿日 A"
+              aria-label="训练名称"
               autoComplete="off"
               style={{ marginBottom: 18 }}
             />
 
             <div className="section-label">本次动作（{picked.length}）</div>
             <div className="card card--flush">
-              {picked.map((e, i) => (
-                <button
-                  key={e.id}
-                  className="row row--tap"
-                  style={{ width: '100%', textAlign: 'left' }}
-                  aria-label={`移除 ${e.name}`}
-                  onClick={() => setPickedIds((ids) => ids.filter((x) => x !== e.id))}
-                >
-                  <span style={{ fontSize: 14.5, color: 'var(--text-faint)', width: 16 }}>{i + 1}</span>
-                  <div className="row__main">
-                    <div className="row__title">{e.name}</div>
-                    <div className="row__sub">{EQUIPMENT_LABEL[e.equipment]}</div>
-                  </div>
-                  <span className="row__chevron">✕</span>
-                </button>
-              ))}
+              {picked.map((e, i) => {
+                const target = targets[e.id];
+                return (
+                  <button
+                    key={e.id}
+                    className="row row--tap"
+                    style={{ width: '100%', textAlign: 'left' }}
+                    aria-label={`移除 ${e.name}`}
+                    onClick={() => {
+                      setPickedIds((ids) => ids.filter((x) => x !== e.id));
+                      setTargets((prev) => {
+                        const next = { ...prev };
+                        delete next[e.id];
+                        return next;
+                      });
+                    }}
+                  >
+                    <span style={{ fontSize: 14.5, color: 'var(--text-faint)', width: 16 }}>{i + 1}</span>
+                    <div className="row__main">
+                      <div className="row__title">{e.name}</div>
+                      <div className="row__sub">
+                        {EQUIPMENT_LABEL[e.equipment]}
+                        {target && targetLabel(target) ? (
+                          <span style={{ color: 'var(--gold)' }}> · 目标 {targetLabel(target)}</span>
+                        ) : null}
+                      </div>
+                    </div>
+                    <span className="row__chevron">✕</span>
+                  </button>
+                );
+              })}
             </div>
 
             <button
@@ -160,6 +292,25 @@ export function SetupScreen() {
                 {templateLabel}
               </button>
             )}
+
+            {templates.map((plan) => (
+              <button
+                key={plan.id}
+                className="btn btn--block"
+                style={{ marginTop: 10 }}
+                onClick={() => applyPlan(plan)}
+              >
+                加载模板：{plan.title}（{plan.items.length} 个动作）
+              </button>
+            ))}
+
+            <button
+              className="btn btn--block"
+              style={{ marginTop: 10 }}
+              onClick={openSaveTemplate}
+            >
+              存为模板
+            </button>
 
             <button
               className="btn btn--block"
@@ -181,6 +332,43 @@ export function SetupScreen() {
           onToggle={toggle}
           onClose={() => setPickerOpen(false)}
         />
+      )}
+
+      {saveOpen && (
+        <Sheet
+          title="存为模板"
+          onClose={() => setSaveOpen(false)}
+          footer={
+            <button
+              className="btn btn--primary btn--block"
+              disabled={savingTemplate}
+              onClick={() => void saveAsTemplate()}
+            >
+              保存模板
+            </button>
+          }
+        >
+          <div className="section-label" style={{ marginTop: 0 }}>
+            模板名称
+          </div>
+          <input
+            className="input"
+            value={saveTitle}
+            onChange={(e) => setSaveTitle(e.target.value)}
+            placeholder="例如：训练前热身"
+            aria-label="模板名称"
+            autoComplete="off"
+            style={{ marginBottom: 18 }}
+          />
+          <ChipGroup
+            label="用途"
+            options={['session', 'warmup'] satisfies PlanRole[]}
+            value={saveRole}
+            onChange={setSaveRole}
+            labels={{ session: '正式训练', warmup: '热身' }}
+            hint={`会把当前 ${picked.length} 个动作一起存进去，目标也一起保存。之后在准备页可以一键加载。`}
+          />
+        </Sheet>
       )}
     </>
   );

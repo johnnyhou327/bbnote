@@ -14,6 +14,7 @@ import type {
   MetaKV,
   SetEntry,
   WorkoutExercise,
+  WorkoutPlan,
   WorkoutSession,
 } from './types';
 
@@ -46,6 +47,7 @@ export class BBNoteDB extends Dexie {
   aiThreads!: Table<AIThread, ID>;
   aiMessages!: Table<AIMessage, ID>;
   aiMemories!: Table<AIMemory, ID>;
+  workoutPlans!: Table<WorkoutPlan, ID>;
   meta!: Table<MetaKV, string>;
   settings!: Table<AppSettings, string>;
 
@@ -93,6 +95,13 @@ export class BBNoteDB extends Dexie {
     // apiKey 依然不在任何一张会被备份的表里 —— aiMemories 是用户数据，照常备份
     this.version(4).stores({
       aiMemories: 'id, updatedAt',
+    });
+
+    // v5：训练计划与模板。一张小表（单用户几十条以内），整表读进内存再排，
+    // 不铺 scheduledFor 之类的索引。计划条目是行内的 items 数组，不是子表 ——
+    // 它永远跟着计划整体读写，拆表只会多一层事务和一堆孤儿行。
+    this.version(5).stores({
+      workoutPlans: 'id, updatedAt',
     });
   }
 }

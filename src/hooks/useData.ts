@@ -14,6 +14,7 @@ import type {
   Measure,
   MeasureType,
   SetEntry,
+  WorkoutPlan,
   WorkoutSession,
 } from '../db/types';
 import {
@@ -21,6 +22,8 @@ import {
   getAIThread,
   getSettings,
   getLastSessionTemplate,
+  getWorkoutPlan,
+  listWorkoutPlans,
   getTrackedRecords,
   getTrainingStats,
   listAIMemories,
@@ -66,6 +69,17 @@ export function useSession(id: ID | undefined): WorkoutSession | undefined {
 /** 「复制上次」的模板。没有练过的历史时是 undefined */
 export function useLastSessionTemplate() {
   return useLiveQuery(() => getLastSessionTemplate(), []);
+}
+
+export function useWorkoutPlans(includeDone = false): WorkoutPlan[] | undefined {
+  return useLiveQuery(() => listWorkoutPlans(includeDone), [includeDone]);
+}
+
+export function useWorkoutPlan(id: ID | undefined): WorkoutPlan | undefined {
+  return useLiveQuery(async () => {
+    if (!id) return undefined;
+    return getWorkoutPlan(id);
+  }, [id]);
 }
 
 export function useExercises(includeArchived = false): Exercise[] | undefined {

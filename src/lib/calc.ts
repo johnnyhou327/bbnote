@@ -980,3 +980,107 @@ export function forgottenSessionGap(
   const gap = endedAt - lastActivity;
   return gap > FORGOTTEN_SESSION_GAP_MS ? gap : null;
 }
+
+// ─────────────────────────────────────────────────────────
+// 训练计划达标
+// ─────────────────────────────────────────────────────────
+
+/** 计划给一个动作定的目标。字段全空 = 只加载动作，不做任何检查 */
+export interface PlanTarget {
+  targetSets?: number | null;
+  targetReps?: number | null;
+  targetWeightKg?: number | null;
+  targetRir?: number | null;
+}
+
+/**
+ * 一组算不算完成目标的一部分：次数和重量各自「不低于目标」。
+ * 没定那一项就不限制那一项。
+ *
+ * 热身组不算 —— 它本来就不该拿来充工作组数。
+ */
+export function setMeetsPlanTarget(set: SetEntry, target: PlanTarget): boolean {
+  if (set.isWarmup) return false;
+  if (target.targetReps != null && set.reps < target.targetReps) return false;
+  if (target.targetWeightKg != null && set.weightKg < target.targetWeightKg) return false;
+  return true;
+}
+
+export interface PlanProgress {
+  /** 这个动作有没有目标（组数/次数/重量任一） */
+  hasTarget: boolean;
+  /** 计划容量 = 组数 × 次数 × 重量；任一项没定就是 null，不猜 */
+  targetVolume: number | null;
+  /** 达到次数/重量要求的非热身组数 */
+  doneSets: number;
+  /** 一共练了几组非热身组（含没达标的那几组） */
+  workingSetCount: number;
+  /** 实际容量（非热身组） */
+  volume: number;
+  /** 做满目标组数且每组都达标 */
+  achieved: boolean;
+}
+
+export function planProgress(
+  target: PlanTarget,
+  sets: SetEntry[],
+  bodyweight: BodyweightSource = null,
+): PlanProgress {
+  const working = workingSets(sets);
+  let doneSets = 0;
+  let volume = 0;
+  for (const s of working) {
+    if (setMeetsPlanTarget(s, target)) doneSets += 1;
+    volume += setVolume(s, bodyweight);
+  }
+
+  const hasTarget =
+    target.targetSets != null || target.targetReps != null || target.targetWeightKg != null;
+  const targetVolume =
+    target.targetSets != null && target.targetReps != null && target.targetWeightKg != null
+      ? target.targetSets * target.targetReps * target.targetWeightKg
+      : null;
+
+  return {
+    hasTarget,
+    targetVolume,
+    doneSets,
+    workingSetCount: working.length,
+    volume: roundTo(volume, 0),
+    achieved: target.targetSets != null && doneSets >= target.targetSets,
+  };
+}
+
+export interface PlanSessionSummary {
+  /** 带目标的动作数 */
+  targetExercises: number;
+  achievedExercises: number;
+  /** 计划总容量；一个能算的都没有时为 null */
+  targetVolume: number | null;
+  /** 整次训练的实际容量（所有动作的非热身组） */
+  volume: number;
+}
+
+/**
+ * 练完后的计划总结。只看非热身组，口径和动作卡上的进度完全一致。
+ * `rows` 要传整次训练的全部动作（不只是带目标的），实际容量才完整。
+ */
+export function planSessionSummary(
+  rows: { target: PlanTarget; sets: SetEntry[]; bodyweight?: BodyweightSource }[],
+): PlanSessionSummary {
+  let targetExercises = 0;
+  let achievedExercises = 0;
+  let targetVolume: number | null = null;
+  let volume = 0;
+
+  for (const row of rows) {
+    const p = planProgress(row.target, row.sets, row.bodyweight ?? null);
+    volume += p.volume;
+    if (!p.hasTarget) continue;
+    targetExercises += 1;
+    if (p.achieved) achievedExercises += 1;
+    if (p.targetVolume != null) targetVolume = (targetVolume ?? 0) + p.targetVolume;
+  }
+
+  return { targetExercises, achievedExercises, targetVolume, volume: roundTo(volume, 0) };
+}

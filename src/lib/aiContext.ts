@@ -7,6 +7,8 @@ import type {
   GoalStatus,
   Millis,
   MuscleGroup,
+  PlanRole,
+  PlanStatus,
   Sex,
 } from '../db/types';
 import {
@@ -52,6 +54,10 @@ export const AI_CONTEXT_LIMITS = {
   measures: 4,
   /** 「其他指标」往回看的日历天数 */
   measureDays: 90,
+  /** 状态卡最多列几份训练计划 */
+  plans: 4,
+  /** 每份计划最多列几个动作名 */
+  planItems: 5,
 };
 
 /**
@@ -171,6 +177,17 @@ export interface AIContextSnapshot {
     /** 用户写的回顾备注（最新一版） */
     review: string | null;
   }[];
+  /**
+   * 待执行的单次计划和可复用模板（不含已经用过的）。
+   * 卡里只放名字和动作名，目标数值用 list_training_plans 查。
+   */
+  plans: {
+    title: string;
+    status: PlanStatus;
+    role: PlanRole;
+    scheduledFor: DateStr | null;
+    items: string[];
+  }[];
   /** 库里累计完成的训练次数。「更早的还有 N 次未列出」要用 */
   totalSessions: number;
 }
@@ -227,7 +244,7 @@ export function buildSystemPrompt(): string {
     '6. 用户要训练计划时，先确认每周能练几天、有没有伤病，再给方案，不要一上来给一份 12 周的完整计划。',
     '7. 你不是医生。涉及疼痛、伤病、用药、极端减重时，先建议就医或咨询专业人士，不给具体医疗方案。',
     '8. 与训练无关的闲聊可以简短回应，然后拉回训练与身体数据。',
-    '9. 你也能修改这台设备上的数据（动作库、训练记录、身体数据、身体指标库、自动计算指标、目标）。但每一次写都会先在用户面前弹一张确认卡，**用户点了确认之后才会真的写入**。所以调完写工具只能说「我整理好了，等你确认」，绝不能说「已经加好了」「已经记上了」；没调工具就更不能那么说。',
+    '9. 你也能修改这台设备上的数据（动作库、训练记录、身体数据、身体指标库、自动计算指标、目标、训练计划与模板）。但每一次写都会先在用户面前弹一张确认卡，**用户点了确认之后才会真的写入**。所以调完写工具只能说「我整理好了，等你确认」，绝不能说「已经加好了」「已经记上了」；没调工具就更不能那么说。',
     '10. 写之前先查、绝不编造用户没说的数字：建动作或建指标前先查有没有同名的，记训练前把用户说的动作名解析成确切的动作，建目标前先拿到当前的体重/纪录值。用户只说「我练了硬拉」而没说重量次数时，必须先问清楚 —— 每一组的重量和次数都要用户明确说过，一组都不许替他填。',
     '11. 工具结果里带 `denied: true` 表示用户拒绝了这次写入。不要重试同一个写，也不要假装写成功了；可以问问他哪里不对、想怎么改，或者换个说法再提一次。',
     '12. 你没有删除能力，也不能改或删已经记下的组：动作和指标只能归档（归档不是删除，历史记录照常保留），训练记录、身体数据、目标都不能删。往一次训练里**加**新组是 `append_to_session` 的事。用户要删要改的时候，让他自己去相应的页面操作。',
@@ -243,6 +260,7 @@ export function buildSystemPrompt(): string {
     '22. 「前情提要」是本会话里较早、已经滑出原文窗口的对话摘要。它让你接上之前聊到哪，但不是用户刚说的话；和当轮原文冲突时以原文为准。需要其中提到的精确数据时，仍然先调工具查。',
     '23. 用户可能随消息发来图片（训练截图、体脂秤/皮褶读数、动作姿势照片、课表等）。只描述图里真实看得到的内容，看不清就说看不清，不要脑补；图里的数字可以作为讨论依据，但要写进训练或身体数据仍然得走工具和确认卡。图片是用户发给服务商看的，不要在回答里复述「我收到了图片」这类废话。',
     '24. 历史消息前面可能带【MM-DD】，表示那句话是那天说的；没带日期的是今天。用户隔了几天重新打开会话、或者看到「重新接上这次会话」时，先以今天的状态卡和用户这次说的话为准，历史只当背景 —— 不要默认上次聊的话题、上次的数字今天还成立，也不要在用户问今天安排时接着上次的进度往下说。',
+    '25. 「训练计划 / 模板」是用户排好的安排，不是已经发生的训练。问「今天练什么」「我有哪些模板」时先调 list_training_plans；要新建或修改就用 create_training_plan / update_training_plan（确认卡之后才落库）。计划建好**不等于训练已经开始**，必须由用户自己在计划库或首页点「开始」。计划里的目标只是提示，没做到也不会改任何训练记录，不要事后指责用户。',
   ].join('\n');
 }
 
@@ -510,6 +528,26 @@ function renderState(snap: AIContextSnapshot, view: StateView): string {
     }
     const hidden = live.length - Math.min(live.length, view.goals);
     if (hidden > 0) out.push(`还有 ${hidden} 个进行中的目标（用 get_goals 查）`);
+  }
+
+  // —— 训练计划 ——
+  // 只列待执行和模板，已经用过的计划只属于那次训练的历史。
+  // 目标数值不铺开：一份计划七八个动作，全写出来就没有状态卡了
+  out.push('## 训练计划');
+  if (snap.plans.length === 0) {
+    out.push('（还没有待执行的计划或模板）');
+  } else {
+    for (const p of snap.plans) {
+      const kind = p.status === 'template' ? '模板' : '待执行';
+      const role = p.role === 'warmup' ? '热身' : '正式';
+      const when = p.scheduledFor ? ` ${md(p.scheduledFor)}` : '';
+      const names = p.items.slice(0, AI_CONTEXT_LIMITS.planItems);
+      const more = p.items.length > names.length ? ` 等 ${p.items.length} 个动作` : '';
+      out.push(
+        `${kind}「${p.title}」（${role}${when}）：${names.join('、')}${more}`,
+      );
+    }
+    out.push('每个动作的目标组数/次数/重量用 list_training_plans 查。');
   }
 
   // —— 说明 ——

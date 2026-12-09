@@ -79,8 +79,12 @@ import {
   type MeasureType,
   type Millis,
   type MuscleGroup,
+  type PlanItem,
+  type PlanRole,
+  type PlanSource,
   type SetEntry,
   type WorkoutExercise,
+  type WorkoutPlan,
   type WorkoutSession,
 } from './types';
 import { CALIPER_METHOD, caliperBodyFat, resolveCaliper } from '../lib/bodyFat';
@@ -294,51 +298,114 @@ export async function startSessionWithExercises(
   exerciseIds: ID[],
   title?: string,
 ): Promise<StartSessionResult | null> {
+  return startSessionWithEntries(
+    exerciseIds.map((exerciseId) => ({ exerciseId })),
+    title,
+  );
+}
+
+/** 准备页/计划带下来的一个动作条目。目标为空 = 只加动作，不设要求 */
+export interface SessionPlanEntry {
+  exerciseId: ID;
+  targetSets?: number | null;
+  targetReps?: number | null;
+  targetWeightKg?: number | null;
+  targetRir?: number | null;
+  planNote?: string;
+}
+
+/** 只把真正有值的目标准字段摘出来 —— 空字段不入库，老数据的形状保持干净 */
+function targetFields(entry: SessionPlanEntry): Partial<WorkoutExercise> {
+  return {
+    ...(entry.targetSets != null ? { targetSets: entry.targetSets } : {}),
+    ...(entry.targetReps != null ? { targetReps: entry.targetReps } : {}),
+    ...(entry.targetWeightKg != null ? { targetWeightKg: entry.targetWeightKg } : {}),
+    ...(entry.targetRir != null ? { targetRir: entry.targetRir } : {}),
+    ...(entry.planNote ? { planNote: entry.planNote } : {}),
+  };
+}
+
+/**
+ * 建一次训练并挂上选好的动作（可带计划目标）。
+ *
+ * 整个写入是一个事务：训练头和它的全部动作要么一起存在，要么都不存在。
+ * 动作全都解析不出来（或压根没传）时返回 null，不建空 session。
+ *
+ * `planId` 有值时，计划本身也在同一个事务里标记为 done —— 不能出现
+ * 「训练建好了、计划还挂在待执行里」这种半截状态。
+ */
+export async function startSessionWithEntries(
+  entries: SessionPlanEntry[],
+  title?: string,
+  planId?: ID,
+): Promise<StartSessionResult | null> {
   // 去重但保持用户挑选的顺序 —— 顺序就是今天打算练的顺序
-  const unique: ID[] = [];
-  for (const id of exerciseIds) {
-    if (!unique.includes(id)) unique.push(id);
+  const unique: SessionPlanEntry[] = [];
+  const seen = new Set<ID>();
+  for (const entry of entries) {
+    if (seen.has(entry.exerciseId)) continue;
+    seen.add(entry.exerciseId);
+    unique.push(entry);
   }
 
-  return db.transaction('rw', db.sessions, db.workoutExercises, db.exercises, async () => {
-    // 解析动作放在事务里：用户可能挑完动作之后又去动作库把它删了。
-    // 解析不出来的直接丢掉，而不是建完再报错
-    const resolved: Exercise[] = [];
-    for (const id of unique) {
-      const e = await getExercise(id);
-      if (e) resolved.push(e);
-    }
-    if (resolved.length === 0) return null;
+  return db.transaction(
+    'rw',
+    db.sessions,
+    db.workoutExercises,
+    db.exercises,
+    db.workoutPlans,
+    async () => {
+      // 解析动作放在事务里：用户可能挑完动作之后又去动作库把它删了。
+      // 解析不出来的直接丢掉，而不是建完再报错
+      const resolved: { exercise: Exercise; entry: SessionPlanEntry }[] = [];
+      for (const entry of unique) {
+        const e = await getExercise(entry.exerciseId);
+        if (e) resolved.push({ exercise: e, entry });
+      }
+      if (resolved.length === 0) return null;
 
-    // 复用进行中的训练，与 startSession() 保持同一套语义。
-    // 这一读必须在事务内 —— 放在事务外，两个入口前后脚进来会各建一个 session
-    const active = await getActiveSession();
-    const created = !active;
-    const t = now();
-    const session = active ?? makeInProgressSession(title, t);
-    if (created) await db.sessions.add(session);
+      // 复用进行中的训练，与 startSession() 保持同一套语义。
+      // 这一读必须在事务内 —— 放在事务外，两个入口前后脚进来会各建一个 session
+      const active = await getActiveSession();
+      const created = !active;
+      const t = now();
+      const session = active ?? makeInProgressSession(title, t);
 
-    // 基数必须在插入之前一次性算出来。边插边读的话，read 会把刚写进去的算进来，
-    // 序号会变成 0、2、5…… 这种跳着的值
-    const siblings = await db.workoutExercises.where('sessionId').equals(session.id).toArray();
-    const base = nextOrder(siblings);
+      // 开始训练时才把计划标记成已用。模板是可复用的，状态保持 template
+      const plan = planId !== undefined ? await getWorkoutPlan(planId) : undefined;
+      if (created && plan) session.planId = plan.id;
+      if (created) await db.sessions.add(session);
+      if (plan && plan.status === 'planned') {
+        await db.workoutPlans.update(plan.id, {
+          status: 'done',
+          usedSessionId: session.id,
+          updatedAt: t,
+        });
+      }
 
-    await db.workoutExercises.bulkAdd(
-      resolved.map((e, i) => ({
-        id: newId(),
-        sessionId: session.id,
-        exerciseId: e.id,
-        order: base + i,
-        // 存名字快照，动作改名后历史记录仍显示当时的名字
-        exerciseNameSnapshot: e.name,
-        createdAt: t,
-        updatedAt: t,
-        deletedAt: null,
-      })),
-    );
+      // 基数必须在插入之前一次性算出来。边插边读的话，read 会把刚写进去的算进来，
+      // 序号会变成 0、2、5…… 这种跳着的值
+      const siblings = await db.workoutExercises.where('sessionId').equals(session.id).toArray();
+      const base = nextOrder(siblings);
 
-    return { session, created };
-  });
+      await db.workoutExercises.bulkAdd(
+        resolved.map(({ exercise, entry }, i) => ({
+          id: newId(),
+          sessionId: session.id,
+          exerciseId: exercise.id,
+          order: base + i,
+          // 存名字快照，动作改名后历史记录仍显示当时的名字
+          exerciseNameSnapshot: exercise.name,
+          ...targetFields(entry),
+          createdAt: t,
+          updatedAt: t,
+          deletedAt: null,
+        })),
+      );
+
+      return { session, created };
+    },
+  );
 }
 
 /**
@@ -653,6 +720,165 @@ export async function getLastSessionTemplate(): Promise<
     }
   }
   return undefined;
+}
+
+// ─────────────────────────────────────────────────────────
+// 训练计划 / 模板
+// ─────────────────────────────────────────────────────────
+
+export interface WorkoutPlanInput {
+  title: string;
+  role: PlanRole;
+  /** 新建时只能是这两种；done 由开始训练时自动标记 */
+  status: 'template' | 'planned';
+  scheduledFor?: DateStr | null;
+  items: PlanItem[];
+  notes?: string;
+  source?: PlanSource;
+}
+
+/** 把计划条目的可选字段收干净：去空白、空串当没有、目标只留正数 */
+function normalizePlanItem(item: PlanItem): PlanItem {
+  const positive = (v: number | null | undefined): number | null | undefined => {
+    if (v == null) return v;
+    return Number.isFinite(v) && v > 0 ? v : null;
+  };
+  const normalized: PlanItem = {
+    exerciseId: item.exerciseId,
+    exerciseName: item.exerciseName.trim(),
+  };
+  const sets = positive(item.targetSets);
+  const reps = positive(item.targetReps);
+  const weight = positive(item.targetWeightKg);
+  const rir = positive(item.targetRir);
+  if (sets != null) normalized.targetSets = sets;
+  if (reps != null) normalized.targetReps = reps;
+  if (weight != null) normalized.targetWeightKg = weight;
+  if (rir != null) normalized.targetRir = rir;
+  if (item.note?.trim()) normalized.note = item.note.trim();
+  return normalized;
+}
+
+export async function getWorkoutPlan(id: ID): Promise<WorkoutPlan | undefined> {
+  const plan = await db.workoutPlans.get(id);
+  return plan && !plan.deletedAt ? plan : undefined;
+}
+
+/**
+ * 计划库列表。
+ *
+ * 默认不返回 done —— 用过的单次计划留在库里只会越积越多，
+ * 历史回看走那次训练（WorkoutSession.planId），不需要这份计划本身。
+ * 排序：待执行按日期近的在前（没定日期的排后面），模板按最近修改排。
+ */
+export async function listWorkoutPlans(includeDone = false): Promise<WorkoutPlan[]> {
+  const alive = (await db.workoutPlans.toArray()).filter(
+    (p) => !p.deletedAt && (includeDone || p.status !== 'done'),
+  );
+  const rank = (p: WorkoutPlan): number => {
+    if (p.status === 'planned') return p.scheduledFor ? 0 : 1;
+    return p.status === 'template' ? 2 : 3;
+  };
+  return alive.sort((a, b) => {
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    if (ra === 0 && a.scheduledFor && b.scheduledFor && a.scheduledFor !== b.scheduledFor) {
+      return a.scheduledFor < b.scheduledFor ? -1 : 1;
+    }
+    return b.updatedAt - a.updatedAt || a.title.localeCompare(b.title, 'zh');
+  });
+}
+
+/** 今天及以前还没执行的单次计划，首页用来提示「今天该练这个」 */
+export async function listDuePlans(today = todayStr()): Promise<WorkoutPlan[]> {
+  return (await listWorkoutPlans()).filter(
+    (p) => p.status === 'planned' && p.scheduledFor != null && p.scheduledFor <= today,
+  );
+}
+
+export async function createWorkoutPlan(input: WorkoutPlanInput): Promise<WorkoutPlan> {
+  const t = now();
+  const plan: WorkoutPlan = {
+    id: newId(),
+    title: input.title.trim() || '未命名计划',
+    role: input.role,
+    status: input.status,
+    // 只有待执行的单次计划记日期；模板没有「哪天」这回事
+    scheduledFor: input.status === 'planned' ? (input.scheduledFor ?? null) : null,
+    items: input.items.map(normalizePlanItem),
+    notes: input.notes?.trim() || undefined,
+    source: input.source ?? 'manual',
+    usedSessionId: null,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.workoutPlans.add(plan);
+  return plan;
+}
+
+export interface WorkoutPlanPatch {
+  title?: string;
+  role?: PlanRole;
+  status?: 'template' | 'planned' | 'done';
+  scheduledFor?: DateStr | null;
+  items?: PlanItem[];
+  /** null/空串 = 清掉备注 */
+  notes?: string | null;
+  usedSessionId?: ID | null;
+}
+
+export async function updateWorkoutPlan(id: ID, patch: WorkoutPlanPatch): Promise<void> {
+  const existing = await getWorkoutPlan(id);
+  if (!existing) return;
+  const next: WorkoutPlan = {
+    ...existing,
+    ...(patch.title !== undefined ? { title: patch.title.trim() || existing.title } : {}),
+    ...(patch.role !== undefined ? { role: patch.role } : {}),
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    ...(patch.scheduledFor !== undefined ? { scheduledFor: patch.scheduledFor } : {}),
+    ...(patch.items !== undefined ? { items: patch.items.map(normalizePlanItem) } : {}),
+    ...(patch.notes !== undefined ? { notes: patch.notes?.trim() || undefined } : {}),
+    ...(patch.usedSessionId !== undefined ? { usedSessionId: patch.usedSessionId } : {}),
+    id,
+    updatedAt: now(),
+  };
+  // 模板没有日期；从 planned 改回 template 时顺手清掉，避免留下误导性字段
+  if (next.status === 'template') next.scheduledFor = null;
+  await db.workoutPlans.put(next);
+}
+
+/** 软删除计划。已经用它开始过的训练不受影响（目标已快照在 workoutExercises 上） */
+export async function deleteWorkoutPlan(id: ID): Promise<void> {
+  const t = now();
+  await db.workoutPlans.update(id, { deletedAt: t, updatedAt: t });
+}
+
+/**
+ * 按计划开始训练。
+ *
+ * 计划条目的目标在 startSessionWithEntries 里被抄到这次训练的动作上；
+ * 单次计划同时被标记为 done（模板保持可复用）。
+ */
+export async function startSessionFromPlan(
+  planId: ID,
+  title?: string,
+): Promise<StartSessionResult | null> {
+  const plan = await getWorkoutPlan(planId);
+  if (!plan) return null;
+  return startSessionWithEntries(
+    plan.items.map((item) => ({
+      exerciseId: item.exerciseId,
+      targetSets: item.targetSets,
+      targetReps: item.targetReps,
+      targetWeightKg: item.targetWeightKg,
+      targetRir: item.targetRir,
+      planNote: item.note,
+    })),
+    title ?? plan.title,
+    plan.id,
+  );
 }
 
 export async function updateSession(id: ID, patch: Partial<WorkoutSession>): Promise<void> {
@@ -2207,8 +2433,18 @@ export async function deleteAIMemory(id: ID): Promise<void> {
  * 采集量按 AI_CONTEXT_LIMITS 截断，别让练了两年的库每轮重发一遍全文。
  */
 export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
-  const [settings, exercises, sessions, workoutExercises, sets, metrics, measureTypes, measures, goals] =
-    await Promise.all([
+  const [
+    settings,
+    exercises,
+    sessions,
+    workoutExercises,
+    sets,
+    metrics,
+    measureTypes,
+    measures,
+    goals,
+    plans,
+  ] = await Promise.all([
       getSettings(),
       // 含归档：历史记录里引用着已归档的动作，名字还得查得到
       listExercises(true),
@@ -2221,6 +2457,8 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
       // 全部目标，含已达成/已放弃：复盘时要用到它们，但摘要里会明确标出状态，
       // 免得模型对着一个已经收进成就的目标继续催进度
       listGoals(true),
+      // 待执行计划和模板。已经用过的单次计划不进来 —— 它们属于那次训练的历史
+      listWorkoutPlans(),
     ]);
 
   const liveSets = sets.filter((s) => !s.deletedAt);
@@ -2506,6 +2744,15 @@ export async function getAIContextSnapshot(): Promise<AIContextSnapshot> {
         review: g.review ?? null,
       };
     }),
+    plans: plans.slice(0, AI_CONTEXT_LIMITS.plans).map((p) => ({
+      title: p.title,
+      status: p.status,
+      role: p.role,
+      scheduledFor: p.scheduledFor ?? null,
+      items: p.items
+        .slice(0, AI_CONTEXT_LIMITS.planItems)
+        .map((it) => idToName.get(it.exerciseId) ?? it.exerciseName),
+    })),
     totalSessions: completed.length,
   };
 }
@@ -2527,6 +2774,7 @@ export async function exportBackup(): Promise<BackupFile> {
     aiThreads,
     aiMessages,
     aiMemories,
+    workoutPlans,
   ] = await Promise.all([
     db.exercises.toArray(),
     db.sessions.toArray(),
@@ -2539,6 +2787,7 @@ export async function exportBackup(): Promise<BackupFile> {
     db.aiThreads.toArray(),
     db.aiMessages.toArray(),
     db.aiMemories.toArray(),
+    db.workoutPlans.toArray(),
   ]);
   return {
     format: 'bbnote-backup',
@@ -2562,6 +2811,7 @@ export async function exportBackup(): Promise<BackupFile> {
       aiThreads,
       aiMessages,
       aiMemories,
+      workoutPlans,
     },
     // ⚠️ 上面**没有 aiProviders**，这是刻意的：备份是一个会被用户存进
     // iCloud Drive、随手分享出去的 JSON，而 API Key 一旦进去就跟着到处跑。
@@ -2608,6 +2858,7 @@ export async function importBackup(backup: BackupFile): Promise<ImportResult> {
       db.aiThreads,
       db.aiMessages,
       db.aiMemories,
+      db.workoutPlans,
     ],
     async () => {
       const tables: [string, { put: (v: never) => Promise<unknown> }, unknown[]][] = [
@@ -2626,6 +2877,8 @@ export async function importBackup(backup: BackupFile): Promise<ImportResult> {
         ['aiMessages', db.aiMessages as never, backup.data.aiMessages ?? []],
         // v4 的长期记忆；旧备份没有这一项，?? [] 兜住
         ['aiMemories', db.aiMemories as never, backup.data.aiMemories ?? []],
+        // v5 的训练计划；同理，v4 及以前的备份里没有
+        ['workoutPlans', db.workoutPlans as never, backup.data.workoutPlans ?? []],
       ];
       for (const [name, table, incoming] of tables) {
         counts[name] = incoming.length;

@@ -119,6 +119,11 @@ const {
   getActiveProvider,
   getAIThread,
   updateAIThread,
+  createWorkoutPlan,
+  getWorkoutPlan,
+  listWorkoutPlans,
+  deleteWorkoutPlan,
+  listWorkoutExercises,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
 // 达成横幅是一个全局队列。测试要能手动塞一条、并在用例之间清空 ——
@@ -2460,6 +2465,168 @@ async function main() {
     check('收尾后没有进行中的训练', (await getActiveSession()) === undefined);
   });
 
+  console.log('\n▸ 训练计划：模板、目标、按计划开始');
+  await step('训练计划', async () => {
+    await clickTab('训练');
+    await click('训练计划');
+    check('进入计划库', headerTitle() === '训练计划', `实际落在「${headerTitle()}」`);
+    check('空计划库给出解释', has('还没有训练计划'));
+
+    // ── 新建一份热身模板，并给它定目标 ──
+    await click('＋ 新建模板');
+    check('进入新建计划编辑器', headerTitle() === '新建计划', `实际落在「${headerTitle()}」`);
+    check('默认形态是可复用模板', has('可复用模板'));
+    check(
+      '模板不显示「哪天执行」的日期输入',
+      rootEl.querySelector('input[type="date"]') === null,
+      '模板上也出现了日期输入',
+    );
+
+    await typeInto('计划名称', '热身模板');
+    await click('＋ 选择动作');
+    await clickDialogRow('杠铃深蹲');
+    await clickDialogRow('杠铃卧推');
+    await clickDialogButton('完成（2）');
+    check('两个动作进了编辑器', has('动作与目标（2）'), text().slice(0, 200));
+
+    await typeInto('杠铃深蹲 目标组', '3');
+    await typeInto('杠铃深蹲 目标次', '8');
+    await typeInto('杠铃深蹲 目标kg', '60');
+    await click('保存');
+    const tplOk = await waitForAsync(async () =>
+      (await listWorkoutPlans()).some((p) => p.title === '热身模板'),
+    );
+    check('确认保存后模板落库', tplOk);
+    check('保存后回到计划库', await waitFor(() => headerTitle() === '训练计划'));
+
+    const tpl = (await listWorkoutPlans()).find((p) => p.title === '热身模板')!;
+    eq('形态落的是模板', tpl.status, 'template');
+    eq('目标组数落库', tpl.items[0]?.targetSets, 3);
+    eq('目标次数落库', tpl.items[0]?.targetReps, 8);
+    eq('目标重量落库', tpl.items[0]?.targetWeightKg, 60);
+    check('卡片上直接读得出目标', has('3×8 @60kg'), text().slice(0, 240));
+
+    // ── 编辑：改一个目标，不能把别的字段弄丢 ──
+    await click('编辑');
+    check('编辑页带回了计划名', headerTitle() === '编辑计划');
+    const nameInput = rootEl.querySelector('input[aria-label="计划名称"]') as HTMLInputElement | null;
+    eq('计划名预填', nameInput?.value, '热身模板');
+    await typeInto('杠铃卧推 目标kg', '50');
+    await click('保存');
+    const editOk = await waitForAsync(async () => {
+      const p = (await listWorkoutPlans()).find((x) => x.title === '热身模板');
+      return p?.items[1]?.targetWeightKg === 50;
+    });
+    check('改后的目标落库', editOk);
+    const edited = (await listWorkoutPlans()).find((p) => p.title === '热身模板')!;
+    eq('没改的动作仍在', edited.items.length, 2);
+    eq('原动作目标没被顺手清掉', edited.items[0]?.targetSets, 3);
+    await waitFor(() => headerTitle() === '训练计划');
+
+    // ── 准备页加载模板：动作和目标都要带过来 ──
+    await click('‹');
+    check('返回训练页', headerTitle() === '训练', `实际落在「${headerTitle()}」`);
+    await click('＋ 新建训练');
+    check(
+      '准备页列出模板加载按钮',
+      has('加载模板：热身模板（2 个动作）'),
+      text().slice(0, 240),
+    );
+    await click('加载模板：热身模板（2 个动作）');
+    check('模板里的动作被加载', has('本次动作（2）'), text().slice(0, 240));
+    check('动作行上带着目标', has('目标 3×8 @60kg'), text().slice(0, 240));
+    await typeInto('训练名称', '腿日 B');
+
+    // ── 把当前这套存成模板 ──
+    await click('存为模板');
+    check('弹出存模板的弹层', dialogOpen());
+    const saveName = rootEl.querySelector('input[aria-label="模板名称"]') as HTMLInputElement | null;
+    eq('模板名默认沿用训练名', saveName?.value, '腿日 B');
+    await clickExactButton('保存模板');
+    const savedTplOk = await waitForAsync(async () =>
+      (await listWorkoutPlans()).some((p) => p.title === '腿日 B' && p.status === 'template'),
+    );
+    check('存为模板真的写进了计划库', savedTplOk);
+    await click('取消');
+    check('取消后回到训练页', headerTitle() === '训练', `实际落在「${headerTitle()}」`);
+
+    // ── 今天的单次计划：首页直接提示，按计划开始 ──
+    const due = await createWorkoutPlan({
+      title: '今日腿日',
+      role: 'session',
+      status: 'planned',
+      scheduledFor: todayStr(),
+      items: [
+        {
+          exerciseId: squat.id,
+          exerciseName: squat.name,
+          targetSets: 2,
+          targetReps: 5,
+          targetWeightKg: 100,
+        },
+      ],
+    });
+    // 换一次标签页，让首页的 liveQuery 拿到的计划库是最新的
+    await clickTab('历史');
+    await clickTab('训练');
+    check(
+      '首页提示今天有计划',
+      has('今天的计划') && has('今日腿日'),
+      text().slice(0, 240),
+    );
+    await click('按计划开始');
+    const activeOk = await waitForAsync(async () => (await getActiveSession()) !== undefined);
+    check('按计划开始建出了训练', activeOk);
+    const active = (await getActiveSession())!;
+    check('落在记录页', await waitFor(() => has('＋ 添加一组')));
+
+    const startedPlan = await getWorkoutPlan(due.id);
+    eq('单次计划开始一次后标记完成', startedPlan?.status, 'done');
+    eq('计划记下了用它的那次训练', startedPlan?.usedSessionId, active.id);
+    const wes = await listWorkoutExercises(active.id);
+    eq(
+      '目标在开始那一刻快照到这次训练',
+      `${wes[0]?.targetSets}×${wes[0]?.targetReps}@${wes[0]?.targetWeightKg}`,
+      '2×5@100',
+    );
+    check('记录页显示目标和进度', has('目标 2×5 @100kg') && has('达标 0/2 组'), text().slice(0, 300));
+
+    const we = wes[0]!;
+    await addSet({ workoutExerciseId: we.id, sessionId: active.id, exerciseId: squat.id, weightKg: 100, reps: 5 });
+    check('做满一组后进度 +1', await waitFor(() => has('达标 1/2 组')));
+    await addSet({ workoutExerciseId: we.id, sessionId: active.id, exerciseId: squat.id, weightKg: 100, reps: 5 });
+    check(
+      '做满目标组数后标出已达标',
+      await waitFor(() => has('✓ 已达标 · 目标 2×5 @100kg · 达标 2/2 组')),
+      text().slice(0, 300),
+    );
+
+    await click('完成');
+    await clickDialogButton('完成');
+    check('结束训练后回到首页', await waitFor(() => has('＋ 新建训练')));
+
+    // ── 历史详情：练完能看到这份计划的达标总结 ──
+    await clickTab('历史');
+    check('历史日历里能点进这次训练', has('今日腿日'), text().slice(0, 240));
+    await click('今日腿日');
+    check('详情页有「计划达标」卡', has('计划达标'), text().slice(0, 300));
+    check(
+      '达标动作数与计划/实际容量并列',
+      has('1/1 个动作达标') && has('计划容量 1,000 kg · 实际 1,000 kg'),
+      text().slice(0, 400),
+    );
+    await click('‹');
+
+    // 收尾：这次训练和这套计划都不留给后面的用例
+    await deleteSession(active.id);
+    await deleteWorkoutPlan(due.id);
+    for (const p of await listWorkoutPlans()) {
+      if (p.title === '热身模板' || p.title === '腿日 B') await deleteWorkoutPlan(p.id);
+    }
+    eq('收尾后计划库清空', (await listWorkoutPlans()).length, 0);
+    await settle();
+  });
+
   console.log('\n▸ 设置页');
   await step('设置页', async () => {
     await clickTab('训练');
@@ -2670,7 +2837,7 @@ async function main() {
         };
       };
       eq('导出的是 bbnote 备份格式', backup.format, 'bbnote-backup');
-      eq('schemaVersion 是 4', backup.schemaVersion, 4);
+      eq('schemaVersion 是 5', backup.schemaVersion, 5);
       check(
         '导出的 JSON 里装着真数据而不是空壳',
         backup.data.exercises.length > 0 && backup.data.sets.length > 0,
@@ -2682,8 +2849,12 @@ async function main() {
       // 光看「导入完成」证明不了什么：importBackup 只在 updatedAt 更新时才写，
       // 往一个已有的库里导入一份旧备份会**一条都不写**却照样返回 ok。所以把
       // 其中一条记录改成更新、改成一个不会自然出现的数值，再验证它真的落库
-      const target = backup.data.sets[0];
-      if (!target) throw new Error('备份里一组都没有，导入验证无从谈起');
+      // 不能用 sets[0]：导出是 `toArray()`，顺序按 id 的字典序而不是「先记的在前」，
+      // 随手取第一条可能落在早已软删的训练上（导出会一并带上删掉的记录）。
+      // 那样导入后 `listSetsBySession` 永远查不到它，这条断言在 CI 上就会偶发
+      // 「期望 987，实际 undefined」。固定挑夹具里那次仍然活着的训练。
+      const target = backup.data.sets.find((s) => s.sessionId === s1.id);
+      if (!target) throw new Error('备份里没有夹具训练的那几组，导入验证无从谈起');
       const originalReps = target.reps;
       const marker = 987;
       target.reps = marker;
@@ -3508,7 +3679,7 @@ async function main() {
 
     // 第一次出站：带上了工具表，但还没有任何结果
     const tools = calls[0]?.body.tools as { type: string; function: { name: string } }[] | undefined;
-    eq('第一次出站就带上了工具表（7 读 + 15 写）', tools?.length, 22);
+    eq('第一次出站就带上了工具表（8 读 + 17 写）', tools?.length, 25);
     check('工具表里有 get_workouts', (tools ?? []).some((t) => t.function?.name === 'get_workouts'));
     check('写工具也在里面', (tools ?? []).some((t) => t.function?.name === 'create_exercise'));
     // 工具定义是每次请求都发出去的东西，Key 绝不能混进来
@@ -4143,6 +4314,65 @@ async function main() {
     eq('算法按模型给的落库', aiDerived.derived?.agg, 'max');
     eq('来源按 id 落库', aiDerived.derived?.sourceTypeId, morningSrc.id);
     eq('自动计算的指标没被加进每日记录', aiDerived.isTracked, false);
+
+    // ── 建训练计划：计划不是已经发生的训练，同样先弹卡 ──
+    queue.push(() =>
+      calls$([
+        {
+          id: 'call_new_plan',
+          name: 'create_training_plan',
+          args: JSON.stringify({
+            title: 'AI 腿日',
+            kind: 'template',
+            role: 'session',
+            items: [
+              { exercise: '杠铃深蹲', targetSets: 3, targetReps: 8, targetWeightKg: 100 },
+            ],
+            notes: '最后一组留 1 次余力',
+          }),
+        },
+      ]),
+    );
+    queue.push(() => answer('计划建好了，点「开始」才真正开始训练。'));
+
+    const plansBefore = (await listWorkoutPlans()).length;
+    const inProgressBefore = (await listSessions()).filter(
+      (s) => s.status === 'in_progress',
+    ).length;
+    await typeIntoTextarea('输入消息', '帮我做一个腿日模板');
+    await click('发送');
+    const planCardOk = await waitFor(() => has('确认写入') && cardText().includes('AI 腿日'));
+    check('建计划的确认卡弹出来了', planCardOk, text().slice(-300));
+    // 卡标题与正文不在同一个容器里，标题只能按整页找
+    check('卡标题是「新建训练计划」', has('新建训练计划'), text().slice(-300));
+    check(
+      '卡上写清了形态与用途',
+      cardText().includes('可复用模板') && cardText().includes('正式训练'),
+      cardText(),
+    );
+    check('卡上逐动作列出目标', cardText().includes('3×8 @100kg'), cardText());
+    check('卡上带了备注', cardText().includes('最后一组留 1 次余力'), cardText());
+    eq(
+      '弹卡之后、点确认之前，计划库一行都没多',
+      (await listWorkoutPlans()).length,
+      plansBefore,
+    );
+
+    await clickExactButton('确认写入');
+    const planOk = await waitForAsync(async () =>
+      (await listWorkoutPlans()).some((p) => p.title === 'AI 腿日'),
+    );
+    check('确认之后计划才落库', planOk);
+    const aiPlan = (await listWorkoutPlans()).find((p) => p.title === 'AI 腿日')!;
+    eq('来源记为 AI', aiPlan.source, 'ai');
+    eq('形态按模型给的落库', aiPlan.status, 'template');
+    eq('动作目标是模型给的那一组', aiPlan.items[0]?.targetWeightKg, 100);
+    // 建计划不能顺手建出训练 —— 启动必须由用户点
+    eq(
+      '建计划没有擅自开始训练',
+      (await listSessions()).filter((s) => s.status === 'in_progress').length,
+      inProgressBefore,
+    );
 
     eq('没有任何一次请求是「计划外」的', unexpected, 0);
 

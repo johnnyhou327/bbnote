@@ -31,6 +31,7 @@ import {
   createDerivedMeasureType,
   createGoal,
   createMeasureType,
+  createWorkoutPlan,
   deleteAIMemory,
   deleteAIProvider,
   deleteAIThread,
@@ -39,6 +40,7 @@ import {
   deleteMeasure,
   deleteMeasureType,
   deleteSession,
+  deleteWorkoutPlan,
   deleteSet,
   discardSession,
   exportBackup,
@@ -56,6 +58,7 @@ import {
   getSettings,
   getTrackedRecords,
   getTrainingStats,
+  getWorkoutPlan,
   importBackup,
   listAIMemories,
   listAIMessages,
@@ -72,6 +75,7 @@ import {
   listSetsBySession,
   listSetsByWorkoutExercise,
   listWorkoutExercises,
+  listWorkoutPlans,
   logWorkout,
   appendToSession,
   getGoalPeriodStats,
@@ -95,6 +99,8 @@ import {
   setMeasureTypeTracked,
   setTrackedExerciseIds,
   startSession,
+  startSessionFromPlan,
+  startSessionWithEntries,
   startSessionWithExercises,
   updateAIMemory,
   updateAIThread,
@@ -104,6 +110,7 @@ import {
   updateSession,
   updateSet,
   updateSettings,
+  updateWorkoutPlan,
   upsertBodyMetric,
   upsertMeasure,
 } from '../src/db/repo';
@@ -219,6 +226,9 @@ import {
   forgottenSessionGap,
   lastActivityAt,
   latestBodyweightOf,
+  planProgress,
+  planSessionSummary,
+  setMeetsPlanTarget,
   sessionEndAt,
   setVolume,
   type MuscleLoadWindow,
@@ -295,6 +305,7 @@ import {
   isWriteTool,
   prepareWrite,
   resolveExercise,
+  resolvePlan,
   resolveGoal,
   runTool,
 } from '../src/lib/aiTools';
@@ -308,6 +319,7 @@ import {
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
   type AIMessage,
+  type BackupFile,
   type BodyMetric,
   type DateStr,
   type DerivedAgg,
@@ -317,6 +329,7 @@ import {
   type Measure,
   type MeasureType,
   type MuscleGroup,
+  type PlanItem,
   type SessionStatus,
   type SetEntry,
   type WorkoutSession,
@@ -1767,7 +1780,7 @@ async function main() {
     '软删除的记忆也一并导出',
     backup.data.aiMemories.some((m) => m.id === prefMemory.id && Boolean(m.deletedAt)),
   );
-  eq('备份的 schemaVersion 是 4', backup.schemaVersion, 4);
+  eq('备份的 schemaVersion 是 5', backup.schemaVersion, 5);
   check(
     '已软删除的记录也一并导出',
     backup.data.sets.some((s) => s.id === doomed.id && Boolean(s.deletedAt)),
@@ -2423,6 +2436,231 @@ async function main() {
     '最后一组很近时结束时间还是记当下',
     (await getSession(freshFinish.id))?.endedAt! >= beforeFinish,
   );
+
+  console.log('\n▸ 训练计划：达标、快照与模板');
+  let planSetSeq = 0;
+  const mkPlanSet = (weightKg: number, reps: number, isWarmup = false): SetEntry => {
+    planSetSeq += 1;
+    return {
+      id: `plan-set-${planSetSeq}`,
+      workoutExerciseId: 'plan-we',
+      sessionId: 'plan-session',
+      exerciseId: squat.id,
+      setIndex: planSetSeq,
+      weightKg,
+      reps,
+      isWarmup,
+      completedAt: 1_000 * planSetSeq,
+      createdAt: 1_000 * planSetSeq,
+      updatedAt: 1_000 * planSetSeq,
+    };
+  };
+
+  const target = { targetSets: 3, targetReps: 8, targetWeightKg: 60 };
+  check('低于目标重量的组不算达标', !setMeetsPlanTarget(mkPlanSet(55, 10), target));
+  check('热身组不算达标', !setMeetsPlanTarget(mkPlanSet(60, 8, true), target));
+  check('达到次数和重量才算', setMeetsPlanTarget(mkPlanSet(60, 8), target));
+
+  const planPartial = planProgress(target, [
+    mkPlanSet(40, 10, true),
+    mkPlanSet(60, 8),
+    mkPlanSet(62.5, 8),
+    mkPlanSet(55, 10),
+  ]);
+  eq('三个工作组里两组达标', planPartial.doneSets, 2);
+  eq('工作组数是三组（热身不算）', planPartial.workingSetCount, 3);
+  eq('没做满目标组数就不算达标', planPartial.achieved, false);
+  eq('计划容量 = 组数 × 次数 × 重量', planPartial.targetVolume, 3 * 8 * 60);
+
+  const complete = planProgress(target, [
+    mkPlanSet(60, 8),
+    mkPlanSet(60, 8),
+    mkPlanSet(65, 8),
+  ]);
+  eq('做满目标组数且每组达标', complete.achieved, true);
+  eq('实际容量按工作组累加', complete.volume, 60 * 8 + 60 * 8 + 65 * 8);
+
+  const noTargetProgress = planProgress({}, [mkPlanSet(60, 8)]);
+  eq('没有目标时 hasTarget 为 false', noTargetProgress.hasTarget, false);
+  eq('没有目标时 targetVolume 为 null', noTargetProgress.targetVolume, null);
+
+  const planSum = planSessionSummary([
+    { target, sets: [mkPlanSet(60, 8), mkPlanSet(60, 8), mkPlanSet(60, 8)] },
+    { target: { targetSets: 2, targetReps: 10 }, sets: [mkPlanSet(60, 8)] },
+    { target: {}, sets: [mkPlanSet(100, 5)] },
+  ]);
+  eq('总结里两个动作带目标', planSum.targetExercises, 2);
+  eq('只有一个动作达标', planSum.achievedExercises, 1);
+  eq('整场实际容量包含无目标动作', planSum.volume, 60 * 8 * 3 + 60 * 8 + 100 * 5);
+
+  const warmupPlan = await createWorkoutPlan({
+    title: '热身流程',
+    role: 'warmup',
+    status: 'template',
+    items: [
+      {
+        exerciseId: squat.id,
+        exerciseName: squat.name,
+        targetSets: 2,
+        targetReps: 10,
+        targetWeightKg: 40,
+      },
+      { exerciseId: pullup.id, exerciseName: pullup.name },
+    ],
+  });
+  check('新建的模板在计划库里', (await listWorkoutPlans()).some((p) => p.id === warmupPlan.id));
+  eq('模板状态是 template', (await getWorkoutPlan(warmupPlan.id))?.status, 'template');
+
+  const fromTemplate = await startSessionFromPlan(warmupPlan.id);
+  check('按模板成功开始训练', fromTemplate !== null && fromTemplate.created);
+  const templateWes = fromTemplate ? await listWorkoutExercises(fromTemplate.session.id) : [];
+  const squatWe = templateWes.find((w) => w.exerciseId === squat.id);
+  const pullupWe = templateWes.find((w) => w.exerciseId === pullup.id);
+  eq('目标组数快照到了训练动作上', squatWe?.targetSets, 2);
+  eq('目标次数快照到了训练动作上', squatWe?.targetReps, 10);
+  eq('目标重量快照到了训练动作上', squatWe?.targetWeightKg, 40);
+  eq('没有目标的动作保持空', pullupWe?.targetSets, undefined);
+  eq('训练头记下了来自哪份计划', fromTemplate?.session.planId, warmupPlan.id);
+  eq('模板开始后仍然是模板', (await getWorkoutPlan(warmupPlan.id))?.status, 'template');
+
+  // 之后改计划不能回头改已经开始的训练
+  await updateWorkoutPlan(warmupPlan.id, {
+    items: [{ exerciseId: squat.id, exerciseName: squat.name, targetSets: 5, targetReps: 5 }],
+  });
+  const unchangedWe = (await listWorkoutExercises(fromTemplate!.session.id)).find(
+    (w) => w.exerciseId === squat.id,
+  );
+  eq('改计划不会改已开始训练的目标', unchangedWe?.targetSets, 2);
+  eq('计划本身改成了 5 组', (await getWorkoutPlan(warmupPlan.id))?.items[0]?.targetSets, 5);
+  if (fromTemplate) await discardSession(fromTemplate.session.id);
+
+  const planned = await createWorkoutPlan({
+    title: '今天腿日',
+    role: 'session',
+    status: 'planned',
+    scheduledFor: todayStr(),
+    items: [
+      {
+        exerciseId: bench.id,
+        exerciseName: bench.name,
+        targetSets: 3,
+        targetReps: 8,
+        targetWeightKg: 70,
+      },
+    ],
+  });
+  const fromPlanned = await startSessionFromPlan(planned.id);
+  check('按单次计划开始训练', fromPlanned?.created === true);
+  eq('单次计划开始后标记为已用', (await getWorkoutPlan(planned.id))?.status, 'done');
+  eq(
+    '记下用了它的那次训练',
+    (await getWorkoutPlan(planned.id))?.usedSessionId,
+    fromPlanned?.session.id,
+  );
+  check(
+    '已用过的单次计划不在默认计划库里',
+    !(await listWorkoutPlans()).some((p) => p.id === planned.id),
+  );
+  check(
+    'includeDone 时能查到已用过的计划',
+    (await listWorkoutPlans(true)).some((p) => p.id === planned.id),
+  );
+  if (fromPlanned) await discardSession(fromPlanned.session.id);
+
+  const dedupeStart = await startSessionWithEntries(
+    [{ exerciseId: squat.id }, { exerciseId: squat.id }],
+    '去重测试',
+  );
+  eq('重复动作只加一次', (await listWorkoutExercises(dedupeStart!.session.id)).length, 1);
+  await discardSession(dedupeStart!.session.id);
+
+  await deleteWorkoutPlan(warmupPlan.id);
+  check(
+    '删除的计划不再出现在列表里',
+    !(await listWorkoutPlans()).some((p) => p.id === warmupPlan.id),
+  );
+  eq('删除是软删除', (await db.workoutPlans.get(warmupPlan.id))?.deletedAt != null, true);
+  eq('删计划不影响已开始的训练', (await listWorkoutExercises(fromTemplate!.session.id)).length, 2);
+
+  // —— AI 建计划：确认前一个字节都不写 ——
+  const plansBefore = (await listWorkoutPlans(true)).length;
+  const aiCreate = await prepareWrite('create_training_plan', {
+    title: 'AI 推的计划',
+    kind: 'planned',
+    role: 'session',
+    scheduledFor: todayStr(),
+    notes: '第一周先找动作感觉',
+    items: [
+      { exercise: squat.name, targetSets: 4, targetReps: 6, targetWeightKg: 80 },
+      {
+        exercise: bench.name,
+        targetSets: 3,
+        targetReps: 8,
+        targetWeightKg: 60,
+        note: '留 2 次余力',
+      },
+    ],
+  });
+  eq('AI 建计划要弹确认卡', aiCreate.kind, 'confirm');
+  if (aiCreate.kind === 'confirm') {
+    check('确认卡列出计划名', aiCreate.intent.rows.some((r) => r.value === 'AI 推的计划'));
+    check('确认卡列出目标次数', aiCreate.intent.rows.some((r) => r.value.includes('4×6')));
+    eq('确认之前计划数不变', (await listWorkoutPlans(true)).length, plansBefore);
+  }
+  if (aiCreate.kind !== 'confirm') throw new Error('AI 建计划没有生成确认卡');
+  const aiApplied = await aiCreate.intent.apply();
+  check('确认之后写入了计划', aiApplied.ok !== false);
+  eq('确认之后计划数 +1', (await listWorkoutPlans(true)).length, plansBefore + 1);
+  const aiPlan = (await listWorkoutPlans(true)).find((p) => p.title === 'AI 推的计划');
+  eq('AI 建的计划标了来源', aiPlan?.source, 'ai');
+  eq('AI 建的计划带两个动作', aiPlan?.items.length, 2);
+  eq('AI 建的计划是待执行', aiPlan?.status, 'planned');
+
+  const readPlans = await runTool('list_training_plans', {});
+  check('读工具能查到 AI 计划', readPlans.json.includes('AI 推的计划'));
+  check('读工具带出目标组数', readPlans.json.includes('"targetSets":4'));
+
+  const aiUpdate = await prepareWrite('update_training_plan', {
+    plan: 'AI 推的计划',
+    items: [{ exercise: pullup.name, targetSets: 3, targetReps: 10 }],
+    notes: '改成只练引体',
+  });
+  eq('AI 改计划要弹确认卡', aiUpdate.kind, 'confirm');
+  if (aiUpdate.kind === 'confirm') {
+    check('确认卡写清动作数变化', aiUpdate.intent.rows.some((r) => r.label === '动作清单'));
+    await aiUpdate.intent.apply();
+  }
+  const updatedAiPlan = (await listWorkoutPlans(true)).find((p) => p.title === 'AI 推的计划');
+  eq('AI 改计划后只剩一个动作', updatedAiPlan?.items.length, 1);
+  eq('AI 改计划后备注更新', updatedAiPlan?.notes, '改成只练引体');
+
+  const planBadTarget = await prepareWrite('create_training_plan', {
+    title: '坏计划',
+    items: [{ exercise: squat.name, targetSets: 99 }],
+  });
+  eq('目标组数越界不弹卡', planBadTarget.kind, 'plain');
+  if (planBadTarget.kind === 'plain') {
+    check('越界时给模型一句错', planBadTarget.result.json.includes('目标组数'));
+  }
+
+  const missingExercise = await prepareWrite('create_training_plan', {
+    title: '不存在的动作',
+    items: [{ exercise: '宇宙飞船推举' }],
+  });
+  eq('动作不存在不弹卡', missingExercise.kind, 'plain');
+
+  eq('按名字能找到计划', resolvePlan('AI 推的计划', await listWorkoutPlans(true)).ok, true);
+  eq('按 id 也能找到计划', resolvePlan(updatedAiPlan!.id, await listWorkoutPlans(true)).ok, true);
+  eq('找不到时交回候选', resolvePlan('压根没有', await listWorkoutPlans(true)).ok, false);
+
+  const planBackup = await exportBackup();
+  check('备份包含训练计划', planBackup.data.workoutPlans.some((p) => p.title === 'AI 推的计划'));
+  const legacyImport = await importBackup({
+    ...planBackup,
+    schemaVersion: 4,
+    data: { ...planBackup.data, workoutPlans: undefined },
+  } as unknown as BackupFile);
+  check('没有 workoutPlans 字段的旧备份也能导入', legacyImport.ok);
 
   // ─────────────────────────────────────────────────────────
   // AI 助手
@@ -3228,6 +3466,7 @@ async function main() {
     measures: [],
     derivedMetrics: [],
     goals: [],
+    plans: [],
     totalSessions: 0,
   };
   const emptyCtx = formatAIStateCard(emptySnap);
@@ -3337,6 +3576,22 @@ async function main() {
         achievedAt: null,
         closedAt: null,
         review: null,
+      },
+    ],
+    plans: [
+      {
+        title: '腿日 A',
+        status: 'planned',
+        role: 'session',
+        scheduledFor: '2026-09-23',
+        items: ['杠铃深蹲', '罗马尼亚硬拉', '腿弯举'],
+      },
+      {
+        title: '训练前热身',
+        status: 'template',
+        role: 'warmup',
+        scheduledFor: null,
+        items: ['动态拉伸', '空杆深蹲', '臀桥'],
       },
     ],
     totalSessions: 49,
@@ -4299,8 +4554,8 @@ async function main() {
     !JSON.stringify(AI_TOOLS).toLowerCase().includes('apikey'),
   );
   // 读、写分两张表：写的那张必须每一个都走确认卡，所以这个划分要能精确断言
-  eq('只读工具 7 个', AI_READ_TOOLS.length, 7);
-  eq('写工具 15 个', AI_WRITE_TOOLS.length, 15);
+  eq('只读工具 8 个', AI_READ_TOOLS.length, 8);
+  eq('写工具 17 个', AI_WRITE_TOOLS.length, 17);
   eq('发给模型的是两张表合起来', AI_TOOLS.length, AI_READ_TOOLS.length + AI_WRITE_TOOLS.length);
   check(
     'isWriteTool 认得出每一个写工具',
