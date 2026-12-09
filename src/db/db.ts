@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import type {
+  AIMemory,
   AIMessage,
   AIProvider,
   AIThread,
@@ -44,6 +45,7 @@ export class BBNoteDB extends Dexie {
   aiProviders!: Table<AIProvider, ID>;
   aiThreads!: Table<AIThread, ID>;
   aiMessages!: Table<AIMessage, ID>;
+  aiMemories!: Table<AIMemory, ID>;
   meta!: Table<MetaKV, string>;
   settings!: Table<AppSettings, string>;
 
@@ -85,6 +87,12 @@ export class BBNoteDB extends Dexie {
       aiProviders: 'id, updatedAt',
       aiThreads: 'id, updatedAt',
       aiMessages: 'id, threadId, updatedAt',
+    });
+
+    // v4：长期记忆。同样只声明新增的一张表；整表只有几十行，读进内存再排。
+    // apiKey 依然不在任何一张会被备份的表里 —— aiMemories 是用户数据，照常备份
+    this.version(4).stores({
+      aiMemories: 'id, updatedAt',
     });
   }
 }

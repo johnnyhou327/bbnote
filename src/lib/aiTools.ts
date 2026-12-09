@@ -1,4 +1,6 @@
 import {
+  AI_MEMORY_CATEGORIES,
+  AI_MEMORY_CATEGORY_LABEL,
   DERIVED_AGGS,
   DERIVED_AGG_LABEL,
   EQUIPMENT_LABEL,
@@ -11,6 +13,7 @@ import {
   METRIC_TYPES,
   METRIC_TYPE_LABEL,
   MAX_COMPONENTS,
+  MAX_MEMORY_CHARS,
   MEASURE_CATEGORIES,
   MEASURE_CATEGORY_LABEL,
   MUSCLE_GROUPS,
@@ -30,6 +33,7 @@ import {
 } from '../db/types';
 import {
   appendToSession,
+  createAIMemory,
   createDerivedMeasureType,
   createExercise,
   createGoal,
@@ -42,6 +46,7 @@ import {
   getSettings,
   getTrainingStatsInRange,
   getWorkoutLogInRange,
+  listAIMemories,
   listBodyMetrics,
   listExercises,
   listGoals,
@@ -578,6 +583,25 @@ export const AI_WRITE_TOOLS: ToolDef[] = [
         },
       },
       required: ['goal', 'text'],
+    },
+  },
+  {
+    name: 'save_memory',
+    description: `${WRITE_PREFIX}把一件值得长期记住的事写进「长期记忆」。只记用户明确希望你记住、且以后每次对话都用得上的**稳定事实与偏好**：伤病与禁忌、器械条件、作息、称呼、训练习惯。不要记一次性的训练数据、当天的体重或临时计划（那些用工具查）。用户没有明确说「记住」时，先问一句再提议。`,
+    parameters: {
+      type: 'object',
+      properties: {
+        content: {
+          type: 'string',
+          description: `一句话说清，最多 ${MAX_MEMORY_CHARS} 字。例如「左膝做过前交叉韧带手术，深蹲不宜超过自重」`,
+        },
+        category: {
+          type: 'string',
+          enum: AI_MEMORY_CATEGORIES,
+          description: 'profile=关于我，preference=偏好，training=训练，health=身体，other=其他',
+        },
+      },
+      required: ['content', 'category'],
     },
   },
 ];
@@ -3635,6 +3659,86 @@ async function planSetGoalReview(args: Args): Promise<PrepareResult> {
   };
 }
 
+/**
+ * 把模型提议的一条长期记忆变成确认卡。
+ *
+ * 和别处的写工具一样，plan 只解析、不写；`apply` 里还会再查一次重 ——
+ * 卡出现到用户点确认之间，记忆页可能刚好加过同一条。
+ */
+async function planSaveMemory(args: Args): Promise<PrepareResult> {
+  const content = (readText(args, 'content').value ?? '').replace(/\s+/g, ' ').trim();
+  if (content === '') {
+    return plain('save_memory', '记一条长期记忆', {
+      error: 'content 不能为空：用一句话写清要记住什么',
+    });
+  }
+  if (content.length > MAX_MEMORY_CHARS) {
+    return plain('save_memory', '记一条长期记忆', {
+      error: `一条记忆最多 ${MAX_MEMORY_CHARS} 字，把次要的细节去掉，只留最关键的一句`,
+    });
+  }
+
+  const category = readEnum(args, 'category', AI_MEMORY_CATEGORIES);
+  if (category === null || category === 'bad') {
+    return plain('save_memory', '记一条长期记忆', {
+      error: `category 必须是 ${AI_MEMORY_CATEGORIES.join(' / ')} 之一`,
+    });
+  }
+
+  const extras = extraFields(args, ['content', 'category']);
+  const existing = (await listAIMemories()).find((m) => m.content === content);
+  if (existing) {
+    return plain(
+      'save_memory',
+      '记一条长期记忆',
+      {
+        error: '这条已经记过了，没有重复写入',
+        existing: { id: existing.id, content: existing.content },
+      },
+      true,
+    );
+  }
+
+  return {
+    kind: 'confirm',
+    intent: {
+      tool: 'save_memory',
+      title: '记住这件事',
+      label: '长期记忆',
+      rows: [
+        { label: '类别', value: AI_MEMORY_CATEGORY_LABEL[category] },
+        { label: '内容', value: content },
+      ],
+      note:
+        extras.length > 0
+          ? `${ignoredNote(extras)}。确认后写入长期记忆，以后每次对话都会带上。`
+          : '确认后写入长期记忆，以后每次对话都会带上。没有点确认之前，数据库不会有任何变化。',
+      apply: async () => {
+        const again = (await listAIMemories()).find((m) => m.content === content);
+        if (again) {
+          return {
+            ok: false,
+            label: '长期记忆',
+            payload: { error: '这条已经记过了，没有重复写入', existingId: again.id },
+          };
+        }
+        const memory = await createAIMemory({ content, category });
+        return {
+          label: '长期记忆',
+          payload: {
+            saved: {
+              id: memory.id,
+              content: memory.content,
+              category: AI_MEMORY_CATEGORY_LABEL[memory.category],
+            },
+            note_msg: '已写入长期记忆，以后每次对话都会带上',
+          },
+        };
+      },
+    },
+  };
+}
+
 /** 写工具的 plan 名单。`prepareWrite` 只认这张表 */
 const WRITE_PLANS: Record<string, (args: Args) => Promise<PrepareResult>> = {
   create_exercise: planCreateExercise,
@@ -3651,6 +3755,7 @@ const WRITE_PLANS: Record<string, (args: Args) => Promise<PrepareResult>> = {
   update_goal_status: planUpdateGoalStatus,
   update_goal: planUpdateGoal,
   set_goal_review: planSetGoalReview,
+  save_memory: planSaveMemory,
 };
 
 const WRITE_LABELS: Record<string, string> = {
@@ -3668,6 +3773,7 @@ const WRITE_LABELS: Record<string, string> = {
   update_goal_status: '修改目标状态',
   update_goal: '修改目标',
   set_goal_review: '写回顾备注',
+  save_memory: '记入长期记忆',
 };
 
 /**

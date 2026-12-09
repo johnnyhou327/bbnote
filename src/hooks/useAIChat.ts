@@ -5,6 +5,7 @@ import {
   deleteAIMessage,
   getActiveProvider,
   getAIContextSnapshot,
+  listAIMemories,
   listAIMessages,
   markGoalAchievements,
 } from '../db/repo';
@@ -334,9 +335,13 @@ export function useAIChat(threadId: ID): AIChatState {
         // 每次发送重新采集：模型看到的是最新数据，而不是打开会话那天的。
         // 发出的是一张很小的状态卡 —— 它只是「该去查什么」的索引，
         // 精确数字一律走工具，连工具轮次一起重发时也不会把钱包烧穿
-        const context = formatAIStateCard(await getAIContextSnapshot());
+        const [snapshot, memories] = await Promise.all([
+          getAIContextSnapshot(),
+          listAIMemories(),
+        ]);
+        const context = formatAIStateCard(snapshot);
         const turns: WireTurn[] = [
-          { role: 'user', content: buildFirstUserMessage(context) },
+          { role: 'user', content: buildFirstUserMessage(context, memories) },
           ...buildTurns(history),
         ];
 
@@ -596,7 +601,7 @@ export function useAIChat(threadId: ID): AIChatState {
 }
 
 /** 只挑协议需要的字段传给网络层 —— provider 里那堆时间戳不该跟着跑 */
-function cfgOf(p: {
+export function cfgOf(p: {
   protocol: LLMConfig['protocol'];
   baseUrl: string;
   apiKey: string;

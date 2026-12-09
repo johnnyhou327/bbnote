@@ -114,6 +114,7 @@ const {
   discardSession,
   deleteSession,
   listAIMessages,
+  listAIMemories,
   setActiveProvider,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
@@ -133,6 +134,18 @@ const { setNative } = await import('../src/lib/platform');
 // 语音输入在原生才有。测试里注入一个桩，让「说话 → 文字进输入框 → 停止」
 // 这条交互在 jsdom 里也能走完；不注入时按钮不该出现
 const { setSpeechBackend } = await import('../src/lib/speech');
+// 候选记忆是内存队列：后台提炼跑在组件卸载之后。这里直接往里塞两条，
+// 测的是「确认台」—— 提炼请求本身在 smoke 里用桩验证过
+const {
+  addPendingMemories,
+  clearPendingMemories,
+  getPendingMemories,
+  resetMemoryExtraction,
+  setMemoryExtractionEnabled,
+} = await import('../src/lib/memoryCandidates');
+// 聊天段结束时离开会话会触发后台提炼。这里没有为它准备网络桩，
+// 任它跑会打到真实地址，也会把别的用例的请求计数搅乱
+setMemoryExtractionEnabled(false);
 // 版本号（构建期由 vite 的 define 注入）。这里 import 而不是写死字符串：
 // 断言要证明的是「设置页读的是注入进来的那个值」，不是「等于 1.3.0」
 const { APP_VERSION } = await import('../src/lib/version');
@@ -2638,7 +2651,7 @@ async function main() {
         };
       };
       eq('导出的是 bbnote 备份格式', backup.format, 'bbnote-backup');
-      eq('schemaVersion 仍是 3', backup.schemaVersion, 3);
+      eq('schemaVersion 是 4', backup.schemaVersion, 4);
       check(
         '导出的 JSON 里装着真数据而不是空壳',
         backup.data.exercises.length > 0 && backup.data.sets.length > 0,
@@ -2960,6 +2973,9 @@ async function main() {
     // 没有语音能力的环境（网页版、模拟器或旧系统）不显示这颗按钮
     setSpeechBackend(null);
     await clickAria('返回');
+    // 离开会话会触发一次记忆提炼（后台请求）。等它走完当前的 SSE 桩，
+    // 否则会在本段末尾 restoreFetch 之后才发出，落到真实网络上
+    await settle(80);
     await click('我最近三个月进步了吗？');
     check(
       '没有语音能力时不显示麦克风',
@@ -3036,6 +3052,85 @@ async function main() {
   // 无论上面哪一步抛了异常，桩都必须拆掉
   restoreFetch();
   setSpeechBackend(null);
+
+  console.log('\n▸ 长期记忆');
+  await step('长期记忆', async () => {
+    // 上一段在会话列表上，正好从标签根出发
+    resetMemoryExtraction();
+    clearPendingMemories();
+    addPendingMemories([
+      {
+        content: '左膝做过前交叉韧带手术，深蹲不宜超过自重',
+        category: 'health',
+        threadId: 'extract-thread',
+        threadTitle: '膝盖与替代动作',
+      },
+      {
+        content: '习惯早上六点训练',
+        category: 'preference',
+        threadId: 'extract-thread',
+        threadTitle: '膝盖与替代动作',
+      },
+    ]);
+    await settle();
+
+    check('会话列表出现待确认横幅', has('有 2 条记忆等你确认'));
+    await click('有 2 条记忆等你确认');
+    check('进入长期记忆页', headerTitle() === '长期记忆', `实际「${headerTitle()}」`);
+    check('候选内容上屏', has('左膝做过前交叉韧带手术，深蹲不宜超过自重'));
+    check('候选默认全选', has('写入选中的 2 条'));
+
+    await click('左膝做过前交叉韧带手术');
+    check('取消勾选后按钮数字跟着变', has('写入选中的 1 条'));
+    await click('左膝做过前交叉韧带手术');
+    check('重新勾上又能写两条', has('写入选中的 2 条'));
+
+    await click('写入选中的 2 条');
+    const wroteCandidates = await waitForAsync(async () => (await listAIMemories()).length === 2);
+    check('点了按钮才写进库里', wroteCandidates);
+    check('写完之后候选区消失', !has('写入选中的'));
+    check('候选队列清空了', getPendingMemories().length === 0);
+    check('已保存列表里能看到刚写的那条', has('习惯早上六点训练'));
+    check('条目上标了类别', has('身体') && has('偏好'));
+
+    // —— 手动添加 ——
+    await clickExactButton('添加');
+    check('添加面板打开', dialogOpen() && has('添加记忆'));
+    await typeIntoTextarea('记忆内容', '出差时只做自重训练');
+    await clickExactButton('训练');
+    await clickExactButton('保存');
+    const added = await waitForAsync(async () =>
+      (await listAIMemories()).some((m) => m.content === '出差时只做自重训练'),
+    );
+    check('手动添加的也落库了', added);
+    check('新加的出现在列表里', has('出差时只做自重训练'));
+
+    // —— 编辑 ——
+    await clickRow('出差时只做自重训练');
+    check('点开条目能编辑', dialogOpen() && has('编辑记忆'));
+    await typeIntoTextarea('记忆内容', '出差时只做自重训练和弹力带');
+    await clickExactButton('保存');
+    const edited = await waitForAsync(async () =>
+      (await listAIMemories()).some((m) => m.content === '出差时只做自重训练和弹力带'),
+    );
+    check('改完的内容落库了', edited);
+    check('列表跟着换了文字', has('出差时只做自重训练和弹力带'));
+
+    // —— 删除 ——
+    await clickRow('出差时只做自重训练和弹力带');
+    await clickExactButton('删除');
+    check('删除前先要确认', dialogOpen() && has('会从这台设备上删除'));
+    await clickDialogButton('删除');
+    const deleted = await waitForAsync(
+      async () => (await listAIMemories()).length === 2,
+    );
+    check('确认后才软删除', deleted);
+    check('列表里没有了', !has('出差时只做自重训练和弹力带'));
+
+    await clickAria('返回');
+    check('回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
+    check('列表里出现长期记忆入口', has('助手记住的 2 条事实'));
+  });
 
   console.log('\n▸ AI 助手：工具调用');
   await step('AI 助手：工具调用', async () => {
@@ -3151,7 +3246,7 @@ async function main() {
 
     // 第一次出站：带上了工具表，但还没有任何结果
     const tools = calls[0]?.body.tools as { type: string; function: { name: string } }[] | undefined;
-    eq('第一次出站就带上了工具表（7 读 + 14 写）', tools?.length, 21);
+    eq('第一次出站就带上了工具表（7 读 + 15 写）', tools?.length, 22);
     check('工具表里有 get_workouts', (tools ?? []).some((t) => t.function?.name === 'get_workouts'));
     check('写工具也在里面', (tools ?? []).some((t) => t.function?.name === 'create_exercise'));
     // 工具定义是每次请求都发出去的东西，Key 绝不能混进来

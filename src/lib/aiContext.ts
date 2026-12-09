@@ -1,4 +1,5 @@
 import type {
+  AIMemory,
   AIMessage,
   DateStr,
   DerivedAgg,
@@ -8,7 +9,12 @@ import type {
   MuscleGroup,
   Sex,
 } from '../db/types';
-import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT, MUSCLE_GROUP_LABEL } from '../db/types';
+import {
+  AI_MEMORY_CATEGORY_LABEL,
+  GOAL_METRIC_LABEL,
+  GOAL_METRIC_UNIT,
+  MUSCLE_GROUP_LABEL,
+} from '../db/types';
 import type { ChatTurn } from './llm';
 
 /**
@@ -157,6 +163,31 @@ export interface AIContextSnapshot {
 }
 
 /**
+ * 长期记忆的注入上限。记忆是每轮都要重发的东西，和状态卡一样要压住；
+ * 超出的按「旧的不列」处理，并在块尾说明还有几条，模型知道可以问。
+ */
+export const MAX_MEMORY_BLOCK_CHARS = 1600;
+
+export function formatMemoryBlock(memories: AIMemory[]): string {
+  if (memories.length === 0) return '';
+  const header = '## 长期记忆（用户确认过、可以长期沿用）';
+  const lines: string[] = [header];
+  let chars = header.length;
+  let omitted = 0;
+  for (const memory of memories) {
+    const line = `- [${AI_MEMORY_CATEGORY_LABEL[memory.category]}] ${memory.content}`;
+    if (chars + line.length + 1 > MAX_MEMORY_BLOCK_CHARS) {
+      omitted += 1;
+      continue;
+    }
+    lines.push(line);
+    chars += line.length + 1;
+  }
+  if (omitted > 0) lines.push(`（还有 ${omitted} 条较早的记忆没有列出）`);
+  return lines.join('\n');
+}
+
+/**
  * 系统提示词。
  *
  * 每一条都对应一类真实的坏回答，不是客套话：第 1 条防编造历史成绩
@@ -195,6 +226,7 @@ export function buildSystemPrompt(): string {
     '18. 用户要复盘一个已结束的目标时，把目标本身（指标、起点、目标值、实际用了多少天、提前还是超期）、他的回顾备注、以及同期训练一起看：先引用数据，再说观察，最后给一两条下次可以试的做法。不要给分数，也不要说「你本可以」这种事后诸葛亮的话。',
     '19. 回顾备注是用户自己写的一段文字，有多次修改记录。**想改它之前先把当前内容念给他听**，改完的版本要一字不差地和他说清楚（`set_goal_review` 的确认卡上就是这么写的），不要概括成「我帮你润色了一下」。',
     '20. 状态卡不是完整档案：更早的训练、逐组明细、完整体重/围度历史、全部个人纪录、已结束目标的回顾都不在里面。用户问到这些时先调工具，不要因为卡里没写就说「没有记录」；工具能查任意日期。',
+    '21. 「长期记忆」是用户确认过、可以长期沿用的偏好和事实（伤病、器械、作息、称呼等）。用它少问重复的问题，但不要拿它当训练数据的来源；和用户当轮说的话冲突时，以当轮为准。用户明确说「记住…」时，用 save_memory 提议写入 —— 会先弹确认卡，用户点了才会存。',
   ].join('\n');
 }
 
@@ -204,8 +236,11 @@ export function buildSystemPrompt(): string {
  * OpenAI 是 messages[0]），首条 user 消息则两边都吃。这段也不落库、
  * 每轮重新生成 —— 所以模型每一轮看到的都是最新数据。
  */
-export function buildFirstUserMessage(context: string): string {
-  return `[以下是用户的最新数据概览（状态卡），每次对话都会重新生成；精确数据请用工具查]\n${context}\n[数据概览结束。下面是正常的对话]`;
+export function buildFirstUserMessage(context: string, memories: AIMemory[] = []): string {
+  const memoryBlock = formatMemoryBlock(memories);
+  return `[以下是用户的最新数据概览（状态卡），每次对话都会重新生成；精确数据请用工具查]\n${context}${
+    memoryBlock === '' ? '' : `\n\n${memoryBlock}`
+  }\n[数据概览结束。下面是正常的对话]`;
 }
 
 /** 状态卡的降级视图：超长时按这个顺序往下砍 */

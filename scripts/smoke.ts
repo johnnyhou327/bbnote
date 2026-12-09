@@ -24,12 +24,14 @@ import {
   appendAIMessage,
   archiveGoal,
   bootstrap,
+  createAIMemory,
   createAIProvider,
   createAIThread,
   createExercise,
   createDerivedMeasureType,
   createGoal,
   createMeasureType,
+  deleteAIMemory,
   deleteAIProvider,
   deleteAIThread,
   deleteBodyMetric,
@@ -55,6 +57,7 @@ import {
   getTrackedRecords,
   getTrainingStats,
   importBackup,
+  listAIMemories,
   listAIMessages,
   listAIProviders,
   listAIThreads,
@@ -93,6 +96,7 @@ import {
   setTrackedExerciseIds,
   startSession,
   startSessionWithExercises,
+  updateAIMemory,
   updateExercise,
   updateGoal,
   updateMeasureType,
@@ -118,13 +122,27 @@ import {
 } from '../src/components/bodyData';
 import type { MuscleIntensityLevel } from '../src/lib/calc';
 import {
+  MAX_MEMORY_BLOCK_CHARS,
   MAX_STATE_CARD_CHARS,
   buildFirstUserMessage,
   buildSystemPrompt,
   buildTurns,
   formatAIStateCard,
+  formatMemoryBlock,
   type AIContextSnapshot,
 } from '../src/lib/aiContext';
+import {
+  MAX_MEMORY_CANDIDATES,
+  formatExtractionInput,
+  parseMemoryCandidates,
+} from '../src/lib/memoryExtract';
+import {
+  addPendingMemories,
+  clearPendingMemories,
+  getPendingMemories,
+  maybeExtractMemories,
+  resetMemoryExtraction,
+} from '../src/lib/memoryCandidates';
 import {
   SPEECH_LANGUAGE,
   composeSpeechText,
@@ -263,7 +281,9 @@ import {
 import { buildSessionLabels, groupByDay, realStartTime } from '../src/lib/sessionLabel';
 import { APP_VERSION } from '../src/lib/version';
 import {
+  AI_MEMORY_CATEGORY_LABEL,
   GOAL_STATUS_LABEL,
+  MAX_MEMORY_CHARS,
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
   type BodyMetric,
@@ -1599,6 +1619,67 @@ async function main() {
   const sessions = await listSessions();
   eq('历史里能看到这次训练', sessions.length, 1);
 
+  console.log('\n▸ 长期记忆');
+  // 一条给后面备份往返用，顺便验证 CRUD
+  const kneeMemory = await createAIMemory({
+    content: '  左膝做过前交叉韧带手术，深蹲不宜超过自重  ',
+    category: 'health',
+  });
+  eq('前后空白被清掉', kneeMemory.content, '左膝做过前交叉韧带手术，深蹲不宜超过自重');
+  eq('分类落库', kneeMemory.category, 'health');
+  eq('来源会话默认是空', kneeMemory.sourceThreadId, null);
+  eq('列表里有它', (await listAIMemories()).length, 1);
+
+  // 同一毫秒建两条时排序无法区分先后；等两毫秒，测的才是「新→旧」这条规则
+  await new Promise((r) => setTimeout(r, 2));
+  const prefMemory = await createAIMemory({
+    content: '家里只有哑铃和一根引体架',
+    category: 'training',
+  });
+  eq('新记忆排在最前', (await listAIMemories())[0]?.id, prefMemory.id);
+
+  await updateAIMemory(kneeMemory.id, { content: '左膝做过手术，深蹲不宜超过自重', category: 'profile' });
+  const updated = (await listAIMemories()).find((m) => m.id === kneeMemory.id)!;
+  eq('内容改得了', updated.content, '左膝做过手术，深蹲不宜超过自重');
+  eq('类别改得了', updated.category, 'profile');
+
+  await deleteAIMemory(prefMemory.id);
+  eq('删掉的不再出现在列表里', (await listAIMemories()).length, 1);
+  check(
+    '删除是软删除，行还在库里',
+    Boolean((await db.aiMemories.get(prefMemory.id))?.deletedAt),
+  );
+  const emptyRejected = await createAIMemory({ content: '   ', category: 'other' }).then(
+    () => false,
+    () => true,
+  );
+  check('清空内容会被拒绝', emptyRejected);
+
+  const memoryBlockText = formatMemoryBlock(await listAIMemories());
+  check('记忆块带标题', memoryBlockText.includes('## 长期记忆'));
+  check('每条带类别标签', memoryBlockText.includes(`[${AI_MEMORY_CATEGORY_LABEL.profile}]`));
+  check('内容原样在块里', memoryBlockText.includes('左膝做过手术'));
+  eq('没有记忆时块是空的', formatMemoryBlock([]), '');
+
+  const many = Array.from({ length: 40 }, (_, i) => ({
+    ...kneeMemory,
+    id: `fake-${i}`,
+    content: `第 ${i} 条：${'很长的记忆内容'.repeat(8)}`,
+  }));
+  const cappedBlock = formatMemoryBlock(many);
+  check(
+    `记忆块不超过 ${MAX_MEMORY_BLOCK_CHARS} 字`,
+    cappedBlock.length <= MAX_MEMORY_BLOCK_CHARS + 40,
+  );
+  check('装不下的条数会明说', cappedBlock.includes('还有'));
+
+  const firstMsg = buildFirstUserMessage('## 今天\n体重 71.5', await listAIMemories());
+  check('首条用户消息带上了状态卡', firstMsg.includes('体重 71.5'));
+  check('也带上了长期记忆', firstMsg.includes('左膝做过手术'));
+  check('记忆块在数据概览结束标记之前', firstMsg.indexOf('左膝做过手术') < firstMsg.indexOf('[数据概览结束'));
+  const firstMsgNoMem = buildFirstUserMessage('## 今天', []);
+  check('没有记忆时不出现空标题', !firstMsgNoMem.includes('## 长期记忆'));
+
   console.log('\n▸ 备份导出与导入');
   // 先软删除一组，验证它仍然出现在备份里。
   // 如果备份漏掉软删除的记录，「删除」这个动作到了新设备上就会丢失，
@@ -1617,7 +1698,12 @@ async function main() {
   // 软删除的那条也必须在备份里，理由同上。按库里的总行数比，
   // 不写死数字 —— 每加一组测试数据都要回来改一次的话，这条就没人维护了
   eq('备份包含指标记录（含软删除的）', backup.data.measures.length, await db.measures.count());
-  eq('备份的 schemaVersion 是 3', backup.schemaVersion, 3);
+  eq('备份包含长期记忆（含软删除的）', backup.data.aiMemories.length, await db.aiMemories.count());
+  check(
+    '软删除的记忆也一并导出',
+    backup.data.aiMemories.some((m) => m.id === prefMemory.id && Boolean(m.deletedAt)),
+  );
+  eq('备份的 schemaVersion 是 4', backup.schemaVersion, 4);
   check(
     '已软删除的记录也一并导出',
     backup.data.sets.some((s) => s.id === doomed.id && Boolean(s.deletedAt)),
@@ -1628,6 +1714,7 @@ async function main() {
   check('导入成功', importResult.ok, importResult.reason);
   eq('重复导入不产生重复数据', (await listExercises()).length, beforeImport);
   eq('备份往返后身体数据条目数一致', (await listBodyMetrics()).length, 3);
+  eq('备份往返后长期记忆还在', (await listAIMemories()).length, 1);
 
   const badImport = await importBackup({ format: 'something-else' } as never);
   eq('拒绝非 bbnote 的备份文件', badImport.ok, false);
@@ -1640,6 +1727,7 @@ async function main() {
   const v1Data = { ...backup.data } as Record<string, unknown>;
   delete v1Data.measureTypes;
   delete v1Data.measures;
+  delete v1Data.aiMemories;
   const v1Import = await importBackup({
     ...backup,
     schemaVersion: 1,
@@ -1647,6 +1735,7 @@ async function main() {
   } as never);
   check('v1 备份（无指标表）仍可导入', v1Import.ok, v1Import.reason);
   eq('导入 v1 备份后指标库没被清空', (await listMeasureTypes(true)).length >= 14, true);
+  eq('导入 v1 备份后长期记忆也没被清空', (await listAIMemories()).length, 1);
 
   // 导入时逐条撞唯一索引不能让整次导入回滚。
   // 两台设备同一天同一项各记了一条 → 两个不同的 id 争同一个 [typeId+date]
@@ -2314,6 +2403,105 @@ async function main() {
   eq('只剩一份配置时拒绝删除', lastDelete.ok, false);
   check('拒绝时说清了原因', (lastDelete.reason ?? '').includes('至少要保留'));
 
+  // ─────────────────────────────────────────────────────────
+  // 离开会话后的自动提炼：只产候选，不写库
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 长期记忆：提炼候选');
+  resetMemoryExtraction();
+  clearPendingMemories();
+  const memThread = await createAIThread(p2.id);
+  await appendAIMessage(memThread.id, 'user', '我左膝做过手术，医生让我别做深蹲');
+  await appendAIMessage(memThread.id, 'assistant', '那可以用腿举替代，注意膝盖别内扣');
+  const memMessages = await listAIMessages(memThread.id);
+
+  const realFetch = globalThis.fetch;
+  let extractCalls = 0;
+  const candidateJson = JSON.stringify([
+    { content: '左膝做过手术，不做深蹲', category: 'health' },
+  ]);
+  globalThis.fetch = (async () => {
+    extractCalls += 1;
+    const enc = new TextEncoder();
+    const payload = `data: ${JSON.stringify({
+      choices: [{ delta: { content: candidateJson } }],
+    })}\n\ndata: [DONE]\n\n`;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(enc.encode(payload));
+          c.close();
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const memCountBefore = await db.aiMemories.count();
+    maybeExtractMemories({
+      threadId: memThread.id,
+      threadTitle: '膝盖与替代动作',
+      messages: memMessages,
+      consented: true,
+    });
+    for (let i = 0; i < 100 && getPendingMemories().length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    eq('提炼出了候选', getPendingMemories().length, 1);
+    eq('候选内容来自模型', getPendingMemories()[0]?.content, '左膝做过手术，不做深蹲');
+    eq('候选带上来源会话', getPendingMemories()[0]?.threadTitle, '膝盖与替代动作');
+    eq('提炼请求确实发出去了', extractCalls, 1);
+    eq('提炼这一步一行都没写库', await db.aiMemories.count(), memCountBefore);
+
+    maybeExtractMemories({
+      threadId: memThread.id,
+      threadTitle: '膝盖与替代动作',
+      messages: memMessages,
+      consented: true,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    eq('同一批消息不会重复提炼', extractCalls, 1);
+    eq('候选也没有变成两条', getPendingMemories().length, 1);
+
+    // 已有记忆里的同一条内容不会再作为候选交出来
+    await createAIMemory({ content: '左膝做过手术，不做深蹲', category: 'health' });
+    resetMemoryExtraction();
+    clearPendingMemories();
+    maybeExtractMemories({
+      threadId: memThread.id,
+      threadTitle: '膝盖与替代动作',
+      messages: memMessages,
+      consented: true,
+    });
+    for (let i = 0; i < 100 && extractCalls < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    eq('库里已经有的不再当候选', getPendingMemories().length, 0);
+
+    // 没同意联网，或者只有一问没有一答，都不该发请求
+    const callsNow = extractCalls;
+    resetMemoryExtraction();
+    maybeExtractMemories({
+      threadId: memThread.id,
+      threadTitle: '膝盖与替代动作',
+      messages: memMessages,
+      consented: false,
+    });
+    maybeExtractMemories({
+      threadId: memThread.id,
+      threadTitle: '膝盖与替代动作',
+      messages: memMessages.filter((m) => m.role === 'user'),
+      consented: true,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    eq('不该提炼的时候一个请求都没发', extractCalls, callsNow);
+  } finally {
+    globalThis.fetch = realFetch;
+    resetMemoryExtraction();
+    clearPendingMemories();
+  }
+
   console.log('\n▸ AI 助手：地址规范化');
   eq(
     '剥掉误粘的整条 OpenAI 路径',
@@ -2951,6 +3139,52 @@ async function main() {
 
   const fum = buildFirstUserMessage(richCtx);
   check('首条消息把状态卡包了起来', fum.includes('BMI 22.8') && fum.includes('数据概览结束'));
+
+  // —— 长期记忆：注入顺序、提炼解析 ——
+  const fumWithMemory = buildFirstUserMessage(richCtx, [kneeMemory]);
+  check('带记忆的首条消息同时有状态卡', fumWithMemory.includes('BMI 22.8'));
+  check(
+    '记忆块排在状态卡后面、结束标记前面',
+    fumWithMemory.indexOf('## 长期记忆') > fumWithMemory.indexOf('BMI 22.8') &&
+      fumWithMemory.indexOf('## 长期记忆') < fumWithMemory.indexOf('[数据概览结束'),
+  );
+
+  const parsed = parseMemoryCandidates(
+    '好的，找到这些：\n```json\n' +
+      JSON.stringify([
+        { content: '  只喜欢自由重量  ', category: 'preference' },
+        { content: '只喜欢自由重量', category: 'training' },
+        { content: 'x'.repeat(200), category: 'health' },
+        { content: '夜里十点以后不训练', category: '乱填的' },
+      ]) +
+      '\n```',
+  );
+  eq('只留合法且不重复的两条', parsed.length, 2);
+  eq('内容前后空白被清掉', parsed[0]?.content, '只喜欢自由重量');
+  eq('重复的那条没留下第二遍', parsed[1]?.content, '夜里十点以后不训练');
+  eq('不认识的分类落到其他', parsed[1]?.category, 'other');
+  const capped = parseMemoryCandidates(
+    JSON.stringify(
+      Array.from({ length: 8 }, (_, i) => ({ content: `第 ${i} 条`, category: 'other' })),
+    ),
+  );
+  eq(`最多 ${MAX_MEMORY_CANDIDATES} 条`, capped.length, MAX_MEMORY_CANDIDATES);
+  eq('坏 JSON 返回空数组', parseMemoryCandidates('好的，没有值得记的').length, 0);
+  eq('空数组就是没有候选', parseMemoryCandidates('[]').length, 0);
+
+  const extInput = formatExtractionInput(
+    [
+      { ...m0!, role: 'user', content: '我不喜欢练腿', seq: 1 },
+      { ...m0!, role: 'assistant', content: '那可以多练上肢', seq: 2 },
+    ],
+    [kneeMemory],
+  );
+  check('提炼输入里列了已有记忆', extInput.includes('已经记住的'));
+  check(
+    '已有记忆在对话之前',
+    extInput.indexOf('左膝做过手术') < extInput.indexOf('这次的对话'),
+  );
+  check('对话带上了用户原话', extInput.includes('用户：我不喜欢练腿'));
 
   const histTurns = buildTurns([
     { ...m0!, content: '你好' },
@@ -3709,7 +3943,7 @@ async function main() {
   );
   // 读、写分两张表：写的那张必须每一个都走确认卡，所以这个划分要能精确断言
   eq('只读工具 7 个', AI_READ_TOOLS.length, 7);
-  eq('写工具 14 个', AI_WRITE_TOOLS.length, 14);
+  eq('写工具 15 个', AI_WRITE_TOOLS.length, 15);
   eq('发给模型的是两张表合起来', AI_TOOLS.length, AI_READ_TOOLS.length + AI_WRITE_TOOLS.length);
   check(
     'isWriteTool 认得出每一个写工具',
@@ -3862,7 +4096,8 @@ async function main() {
    * **sets 和 workoutExercises 必须在里面**：`append_to_session` 写的正是这两张表，
    * 而其余写工具一张都不碰它们。少了这两个计数，「弹卡这一刻库里一个字节都没变」
    * 对追加类写操作就是一句空话 —— 它数的那五张表本来就不会变。
-   * **measureTypes 同理**：`create_measure_type` / `update_measure_type` 只碰指标定义表。
+   * **measureTypes 同理**：`create_measure_type` / `update_measure_type` 只碰指标定义表；
+   * aiMemories 是 `save_memory` 唯一会写的表。
    */
   const libCounts = async () =>
     [
@@ -3874,6 +4109,7 @@ async function main() {
       await db.sets.count(),
       await db.workoutExercises.count(),
       (await listMeasureTypes(true)).length,
+      (await listAIMemories()).length,
     ].join('/');
   const cardRow = (rows: { label: string; value: string; from?: string }[], label: string) =>
     rows.find((r) => r.label === label);
@@ -4293,7 +4529,7 @@ async function main() {
   eq(
     '只多了 2 组和 1 个动作块，会话一行都没多（没新建训练）',
     apCountsAfter.map((n, i) => n - (apwCountsBefore[i] ?? 0)).join(','),
-    '0,0,0,0,0,2,1,0',
+    '0,0,0,0,0,2,1,0,0',
   );
 
   const apwDayAfter = await getWorkoutLogInRange(
@@ -4785,6 +5021,63 @@ async function main() {
   });
   const ambGoal = asPlain(await prepareWrite('update_goal_status', { goal: '同名目标', status: 'abandoned' }));
   check('同名目标不猜，把候选交回去', !ambGoal.ok && (ambGoal.body['candidates'] as unknown[])?.length === 2);
+
+  // —— save_memory：确认卡才写，同一条不重复 ——
+  const memCounts = await libCounts();
+  const memLong = asPlain(
+    await prepareWrite('save_memory', {
+      content: 'x'.repeat(MAX_MEMORY_CHARS + 1),
+      category: 'other',
+    }),
+  );
+  check(
+    '超过字数上限不弹卡',
+    !memLong.ok && String(memLong.body['error']).includes(String(MAX_MEMORY_CHARS)),
+  );
+  const memBadCat = asPlain(
+    await prepareWrite('save_memory', { content: '喜欢晨练', category: 'weather' }),
+  );
+  check(
+    '不认识的分类把可选值列出来',
+    !memBadCat.ok && String(memBadCat.body['error']).includes('health'),
+  );
+  const memEmpty = asPlain(
+    await prepareWrite('save_memory', { content: '   ', category: 'other' }),
+  );
+  check('空内容不弹卡', !memEmpty.ok);
+
+  const memoriesBefore = (await listAIMemories()).length;
+  const memIntent = asConfirm(
+    await prepareWrite('save_memory', {
+      content: '习惯早上六点训练',
+      category: 'preference',
+    }),
+  );
+  eq('卡标题说清是记住一件事', memIntent.title, '记住这件事');
+  eq('卡上列了类别和内容', memIntent.rows.map((r) => r.label).join(','), '类别,内容');
+  eq('类别写的是中文', cardRow(memIntent.rows, '类别')?.value, '偏好');
+  eq('确认之前库里一行都没多', await libCounts(), memCounts);
+  const memWrote = await memIntent.apply();
+  check('点了确认才写入', memWrote.ok !== false);
+  eq('只多了一条', (await listAIMemories()).length, memoriesBefore + 1);
+  check(
+    '内容与类别都落库了',
+    (await listAIMemories()).some(
+      (m) => m.content === '习惯早上六点训练' && m.category === 'preference',
+    ),
+  );
+  const memDup = asPlain(
+    await prepareWrite('save_memory', {
+      content: '习惯早上六点训练',
+      category: 'other',
+    }),
+  );
+  check(
+    '同一条内容不再弹卡',
+    String(memDup.body['error']).includes('记过'),
+    String(memDup.body['error']),
+  );
+  eq('重复的那次没有多写一行', (await listAIMemories()).length, memoriesBefore + 1);
 
   // —— 工具结果里不能出现模型配置 ——
   const writeJson = [wroteEx.payload, wroteUpd.payload, wroteLog.payload, wroteGoal.payload]

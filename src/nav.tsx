@@ -37,7 +37,9 @@ export type Route =
    * 自动发的话，StrictMode 的二次挂载会让同一句话发两遍 —— 侧效应必须由手指触发
    */
   | { name: 'ai-chat'; threadId: ID; prefill?: string }
-  | { name: 'ai-providers' };
+  | { name: 'ai-providers' }
+  // 长期记忆：入口在 AI 会话列表上
+  | { name: 'memories' };
 
 const ROOT: Route = { name: 'tabs', tab: 'workout' };
 

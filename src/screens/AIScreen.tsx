@@ -15,9 +15,16 @@ import {
   type AIToolActivity,
   type ConfirmDecision,
 } from '../hooks/useAIChat';
-import { useAIProviders, useAIThread, useAIThreads, useSettings } from '../hooks/useData';
+import {
+  useAIMemories,
+  useAIProviders,
+  useAIThread,
+  useAIThreads,
+  useSettings,
+} from '../hooks/useData';
 import { useSpeechInput } from '../hooks/useSpeechInput';
 import { formatAIStateCard } from '../lib/aiContext';
+import { maybeExtractMemories, usePendingMemories } from '../lib/memoryCandidates';
 import { humanDay } from '../lib/date';
 import {
   IMPORT_ACCEPT,
@@ -178,6 +185,9 @@ export function AIThreadsScreen() {
   const list = providers ?? [];
   const active = list.find((p) => p.isActive);
   const lockRef = useRef(false);
+  const memories = useAIMemories();
+  const pendingMemories = usePendingMemories();
+  const savedCount = memories?.length ?? 0;
 
   const openNew = (question?: string) => {
     // 连点两下会建出两个空会话 —— state 更新是异步的，挡不住第二次点击
@@ -278,6 +288,44 @@ export function AIThreadsScreen() {
           </div>
         )}
 
+        {pendingMemories.length > 0 && (
+          <button
+            className="card"
+            style={{
+              width: '100%',
+              marginTop: 14,
+              textAlign: 'left',
+              borderColor: 'var(--accent)',
+            }}
+            onClick={() => nav.push({ name: 'memories' })}
+          >
+            <div className="row__title">
+              有 {pendingMemories.length} 条记忆等你确认
+            </div>
+            <div className="row__sub" style={{ marginTop: 4 }}>
+              刚从聊过的内容里提炼出来，勾选之后才会记住。
+            </div>
+          </button>
+        )}
+
+        {savedCount > 0 && (
+          <div className="card card--flush" style={{ marginTop: 14 }}>
+            <button
+              className="row row--tap"
+              style={{ width: '100%', textAlign: 'left' }}
+              onClick={() => nav.push({ name: 'memories' })}
+            >
+              <div className="row__main">
+                <div className="row__title">长期记忆</div>
+                <div className="row__sub">
+                  助手记住的 {savedCount} 条事实，每次对话都会带上
+                </div>
+              </div>
+              <span className="row__chevron">›</span>
+            </button>
+          </div>
+        )}
+
         {active !== undefined && (
           <div style={{ marginTop: 14, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.7 }}>
             {/* 句号收在按钮前面。写成「去 [模型配置] 。」的话，按钮两侧的间隙会把句号
@@ -354,6 +402,33 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   useEffect(() => {
     if (chat.streaming) stopSpeech();
   }, [chat.streaming, stopSpeech]);
+
+  /**
+   * 离开会话时才提炼长期记忆。用 ref 存最新状态：卸载的 cleanup 读到的是
+   * 最后一次渲染的值，而不是 effect 创建时的旧值。会话被删掉时 thread 先变
+   * undefined，这里自然置空，不会为一个已经删掉的会话提炼候选。
+   */
+  const extractRef = useRef<{
+    threadTitle: string;
+    messages: AIMessage[];
+    consented: boolean;
+  } | null>(null);
+  extractRef.current =
+    thread !== undefined && settings !== undefined
+      ? {
+          threadTitle: thread.title,
+          messages: chat.messages ?? [],
+          consented: settings.aiConsentedAt != null,
+        }
+      : null;
+
+  useEffect(() => {
+    return () => {
+      const input = extractRef.current;
+      if (input === null) return;
+      maybeExtractMemories({ threadId, ...input });
+    };
+  }, [threadId]);
 
   const onScroll = () => {
     const el = listRef.current;

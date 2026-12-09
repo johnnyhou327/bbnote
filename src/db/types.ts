@@ -370,6 +370,42 @@ export interface AIMessage extends BaseEntity {
   toolCalls?: AIToolCallRecord[];
 }
 
+/** 长期记忆的分类。只影响展示和排序，不参与匹配 */
+export type AIMemoryCategory = 'profile' | 'preference' | 'training' | 'health' | 'other';
+
+export const AI_MEMORY_CATEGORIES = [
+  'profile',
+  'preference',
+  'training',
+  'health',
+  'other',
+] as const;
+
+/** 一条记忆的字符上限。一句话能说清的事，不该写成一篇文章 */
+export const MAX_MEMORY_CHARS = 120;
+
+export const AI_MEMORY_CATEGORY_LABEL: Record<AIMemoryCategory, string> = {
+  profile: '关于我',
+  preference: '偏好',
+  training: '训练',
+  health: '身体',
+  other: '其他',
+};
+
+/**
+ * 一条长期记忆：用户**确认过**的、值得每次对话都带上的一句话事实。
+ *
+ * 它不存工具结果、不存训练数字 —— 那些数据每轮从状态卡和工具里取，永远最新。
+ * 这里只存「模型猜不到、必须问一次就记住」的东西：伤病史、器械条件、作息、
+ * 称呼、明确说过的偏好。写入前一定经过确认卡或记忆页，模型不能自己塞进来。
+ */
+export interface AIMemory extends BaseEntity {
+  content: string;
+  category: AIMemoryCategory;
+  /** 从哪次对话里提炼出来的。手动添加、或来源会话已删时为 null */
+  sourceThreadId: ID | null;
+}
+
 /** 全局设置，单例 */
 export interface AppSettings {
   id: 'singleton';
@@ -442,11 +478,13 @@ export interface BackupFile {
     // 那个类型定义在文件上方，跟这里缺席是同一件事的两面。
     aiThreads: AIThread[];
     aiMessages: AIMessage[];
+    // v4 新增。v1~v3 的备份里没有，导入时按空数组处理
+    aiMemories: AIMemory[];
   };
 }
 
-/** v3：AI 助手（模型配置 + 对话记录） */
-export const SCHEMA_VERSION = 3;
+/** v4：长期记忆（AI 助手记住用户确认过的事实） */
+export const SCHEMA_VERSION = 4;
 
 /**
  * 肌群的**规范顺序**：胸 背 肩 腿 臀 手臂 核心 有氧 其他。

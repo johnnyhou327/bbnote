@@ -54,6 +54,8 @@ import {
   LLM_PROTOCOL_LABEL,
   SCHEMA_VERSION,
   SINGLE_COMPONENT_KEY,
+  type AIMemory,
+  type AIMemoryCategory,
   type AIMessage,
   type AIToolCallRecord,
   type AIMessageFinish,
@@ -2120,6 +2122,61 @@ export async function deleteAIMessage(id: ID): Promise<void> {
 }
 
 // ─────────────────────────────────────────────────────────
+// AI 助手：长期记忆
+// ─────────────────────────────────────────────────────────
+
+/** 活着的记忆，新→旧。整表几十行，读进内存排序就够 */
+export async function listAIMemories(): Promise<AIMemory[]> {
+  const all = await db.aiMemories.toArray();
+  return all.filter((m) => !m.deletedAt).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function createAIMemory(input: {
+  content: string;
+  category: AIMemoryCategory;
+  sourceThreadId?: ID | null;
+}): Promise<AIMemory> {
+  const content = input.content.replace(/\s+/g, ' ').trim();
+  if (content === '') throw new Error('记忆内容不能为空');
+  const t = now();
+  const memory: AIMemory = {
+    id: newId(),
+    content,
+    category: input.category,
+    sourceThreadId: input.sourceThreadId ?? null,
+    createdAt: t,
+    updatedAt: t,
+    deletedAt: null,
+  };
+  await db.aiMemories.add(memory);
+  return memory;
+}
+
+export async function updateAIMemory(
+  id: ID,
+  patch: { content?: string; category?: AIMemoryCategory },
+): Promise<void> {
+  const existing = await db.aiMemories.get(id);
+  if (!existing || existing.deletedAt) return;
+  const next: Partial<AIMemory> = { updatedAt: now() };
+  if (patch.content !== undefined) {
+    const content = patch.content.replace(/\s+/g, ' ').trim();
+    if (content === '') throw new Error('记忆内容不能为空');
+    next.content = content;
+  }
+  if (patch.category !== undefined) next.category = patch.category;
+  await db.aiMemories.update(id, next);
+}
+
+/** 用户删除一条记忆。软删除，和别处一样；备份里也带着 deletedAt */
+export async function deleteAIMemory(id: ID): Promise<void> {
+  const existing = await db.aiMemories.get(id);
+  if (!existing || existing.deletedAt) return;
+  const t = now();
+  await db.aiMemories.update(id, { deletedAt: t, updatedAt: t });
+}
+
+// ─────────────────────────────────────────────────────────
 // AI 助手：上下文快照
 // ─────────────────────────────────────────────────────────
 
@@ -2453,6 +2510,7 @@ export async function exportBackup(): Promise<BackupFile> {
     measures,
     aiThreads,
     aiMessages,
+    aiMemories,
   ] = await Promise.all([
     db.exercises.toArray(),
     db.sessions.toArray(),
@@ -2464,6 +2522,7 @@ export async function exportBackup(): Promise<BackupFile> {
     db.measures.toArray(),
     db.aiThreads.toArray(),
     db.aiMessages.toArray(),
+    db.aiMemories.toArray(),
   ]);
   return {
     format: 'bbnote-backup',
@@ -2486,6 +2545,7 @@ export async function exportBackup(): Promise<BackupFile> {
       measures,
       aiThreads,
       aiMessages,
+      aiMemories,
     },
     // ⚠️ 上面**没有 aiProviders**，这是刻意的：备份是一个会被用户存进
     // iCloud Drive、随手分享出去的 JSON，而 API Key 一旦进去就跟着到处跑。
@@ -2531,6 +2591,7 @@ export async function importBackup(backup: BackupFile): Promise<ImportResult> {
       db.measures,
       db.aiThreads,
       db.aiMessages,
+      db.aiMemories,
     ],
     async () => {
       const tables: [string, { put: (v: never) => Promise<unknown> }, unknown[]][] = [
@@ -2547,6 +2608,8 @@ export async function importBackup(backup: BackupFile): Promise<ImportResult> {
         // aiProviders 不在这张表里，也不该被加进来 —— 见 exportBackup
         ['aiThreads', db.aiThreads as never, backup.data.aiThreads ?? []],
         ['aiMessages', db.aiMessages as never, backup.data.aiMessages ?? []],
+        // v4 的长期记忆；旧备份没有这一项，?? [] 兜住
+        ['aiMemories', db.aiMemories as never, backup.data.aiMemories ?? []],
       ];
       for (const [name, table, incoming] of tables) {
         counts[name] = incoming.length;

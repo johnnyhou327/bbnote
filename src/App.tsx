@@ -15,6 +15,7 @@ import { GoalsScreen } from './screens/GoalsScreen';
 import { HistoryScreen, SessionDetailScreen } from './screens/HistoryScreen';
 import { LogScreen } from './screens/LogScreen';
 import { MeasureDetailScreen, MeasureTypesScreen } from './screens/MeasuresScreen';
+import { MemoriesScreen } from './screens/MemoriesScreen';
 import { ProgressScreen } from './screens/ProgressScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { SetupScreen } from './screens/SetupScreen';
@@ -73,6 +74,8 @@ function CurrentScreen() {
       return <AIChatScreen threadId={route.threadId} />;
     case 'ai-providers':
       return <AIProvidersScreen />;
+    case 'memories':
+      return <MemoriesScreen />;
     case 'tabs':
       return <TabScreen tab={route.tab} />;
     default:

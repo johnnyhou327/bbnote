@@ -1,6 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
 import type {
+  AIMemory,
   AIMessage,
   AIProvider,
   AIThread,
@@ -22,6 +23,7 @@ import {
   getLastSessionTemplate,
   getTrackedRecords,
   getTrainingStats,
+  listAIMemories,
   listAIMessages,
   listAIProviders,
   listAIThreads,
@@ -234,6 +236,11 @@ export function useAIThreads(): AIThread[] | undefined {
 
 export function useAIThread(id: ID | undefined): AIThread | undefined {
   return useLiveQuery(async () => (id ? getAIThread(id) : undefined), [id]);
+}
+
+/** 长期记忆，新→旧 */
+export function useAIMemories(): AIMemory[] | undefined {
+  return useLiveQuery(() => listAIMemories(), []);
 }
 
 /** 一个会话的全部消息，已按 seq 升序 */
