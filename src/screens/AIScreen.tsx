@@ -16,6 +16,7 @@ import {
   type ConfirmDecision,
 } from '../hooks/useAIChat';
 import { useAIProviders, useAIThread, useAIThreads, useSettings } from '../hooks/useData';
+import { useSpeechInput } from '../hooks/useSpeechInput';
 import { formatAIStateCard } from '../lib/aiContext';
 import { humanDay } from '../lib/date';
 import { useNav } from '../nav';
@@ -314,6 +315,9 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   const [ctxOpen, setCtxOpen] = useState(false);
   const [ctx, setCtx] = useState<string | null>(null);
 
+  // 语音识别出来的文字直接替换草稿；用户自己打字时 stop()，避免两边抢输入框
+  const speech = useSpeechInput(setDraft);
+
   const listRef = useRef<HTMLDivElement>(null);
   /** 用户往回翻的时候别把他拽回底部 */
   const stickRef = useRef(true);
@@ -326,6 +330,13 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     el.scrollTop = el.scrollHeight;
   }, [chat.messages, chat.partial]);
 
+  // 重试等不经过 submit 的发送入口也要把麦克风关掉，否则识别结果会继续
+  // 改刚被清空的输入框
+  const stopSpeech = speech.stop;
+  useEffect(() => {
+    if (chat.streaming) stopSpeech();
+  }, [chat.streaming, stopSpeech]);
+
   const onScroll = () => {
     const el = listRef.current;
     if (!el) return;
@@ -335,6 +346,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   const canSend = active !== undefined && thread !== undefined;
 
   const fire = (text: string) => {
+    speech.stop();
     setDraft('');
     // 不接住的话，任何一次 rejection 都会变成 Node 的 unhandled rejection
     void chat.send(text).catch((err) => console.warn('AI 发送失败', err));
@@ -343,6 +355,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   const submit = () => {
     const t = draft.trim();
     if (t === '' || !canSend || chat.streaming) return;
+    speech.stop();
     // 第一次联网前必须明确同意。aiConsentedAt 为空时一个请求都不发
     if (settings?.aiConsentedAt == null) {
       setPending(t);
@@ -475,7 +488,21 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
         </div>
       )}
 
+      {speech.error !== null && <div className="chat__hint">{speech.error}</div>}
+
       <div className="chat-composer">
+        {speech.supported && (
+          <button
+            className={`btn btn--ghost chat__mic${speech.listening ? ' chat__mic--on' : ''}`}
+            style={{ flexShrink: 0, minHeight: 44 }}
+            aria-label={speech.listening ? '停止语音输入' : '语音输入'}
+            aria-pressed={speech.listening}
+            disabled={!canSend || speech.busy || chat.streaming}
+            onClick={() => speech.toggle(draft)}
+          >
+            <AppIcon name="mic" size={22} />
+          </button>
+        )}
         <textarea
           className="input chat__textarea"
           value={draft}
@@ -483,7 +510,11 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           rows={1}
           placeholder={canSend ? '问点什么…' : '先配置一个模型'}
           disabled={!canSend}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            // 识别途中用户伸手改了字：以手打的为准，否则下一个 partial 会把他改的覆盖掉
+            if (speech.listening) speech.stop();
+            setDraft(e.target.value);
+          }}
         />
         {chat.streaming ? (
           <button
@@ -511,7 +542,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           title="这是本应用第一次联网"
           message={`接下来会把一张训练与身体的状态卡（最近几周的训练量、最近一次训练、主要纪录和进行中的目标）发送到「${
             active?.label ?? '未配置'
-          }」，用于生成回复。回答需要更精确的数据时，它还会自己去查这台设备上的训练与身体记录 —— 范围是任意日期，读不到模型配置和 API Key。它也会**提议**改动（比如往动作库里加一个动作、补录一次训练）：这类改动每次都会先给你看一张确认卡，你点了确认才会写入，取消就什么都不写。AI 建议仅供参考，不能替代医生或教练，身体不适请就医。`}
+          }」，用于生成回复。回答需要更精确的数据时，它还会自己去查这台设备上的训练与身体记录 —— 范围是任意日期，读不到模型配置和 API Key。它也会**提议**改动（比如往动作库里加一个动作、补录一次训练）：这类改动每次都会先给你看一张确认卡，你点了确认才会写入，取消就什么都不写。如果用语音输入，音频会交给系统语音识别处理（可能由 Apple 完成识别），识别出的文字只填进输入框、不会自动发出。AI 建议仅供参考，不能替代医生或教练，身体不适请就医。`}
           confirmLabel="同意并发送"
           onConfirm={() => {
             const t = pending;

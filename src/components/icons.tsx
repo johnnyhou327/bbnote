@@ -22,7 +22,8 @@ export type IconName =
   | 'warning'
   | 'check'
   | 'settings'
-  | 'phone';
+  | 'phone'
+  | 'mic';
 
 export function AppIcon({
   name,
@@ -184,6 +185,16 @@ export function AppIcon({
           <path d="M7.5 3.5h9a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V5a1.5 1.5 0 0 1 1.5-1.5z" />
           <path d="M12 7v5.5" />
           <path d="M9.8 10.3 12 12.5l2.2-2.2" />
+        </svg>
+      );
+
+    case 'mic':
+      // 一支立着的麦克风：话筒 + 下方半圆托 + 一根短杆
+      return (
+        <svg {...common}>
+          <rect x="9" y="3" width="6" height="11" rx="3" />
+          <path d="M5.5 11a6.5 6.5 0 0 0 13 0" />
+          <path d="M12 17.5V21" />
         </svg>
       );
 

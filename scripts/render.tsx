@@ -130,6 +130,9 @@ const { buildSessionLabels } = await import('../src/lib/sessionLabel');
 // 平台标志的写入口。不在这里自己拼 '__bbnote_isNative' 字符串 ——
 // 名字一旦改了，测试会安静地继续测网页分支，而不是报错
 const { setNative } = await import('../src/lib/platform');
+// 语音输入在原生才有。测试里注入一个桩，让「说话 → 文字进输入框 → 停止」
+// 这条交互在 jsdom 里也能走完；不注入时按钮不该出现
+const { setSpeechBackend } = await import('../src/lib/speech');
 // 版本号（构建期由 vite 的 define 注入）。这里 import 而不是写死字符串：
 // 断言要证明的是「设置页读的是注入进来的那个值」，不是「等于 1.3.0」
 const { APP_VERSION } = await import('../src/lib/version');
@@ -2709,6 +2712,39 @@ async function main() {
 
   console.log('\n▸ AI 助手');
   await step('AI 助手', async () => {
+    // 语音输入的桩必须在 AI 页挂载**之前**注入：能力探测是挂载时读一次的
+    let speechPartial: ((matches: string[]) => void) | null = null;
+    let speechState: ((status: string) => void) | null = null;
+    let speechStartError: string | null = null;
+    const speechCalls = {
+      starts: [] as { language: string; maxResults: number; partialResults: boolean }[],
+      stops: 0,
+      removed: 0,
+    };
+    setSpeechBackend({
+      available: async () => ({ available: true }),
+      checkPermissions: async () => ({ speechRecognition: 'granted' }),
+      requestPermissions: async () => ({ speechRecognition: 'granted' }),
+      start: async (options) => {
+        speechCalls.starts.push(options);
+        if (speechStartError !== null) throw new Error(speechStartError);
+        speechState?.('started');
+      },
+      stop: async () => {
+        speechCalls.stops += 1;
+        speechState?.('stopped');
+      },
+      onPartial: (cb) => {
+        speechPartial = cb;
+      },
+      onState: (cb) => {
+        speechState = cb;
+      },
+      removeListeners: async () => {
+        speechCalls.removed += 1;
+      },
+    });
+
     // 先用 repo 把配置、会话、消息都摆好。界面负责的是渲染和交互，
     // 让它自己走一遍「新建配置」的表单只会把这一段变成表单测试
     const prov = await createAIProvider({
@@ -2875,6 +2911,61 @@ async function main() {
     // 重试是「删掉失败的那条再重来」，所以总数不变而不是多一条
     eq('失败的那条被替换掉了，条数不变', (await listAIMessages(thread.id)).length, beforeRetry);
 
+    // ── 语音输入：说出来的话填进输入框，不自动发送 ──
+    check(
+      '有语音后端时显示麦克风',
+      rootEl.querySelector('button[aria-label="语音输入"]') !== null,
+    );
+    await typeIntoTextarea('输入消息', '补充：');
+    await clickAria('语音输入');
+    const micStartOk = await waitFor(() => speechCalls.starts.length === 1);
+    check('点了麦克风就开始识别', micStartOk);
+    eq('识别语言是中文', speechCalls.starts[0]?.language, 'zh-CN');
+    eq('只要一条结果', speechCalls.starts[0]?.maxResults, 1);
+    eq('要中间结果才能边说边看', speechCalls.starts[0]?.partialResults, true);
+    await settle();
+    check(
+      '识别中按钮变成停止',
+      rootEl.querySelector('button[aria-label="停止语音输入"]') !== null,
+    );
+
+    const boxNow = () =>
+      (rootEl.querySelector('textarea[aria-label="输入消息"]') as HTMLTextAreaElement | null)
+        ?.value ?? '';
+    await act(async () => {
+      speechPartial?.(['我最近']);
+    });
+    await settle();
+    eq('识别结果接在已经打好的字后面', boxNow(), '补充：我最近');
+    await act(async () => {
+      speechPartial?.(['我最近三个月进步了吗']);
+    });
+    await settle();
+    eq('第二次 partial 是整句，替换而不是叠加', boxNow(), '补充：我最近三个月进步了吗');
+    eq('识别过程中没有自动发送', (await listAIMessages(thread.id)).length, beforeRetry);
+
+    await clickAria('停止语音输入');
+    eq('再点一下会让系统停止', speechCalls.stops, 1);
+    check('停止后识别出来的文字还在', boxNow() === '补充：我最近三个月进步了吗');
+    check('按钮变回麦克风', rootEl.querySelector('button[aria-label="语音输入"]') !== null);
+
+    // 失败路径：系统把权限拒了，界面得给一句能照着做的话
+    speechStartError = 'Permission denied';
+    await clickAria('语音输入');
+    const speechErrOk = await waitFor(() => has('没有语音识别或麦克风的权限'));
+    check('语音权限被拒时说清去哪儿开', speechErrOk, text().slice(-160));
+    speechStartError = null;
+    await typeIntoTextarea('输入消息', '');
+
+    // 没有语音能力的环境（网页版、模拟器或旧系统）不显示这颗按钮
+    setSpeechBackend(null);
+    await clickAria('返回');
+    await click('我最近三个月进步了吗？');
+    check(
+      '没有语音能力时不显示麦克风',
+      rootEl.querySelector('button[aria-label="语音输入"]') === null,
+    );
+
     // ── 配置被删 / 没有启用的配置 ──
     await deleteAIProvider(prov.id);
     await settle();
@@ -2903,6 +2994,7 @@ async function main() {
   });
   // 无论上面哪一步抛了异常，桩都必须拆掉
   restoreFetch();
+  setSpeechBackend(null);
 
   console.log('\n▸ AI 助手：工具调用');
   await step('AI 助手：工具调用', async () => {

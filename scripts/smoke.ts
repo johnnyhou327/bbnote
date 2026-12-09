@@ -126,6 +126,14 @@ import {
   type AIContextSnapshot,
 } from '../src/lib/aiContext';
 import {
+  SPEECH_LANGUAGE,
+  composeSpeechText,
+  isSpeechSupported,
+  setSpeechBackend,
+  speechErrorMessage,
+  type SpeechBackend,
+} from '../src/lib/speech';
+import {
   LLMError,
   applyToolCallDelta,
   buildRequest,
@@ -5145,6 +5153,96 @@ async function main() {
     'Info.plist 的版本字段仍然引用 $(MARKETING_VERSION) / $(CURRENT_PROJECT_VERSION)',
     plistText.includes('<string>$(MARKETING_VERSION)</string>') &&
       plistText.includes('<string>$(CURRENT_PROJECT_VERSION)</string>'),
+  );
+
+  // ─────────────────────────────────────────────────────────
+  // 语音输入
+  //
+  // 插件本身只能在真机上跑，这里测的是我们自己的那层壳：能力探测、
+  // 识别文本怎么和已经打好的字拼起来、系统报错翻成人话。
+  // 系统识别每次给的是「整句话到目前为止」，所以拼接必须替换而不是追加 ——
+  // 写成加法的话，输入框会变成「我我最近我最近三」。
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 语音输入');
+
+  check('Node 里默认没有语音能力', isSpeechSupported() === false);
+  check('识别语言是中文', SPEECH_LANGUAGE === 'zh-CN');
+
+  const fakeSpeech: SpeechBackend = {
+    available: async () => ({ available: true }),
+    checkPermissions: async () => ({ speechRecognition: 'granted' }),
+    requestPermissions: async () => ({ speechRecognition: 'granted' }),
+    start: async () => {},
+    stop: async () => {},
+    onPartial: () => {},
+    onState: () => {},
+    removeListeners: async () => {},
+  };
+  setSpeechBackend(fakeSpeech);
+  check('注入 backend 后能力检查为真', isSpeechSupported() === true);
+  setSpeechBackend(null);
+  check('撤回注入后能力检查恢复为假', isSpeechSupported() === false);
+
+  eq('空草稿直接说一句', composeSpeechText('', '帮我看下体重'), '帮我看下体重');
+  eq(
+    '中文和中文之间不插空格',
+    composeSpeechText('帮我看下', '最近的体重趋势'),
+    '帮我看下最近的体重趋势',
+  );
+  eq(
+    '中文接英文要留空格',
+    composeSpeechText('帮我看下', 'PR 是多少'),
+    '帮我看下 PR 是多少',
+  );
+  eq(
+    '英文和英文之间要留空格',
+    composeSpeechText('check my', 'deadlift PR'),
+    'check my deadlift PR',
+  );
+  eq(
+    '英文接中文要留空格',
+    composeSpeechText('check', '体重'),
+    'check 体重',
+  );
+  eq(
+    '草稿尾部空白先清掉',
+    composeSpeechText('帮我看下  ', '体重'),
+    '帮我看下体重',
+  );
+  eq('识别结果为空时保留原草稿', composeSpeechText('原来的字', '   '), '原来的字');
+  // 这条是替换语义的探测器：两次 partial 都以同一个 base 拼接，
+  // 第二次是整句的完整版，结果里不能出现「我最近我最近」
+  const partial1 = composeSpeechText('前缀：', '我最近');
+  const partial2 = composeSpeechText('前缀：', '我最近三个月进步了吗');
+  eq('第一次 partial 接在草稿后面', partial1, '前缀：我最近');
+  eq('第二次 partial 用完整句替换', partial2, '前缀：我最近三个月进步了吗');
+  check('结果里没有把两次识别叠起来', !partial2.includes('我最近我最近'));
+
+  check(
+    '权限被拒翻译成去设置里打开',
+    speechErrorMessage(new Error('Permission denied')).includes('设置'),
+  );
+  check(
+    '没听清翻译成再说一次',
+    speechErrorMessage('no speech detected').includes('再说一次'),
+  );
+  check(
+    '网络错误翻译成检查连接',
+    speechErrorMessage(new Error('Network error')).includes('网络'),
+  );
+  check(
+    '认不出来的错误保留原文',
+    speechErrorMessage(new Error('boom 42')).includes('boom 42'),
+  );
+  check('空错误也有兜底文案', speechErrorMessage(null).includes('失败'));
+
+  check(
+    'Info.plist 有语音识别用途说明',
+    plistText.includes('<key>NSSpeechRecognitionUsageDescription</key>'),
+  );
+  check(
+    'Info.plist 有麦克风用途说明',
+    plistText.includes('<key>NSMicrophoneUsageDescription</key>'),
   );
 
   // ─────────────────────────────────────────────────────────

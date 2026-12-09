@@ -38,6 +38,12 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<!-- 语音输入用的是 iOS 自带的语音识别：麦克风收音，识别结果只填进输入框，
+	     不会自动发送。没有这两条说明，点麦克风的瞬间系统会直接杀掉 App -->
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>语音输入需要把你说的话转成文字，只用来填写聊天输入框。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>点击麦克风后需要收音，把语音转成文字填进输入框。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
