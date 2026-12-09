@@ -8,17 +8,15 @@ import type {
   MuscleGroup,
   Sex,
 } from '../db/types';
-import {
-  DERIVED_AGG_LABEL,
-  GOAL_METRIC_LABEL,
-  GOAL_METRIC_UNIT,
-  MUSCLE_GROUP_LABEL,
-} from '../db/types';
-import { goalAchieved } from './calc';
+import { GOAL_METRIC_LABEL, GOAL_METRIC_UNIT, MUSCLE_GROUP_LABEL } from '../db/types';
 import type { ChatTurn } from './llm';
 
 /**
- * 送给模型的「用户数据」文本。
+ * 送给模型的「用户数据」—— 一张几百字的状态卡。
+ *
+ * 它不是一份报告，只是「该去查什么」的索引：今天、最近的身体数字、最近
+ * 几周的训练量、最近一次训练、几项主要纪录、进行中的目标。逐组明细、
+ * 完整历史、全部纪录都在本机库里，模型需要时用工具现查。
  *
  * 分成「repo 采集、lib 格式化」两半，是为了让这里的每一行输出都能脱离
  * Dexie 单测到字符级 —— 这段文本会被真的发出去，也是用户点「ⓘ」时看到的
@@ -26,29 +24,37 @@ import type { ChatTurn } from './llm';
  */
 
 /**
- * 上下文里各段的条数上限。集中放在这里，好按实际效果调。
+ * 快照各段的条数上限。集中放在这里，好按实际效果调。
  * repo 采集时按它取数，格式化时按它输出。
+ *
+ * 这些数字刻意压得很小：状态卡不是训练报告，多出来的每一行都是每轮
+ * 重复付的 token。练了两年的库也不该让用户每问一句都买一份全文。
  */
 export const AI_CONTEXT_LIMITS = {
-  weeks: 8,
-  weightLog: 8,
-  records: 8,
-  sessions: 6,
-  /** 一次训练的典型动作数是 4–6，取 6 是为了让常见训练完整呈现 */
-  exercisesPerSession: 6,
-  measures: 6,
+  /** 状态卡只显示最近 3 周；更早的用 get_training_stats 查 */
+  weeks: 3,
+  /** 状态卡不展开体重流水；趋势单独算，明细用 get_body_metrics 查 */
+  weightLog: 1,
+  /** 只展示练得最多的前 3 个动作的纪录 */
+  records: 3,
+  /** 只展示最近 1 次训练 */
+  sessions: 1,
+  /** 最近一次训练最多列 3 个动作 */
+  exercisesPerSession: 3,
+  /** 只列指标名，数值让模型去查 */
+  measures: 4,
   /** 「其他指标」往回看的日历天数 */
   measureDays: 90,
 };
 
 /**
- * 「用户数据」段的硬上限。
+ * 状态卡的硬上限。
  *
  * 不是洁癖：这一段会占掉每次请求的输入 token，而一次对话每轮都要重发。
- * 没有上限的话，练了两年的库会长到几万字，用户每问一句都在为一份自己
- * 没看过的报告付钱。
+ * 上限越紧，模型越会去用工具；但也不能小到连「最近练了什么、目标是什么」
+ * 都装不下。1400 字大约是原来 4000 字摘要的三分之一。
  */
-export const MAX_CONTEXT_CHARS = 4000;
+export const MAX_STATE_CARD_CHARS = 1400;
 
 /**
  * 历史窗口。按条数和字符数双限，谁先到算谁。
@@ -170,8 +176,8 @@ export function buildSystemPrompt(): string {
     '',
     '规则：',
     '1. 只根据「用户数据」和工具返回的结果说话。没有的，直接说没有记录，不要推测，更不要编造历史成绩。',
-    '2. 你能调用工具查本机数据库里的真实记录。摘要只是概览：凡是要精确数字的问题 —— 某一组的具体重量次数、某一天或某段日期的明细、某个动作的完整历史、个人纪录 —— 都必须先调工具查，不要拿摘要里的值当答案。',
-    '3. 摘要里「N组（最重一组 X kg×Y）」只说明最重的那一组是 X×Y，**不代表 N 组都是 X×Y**。用户问「做了哪几组」时要逐组列出，用工具查。',
+    '2. 你能调用工具查本机数据库里的真实记录。「用户数据」只是一张很小的状态卡：凡是要精确数字的问题 —— 某一组的具体重量次数、某一天或某段日期的明细、某个动作的完整历史、全部个人纪录 —— 都必须先调工具查，不要拿卡里的概览当答案。卡里列出的「最重一组」只能按原样引用（带上日期），不能当成每一组都这样。',
+    '3. 状态卡里「N组（最重一组 X kg×Y）」只说明最重的那一组是 X×Y，**不代表 N 组都是 X×Y**。用户问「做了哪几组」时要逐组列出，用工具查。',
     '4. 引用纪录、容量、体重时带上日期和单位，写清是哪个动作。',
     '5. 用中文回答，简洁口语化，先给结论再给理由。不要用 Markdown 表格（手机上显示不下），列表最多 5 条。',
     '6. 用户要训练计划时，先确认每周能练几天、有没有伤病，再给方案，不要一上来给一份 12 周的完整计划。',
@@ -188,24 +194,26 @@ export function buildSystemPrompt(): string {
     '17. 目标有四种状态：进行中、已达标（数据到了、用户还没收进成就）、已达成（已归档）、已放弃。**达成是锁存的**：一个目标达标过就不会因为之后的体重/成绩回弹变回进行中，所以你看到「已达成、当前值又低于目标」是正常的，不要提示用户「目标又没达成了」。已达成/已放弃的目标只用于复盘，不要催进度，也不要把它们当成正在进行的计划。',
     '18. 用户要复盘一个已结束的目标时，把目标本身（指标、起点、目标值、实际用了多少天、提前还是超期）、他的回顾备注、以及同期训练一起看：先引用数据，再说观察，最后给一两条下次可以试的做法。不要给分数，也不要说「你本可以」这种事后诸葛亮的话。',
     '19. 回顾备注是用户自己写的一段文字，有多次修改记录。**想改它之前先把当前内容念给他听**，改完的版本要一字不差地和他说清楚（`set_goal_review` 的确认卡上就是这么写的），不要概括成「我帮你润色了一下」。',
+    '20. 状态卡不是完整档案：更早的训练、逐组明细、完整体重/围度历史、全部个人纪录、已结束目标的回顾都不在里面。用户问到这些时先调工具，不要因为卡里没写就说「没有记录」；工具能查任意日期。',
   ].join('\n');
 }
 
 /**
- * 把数据作为**一次性首条 user 消息**拼进去，而不是塞进 system：
+ * 把状态卡作为**一次性首条 user 消息**拼进去，而不是塞进 system：
  * system 在各家协议里的位置和权限规则都不一样（Anthropic 是顶层字段，
  * OpenAI 是 messages[0]），首条 user 消息则两边都吃。这段也不落库、
  * 每轮重新生成 —— 所以模型每一轮看到的都是最新数据。
  */
 export function buildFirstUserMessage(context: string): string {
-  return `[以下是用户的最新数据，每次对话都会重新生成]\n${context}\n[数据结束。下面是正常的对话]`;
+  return `[以下是用户的最新数据概览（状态卡），每次对话都会重新生成；精确数据请用工具查]\n${context}\n[数据概览结束。下面是正常的对话]`;
 }
 
-interface ContextView {
-  exercisesPerSession: number;
-  records: number;
-  weightLog: number;
+/** 状态卡的降级视图：超长时按这个顺序往下砍 */
+interface StateView {
   weeks: number;
+  exercises: number;
+  records: number;
+  goals: number;
 }
 
 /** 一位小数，去掉浮点尾巴 */
@@ -224,77 +232,53 @@ function group(n: number): string {
   return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-/** '2026-09-20' → '09-20'。上下文里全是同年日期，年份是噪声 */
+/** '2026-09-20' → '09-20'。状态卡里全是同年日期，年份是噪声 */
 function md(date: DateStr): string {
   return date.length >= 10 ? date.slice(5) : date;
 }
 
 /**
- * 压成一行并截断。回顾备注是用户写的自由文本，可能带换行 ——
- * 原样塞进摘要会把列表结构撑乱，模型也会把换行读成新的条目
+ * 状态卡。长度超出上限时按「最不重要先砍」逐条降级：
+ * 最近一次训练的动作数 → 个人纪录 → 进行中的目标 → 周数。
+ * 但无论怎么砍，都会明确写出「还有什么要用工具查」。
  */
-function oneLine(s: string, max: number): string {
-  const flat = s.replace(/\s+/g, ' ').trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-}
+export function formatAIStateCard(snap: AIContextSnapshot): string {
+  const view: StateView = { weeks: 3, exercises: 3, records: 3, goals: 4 };
+  let text = renderState(snap, view);
 
-/** 被截断的小节要说明截掉了多少，否则模型会以为自己看到了全部 */
-function omitted(shown: number, total: number): string {
-  const n = total - shown;
-  return n > 0 ? `（已省略 ${n} 条）` : '';
-}
-
-/**
- * 格式化。长度超出上限时按「最不重要先砍」逐条降级：
- * 每场训练的动作数 → 个人纪录条数 → 体重记录条数 → 周数。
- * 顺序是刻意的：动作明细只是佐证，而周训练量是「我最近练得够不够」的
- * 主要依据，最后一个才动。
- */
-export function formatAIContext(snap: AIContextSnapshot): string {
-  const view: ContextView = {
-    exercisesPerSession: AI_CONTEXT_LIMITS.exercisesPerSession,
-    records: snap.records.length,
-    weightLog: snap.weightLog.length,
-    weeks: snap.weeks.length,
-  };
-
-  let text = render(snap, view);
-
-  const steps: { key: keyof ContextView; floor: number }[] = [
-    { key: 'exercisesPerSession', floor: 1 },
+  const steps: { key: keyof StateView; floor: number }[] = [
+    { key: 'exercises', floor: 1 },
     { key: 'records', floor: 0 },
-    { key: 'weightLog', floor: 0 },
-    { key: 'weeks', floor: 0 },
+    { key: 'goals', floor: 0 },
+    { key: 'weeks', floor: 1 },
   ];
   for (const { key, floor } of steps) {
-    while (text.length > MAX_CONTEXT_CHARS && view[key] > floor) {
+    while (text.length > MAX_STATE_CARD_CHARS && view[key] > floor) {
       view[key] -= 1;
-      text = render(snap, view);
+      text = renderState(snap, view);
     }
   }
 
-  // 兜底。照上面的降级顺序正常走不到这里（全砍到 0 只剩百来字），
-  // 但上限是硬保证，留一道保险比超长好
-  if (text.length > MAX_CONTEXT_CHARS) {
-    return `${text.slice(0, MAX_CONTEXT_CHARS)}\n（内容过长，已截断）`;
+  // 兜底。照上面的降级顺序正常走不到这里，但上限是硬保证
+  if (text.length > MAX_STATE_CARD_CHARS) {
+    return `${text.slice(0, MAX_STATE_CARD_CHARS)}\n（内容过长，已截断）`;
   }
   return text;
 }
 
-function render(snap: AIContextSnapshot, view: ContextView): string {
-  // 实际显示的条数。**不能写成 slice(-n)**：view 降到 0 时 slice(-0)
-  // 等价于 slice(0)，会把整段原样还回来，上限就形同虚设
-  const shownLog = Math.min(snap.weightLog.length, view.weightLog);
-  const shownWeeks = Math.min(snap.weeks.length, view.weeks);
-  const shownRecords = Math.min(snap.records.length, view.records);
+function goalStateLabel(g: AIContextSnapshot['goals'][number]): string {
+  if (g.status === 'abandoned') return '已放弃';
+  if (g.status === 'achieved') return '已达成';
+  return g.achieved ? '已达标（待归档）' : '进行中';
+}
 
+function renderState(snap: AIContextSnapshot, view: StateView): string {
   const out: string[] = [];
 
   // —— 今天 ——
   out.push('## 今天', snap.today);
 
   // —— 身体 ——
-  out.push('## 身体');
   const body: string[] = [];
   body.push(snap.heightCm ? `身高 ${r1(snap.heightCm)}cm` : '身高：没有记录');
   body.push(
@@ -314,7 +298,7 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
     body.push(bits.join('，'));
   }
   if (snap.bmi) body.push(`BMI ${r1(snap.bmi)}`);
-  out.push(body.join('，'));
+  out.push('## 身体', body.join('，'));
   if (snap.weightDelta28Kg !== null && snap.weightPerWeekKg !== null) {
     out.push(
       `近 28 天体重：累计 ${signed(snap.weightDelta28Kg)}kg，平均每周 ${signed(snap.weightPerWeekKg, 2)}kg`,
@@ -323,25 +307,12 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
     out.push('近 28 天体重：记录不足两周，算不出趋势');
   }
 
-  // —— 体重记录 ——
-  const log = snap.weightLog.slice(snap.weightLog.length - shownLog).reverse();
-  out.push(
-    `## 体重记录（最近 ${shownLog} 条，新→旧）${omitted(shownLog, snap.weightLog.length)}`,
-  );
-  if (shownLog === 0) {
-    out.push('（还没有任何体重记录）');
-  } else {
-    for (const w of log) {
-      const fat = w.bodyFatPct ? `，体脂 ${r1(w.bodyFatPct)}%` : '';
-      out.push(`${md(w.date)} ${r1(w.weightKg)}kg${fat}`);
-    }
-  }
-
   // —— 训练量 ——
-  const weeks = snap.weeks.slice(snap.weeks.length - shownWeeks).reverse();
-  out.push(`## 训练量（按周，最近 ${shownWeeks} 周，新→旧）${omitted(shownWeeks, snap.weeks.length)}`);
-  if (shownWeeks === 0) {
-    out.push('（还没有任何训练记录）');
+  // 截取末尾几周：snap.weeks 是旧→新，卡里要新→旧。
+  const weeks = snap.weeks.slice(-view.weeks).reverse();
+  out.push(`## 训练量（最近 ${weeks.length} 周，新→旧）`);
+  if (weeks.length === 0) {
+    out.push('（还没有训练记录）');
   } else {
     for (const w of weeks) {
       const top = w.byMuscle.slice(0, 3).filter(([, v]) => v > 0);
@@ -357,108 +328,84 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
     }
   }
 
-  // —— 个人纪录 ——
-  const records = snap.records.slice(0, shownRecords);
-  out.push(
-    `## 个人纪录（按累计组数取前 ${shownRecords} 个动作）${omitted(shownRecords, snap.records.length)}`,
-  );
-  if (shownRecords === 0) {
-    out.push('（还没有任何训练记录）');
+  // —— 最近一次训练 ——
+  // 全库只留最近 1 次：它回答「最近练了什么」，逐组数字仍然靠工具
+  out.push('## 最近一次训练');
+  const last = snap.sessions[0];
+  if (!last) {
+    out.push('（还没有训练记录）');
   } else {
-    for (const p of records) {
-      const e1rm = p.bestE1RM ? `，估算 1RM ${r1(p.bestE1RM)}kg` : '';
-      out.push(
-        `${p.exerciseName}：最重 ${r1(p.maxWeightKg)}kg×${p.maxWeightReps}（${md(p.maxWeightDate)}）${e1rm}，累计 ${p.workingSets} 组`,
-      );
-    }
+    const name = last.title.trim() === '' ? '训练' : last.title;
+    const ex = last.exercises.slice(0, view.exercises);
+    const detail =
+      ex.length === 0
+        ? '没有记录动作'
+        : ex
+            .map(
+              (e) =>
+                `${e.name} ${e.setCount} 组（最重一组 ${r1(e.topWeightKg)}kg×${e.topReps}）`,
+            )
+            .join('，');
+    const hidden = last.exercises.length - ex.length;
+    out.push(`${md(last.date)} ${name}：${detail}${hidden > 0 ? `，另有 ${hidden} 个动作` : ''}`);
   }
 
-  // —— 最近几次训练 ——
-  out.push(`## 最近 ${snap.sessions.length} 次训练（新→旧）`);
-  if (snap.sessions.length === 0) {
-    out.push('（还没有任何训练记录）');
+  // —— 个人纪录 ——
+  // 只留几个主要动作的「最重一组」：这是概览，不是完整纪录表
+  out.push('## 个人纪录');
+  if (view.records === 0) {
+    out.push('（完整纪录和每个动作的历史用 get_exercise_history 查）');
+  } else if (snap.records.length === 0) {
+    out.push('（还没有有重量的个人纪录）');
   } else {
-    for (const s of snap.sessions) {
-      const name = s.title.trim() === '' ? '训练' : s.title;
-      const ex = s.exercises.slice(0, view.exercisesPerSession);
-      const detail =
-        ex.length === 0
-          ? '没有记录动作'
-          : `${ex.map((e) => `${e.name} ${e.setCount}组（最重一组 ${r1(e.topWeightKg)}kg×${e.topReps}）`).join('，')}${omitted(ex.length, s.exercises.length)}`;
-      out.push(`${md(s.date)} ${name}：${detail}`);
+    for (const p of snap.records.slice(0, view.records)) {
+      const e1rm = p.bestE1RM ? `，估算 1RM ${r1(p.bestE1RM)}kg` : '';
+      out.push(
+        `${p.exerciseName}：最重 ${r1(p.maxWeightKg)}kg×${p.maxWeightReps}（${md(p.maxWeightDate)}）${e1rm}`,
+      );
     }
   }
 
   // —— 其他指标 ——
+  // 只列名字，不列数值：一次化验单四五个数，铺开会把卡撑爆；
+  // 模型需要数值时用 get_measurements 查，还能顺带拿到全部分项
   out.push('## 其他指标（近 90 天）');
   if (snap.measures.length === 0) {
-    out.push('（还没有记录任何身体指标）');
+    out.push('（还没有记录）');
   } else {
-    for (const m of snap.measures) {
-      const parts = m.parts
-        .map((p) =>
-          p.label === '' ? p.value.toFixed(m.decimals) : `${p.label} ${p.value.toFixed(m.decimals)}`,
-        )
-        .join(' / ');
-      const unit = m.unit ? ` ${m.unit}` : '';
-      out.push(`${m.label}：${parts}${unit}（${md(m.date)}）`);
-    }
+    const labels = snap.measures.slice(0, 4).map((m) => m.label);
+    out.push(`${labels.join('、')} —— 清单和数值用 get_measurements 查`);
   }
-
-  // —— 自动计算的指标 ——
-  // 与上面的「其他指标」分开写：那些是某天的读数，这些是随历史变化的当前值。
-  // 混在一段里，模型很容易回一句「9 月 2 日最大握力 55kg」，听起来像那天测的
   if (snap.derivedMetrics.length > 0) {
-    out.push('## 自动计算的指标（按来源的全部历史现算，不是某一天的记录）');
-    for (const d of snap.derivedMetrics) {
-      const parts = d.parts
-        .map((p) =>
-          p.label === '' ? p.value.toFixed(d.decimals) : `${p.label} ${p.value.toFixed(d.decimals)}`,
-        )
-        .join(' / ');
-      const unit = d.unit ? ` ${d.unit}` : '';
-      const value = parts === '' ? '还没有可算的记录' : `${parts}${unit}`;
-      const tail =
-        d.sourceRecordCount > 0
-          ? `，来自「${d.sourceLabel}」的 ${d.sourceRecordCount} 条记录${
-              d.latestSourceDate ? `，最近一条 ${md(d.latestSourceDate)}` : ''
-            }`
-          : '';
-      out.push(`${d.label}：${value}（${DERIVED_AGG_LABEL[d.agg]}${tail}）`);
-    }
+    const labels = snap.derivedMetrics.slice(0, 4).map((d) => d.label);
+    out.push(`自动计算指标：${labels.join('、')} —— 现算值用 get_measurements 查`);
   }
 
   // —— 目标 ——
+  // 只列进行中的（含「已达标待归档」）。已达成/已放弃的只给个数：
+  // 它们只用于复盘，摆在卡里会让模型对着收进成就的目标继续催进度
+  const live = snap.goals.filter((g) => g.status === 'active');
+  const closed = snap.goals.filter((g) => g.status !== 'active');
   out.push('## 目标');
   if (snap.goals.length === 0) {
     out.push('（还没有设定目标）');
+  } else if (live.length === 0) {
+    out.push(`（没有进行中的目标；已结束 ${closed.length} 个，复盘用 get_goals 查）`);
   } else {
-    for (const g of snap.goals) {
+    for (const g of live.slice(0, view.goals)) {
       const unit = GOAL_METRIC_UNIT[g.metric];
       const cur = g.current === null ? '当前值未知' : `当前 ${r1(g.current)}${unit}`;
-      // 达标了就不能再说「还差」。目标卡上写着「✓ 已达成」，摘要里却写着还差 5kg
-      // 的话，模型会照着后面这句回答，用户看到的是两个界面各说各的。
       // 锁存的达成优先：达标后回弹也不再算「还差」
-      const stateLabel =
-        g.status === 'abandoned'
-          ? '已放弃'
-          : g.achieved
-            ? g.status === 'achieved'
-              ? '已达成'
-              : '已达标（待归档）'
-            : '进行中';
       const gap =
-        g.achieved || g.status !== 'active' || g.current === null
+        g.achieved || g.current === null
           ? ''
-          : goalAchieved(g.direction, g.target, g.current)
-            ? '，已达成'
-            : `，还差 ${r1(Math.abs(g.target - g.current))}${unit}`;
-      const achievedAt = g.achievedAt ? `，${md(g.achievedAt)} 达标` : '';
-      const review = g.review ? `；回顾备注：${oneLine(g.review, 120)}` : '';
+          : `，还差 ${r1(Math.abs(g.target - g.current))}${unit}`;
       out.push(
-        `${g.title}（${stateLabel}，${GOAL_METRIC_LABEL[g.metric]}，${g.direction === 'increase' ? '往上' : '往下'}）：${cur} → ${g.target}${unit}${gap}，开始 ${g.startDate}，截止 ${g.targetDate}${achievedAt}${review}`,
+        `${g.title}（${goalStateLabel(g)}，${GOAL_METRIC_LABEL[g.metric]}，${g.direction === 'increase' ? '往上' : '往下'}）：${cur} → ${g.target}${unit}${gap}，截止 ${g.targetDate}`,
       );
     }
+    const hidden = live.length - Math.min(live.length, view.goals);
+    if (hidden > 0) out.push(`还有 ${hidden} 个进行中的目标（用 get_goals 查）`);
   }
 
   // —— 说明 ——
@@ -466,15 +413,16 @@ function render(snap: AIContextSnapshot, view: ContextView): string {
   // 模型会把「没列出来」当成「没有」，直接回一句「你没有更早的训练记录」
   out.push('## 说明');
   out.push(
-    `以上只是概览。为控制长度，训练量只列最近 ${shownWeeks} 周、训练只列最近 ${snap.sessions.length} 次` +
-      `（且每个动作只给最重的那一组）、体重只列最近 ${shownLog} 条。`,
+    '这是概览，不是完整档案：只列了最近几周的周训练量、最近一次训练、几个主要动作的纪录和进行中的目标。',
   );
   const hiddenSessions = snap.totalSessions - snap.sessions.length;
-  if (hiddenSessions > 0) {
-    out.push(`更早的还有 ${hiddenSessions} 次训练没有列出。`);
-  }
-  out.push('需要精确数字或更早的记录时，用工具查库（可以查任意日期、任意动作的逐组明细），不要凭空推测。');
-  out.push('用户数据里没有的（睡眠、饮食、伤病、日常活动量），你并不知道，需要时直接问用户。');
+  out.push(
+    hiddenSessions > 0
+      ? `更早的 ${hiddenSessions} 次训练、逐组明细、完整体重/围度历史、全部个人纪录和已结束目标的回顾，都要用工具查（任意日期都能查）。`
+      : '逐组明细、完整体重/围度历史、全部个人纪录和已结束目标的回顾，都要用工具查（任意日期都能查）。',
+  );
+  out.push(`累计完成 ${snap.totalSessions} 次训练。`);
+  out.push('用户没给过的（睡眠、饮食、伤病、日常活动量）不要猜，直接问。');
 
   return out.join('\n');
 }

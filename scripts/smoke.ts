@@ -118,11 +118,11 @@ import {
 } from '../src/components/bodyData';
 import type { MuscleIntensityLevel } from '../src/lib/calc';
 import {
-  MAX_CONTEXT_CHARS,
+  MAX_STATE_CARD_CHARS,
   buildFirstUserMessage,
   buildSystemPrompt,
   buildTurns,
-  formatAIContext,
+  formatAIStateCard,
   type AIContextSnapshot,
 } from '../src/lib/aiContext';
 import {
@@ -2792,24 +2792,32 @@ async function main() {
     goals: [],
     totalSessions: 0,
   };
-  const emptyCtx = formatAIContext(emptySnap);
+  const emptyCtx = formatAIStateCard(emptySnap);
   // 空库时每个小节都必须有显式的一行。一个缺失的小节和「让模型自己猜」
   // 在它眼里没有区别
   check(
     '空库时每个小节都有显式的一行',
     [
-      '（还没有任何体重记录）',
-      '（还没有任何训练记录）',
-      '（还没有记录任何身体指标）',
+      '（还没有训练记录）',
+      '（还没有记录）',
+      '（还没有有重量的个人纪录）',
       '（还没有设定目标）',
       '身高：没有记录',
+      '体重：没有记录',
     ].every((s) => emptyCtx.includes(s)),
   );
   check(
     '空库时一个标题都不缺',
-    ['## 今天', '## 身体', '## 体重记录', '## 训练量', '## 个人纪录', '## 目标', '## 说明'].every(
-      (s) => emptyCtx.includes(s),
-    ),
+    [
+      '## 今天',
+      '## 身体',
+      '## 训练量',
+      '## 最近一次训练',
+      '## 个人纪录',
+      '## 其他指标',
+      '## 目标',
+      '## 说明',
+    ].every((s) => emptyCtx.includes(s)),
   );
 
   const richSnap: AIContextSnapshot = {
@@ -2895,7 +2903,7 @@ async function main() {
     ],
     totalSessions: 49,
   };
-  const richCtx = formatAIContext(richSnap);
+  const richCtx = formatAIStateCard(richSnap);
   check('写出体重和它的日期', richCtx.includes('最新体重 69.8kg（09-20）'));
   check('写出 BMI', richCtx.includes('BMI 22.8'));
   // 皮褶估算和手输的体脂率必须并排出现、各自标清来源 —— 否则模型会把
@@ -2907,26 +2915,26 @@ async function main() {
   check('个人纪录带动作名与重量', richCtx.includes('杠铃深蹲：最重 100kg×5'));
   // 占比按组数算而不是容量：自重动作的容量恒为 0
   check('训练量按肌群给了组数占比', richCtx.includes('背 29%'));
-  check('其他指标带上了分项', richCtx.includes('最大握力：左手 53.0 / 右手 48.0 kg'));
-  // 自动计算的指标要标清算法和来源，否则模型会说成「9 月 20 日测出 56kg」
+  check('最近一次训练只给「最重一组」', richCtx.includes('09-21 腿日：杠铃深蹲 4 组（最重一组 100kg×5）'));
+  // 状态卡只列指标名，数值必须由模型去查 —— 这样一次化验单不会撑爆卡片
+  check('其他指标只列名字并指向工具', richCtx.includes('最大握力 —— 清单和数值用 get_measurements 查'));
   check(
-    '自动计算的指标写清了算法与来源',
-    richCtx.includes(
-      '历史最大握力：左手 54.0 / 右手 56.0 kg（全历史最大值，来自「当日握力」的 12 条记录，最近一条 09-20）',
-    ),
+    '自动计算指标指向工具',
+    richCtx.includes('自动计算指标：历史最大握力 —— 现算值用 get_measurements 查'),
     richCtx,
   );
   check('目标写出了还差多少', richCtx.includes('还差 7.5kg'));
   // 防幻觉的关键：明确告诉模型它没看到什么
-  check('说明段点出了没有列出的训练次数', richCtx.includes('还有 48 次训练没有列出'));
-  check('有数据的上下文也在长度上限内', richCtx.length <= MAX_CONTEXT_CHARS, `实际 ${richCtx.length}`);
+  check('说明段点出了没有列出的训练次数', richCtx.includes('更早的 48 次训练'));
+  check('说明段指向工具而不是说「没有记录」', richCtx.includes('都要用工具查（任意日期都能查）'));
+  check('有数据的状态卡也在长度上限内', richCtx.length <= MAX_STATE_CARD_CHARS, `实际 ${richCtx.length}`);
 
   const sys = buildSystemPrompt();
   check('系统提示要求只根据给定数据说话', sys.includes('不要编造'));
   check('系统提示要求涉及伤病时先建议就医', sys.includes('就医'));
 
   const fum = buildFirstUserMessage(richCtx);
-  check('首条消息把数据段包了起来', fum.includes('BMI 22.8') && fum.includes('数据结束'));
+  check('首条消息把状态卡包了起来', fum.includes('BMI 22.8') && fum.includes('数据概览结束'));
 
   const histTurns = buildTurns([
     { ...m0!, content: '你好' },
@@ -2949,9 +2957,9 @@ async function main() {
   );
 
   const realSnap = await getAIContextSnapshot();
-  const realCtx = formatAIContext(realSnap);
-  check('真实快照生成的上下文不为空', realCtx.length > 100);
-  check('真实快照也在长度上限内', realCtx.length <= MAX_CONTEXT_CHARS, `实际 ${realCtx.length}`);
+  const realCtx = formatAIStateCard(realSnap);
+  check('真实快照生成的状态卡不为空', realCtx.length > 100);
+  check('真实快照也在长度上限内', realCtx.length <= MAX_STATE_CARD_CHARS, `实际 ${realCtx.length}`);
   check('真实快照认得出库里的训练次数', realSnap.totalSessions > 0);
 
   // —— 资料与皮褶估算进入模型上下文 ——
@@ -2972,8 +2980,8 @@ async function main() {
   eq('快照认出了皮褶指标', calSnap.caliper?.typeLabel, '皮褶原卷');
   eq('快照里皮褶估算的日期', calSnap.caliper?.date, '2026-10-13');
   near('快照里皮褶估算的值', calSnap.caliper?.bodyFatPct ?? null, 6.214, 0.01);
-  const calCtx = formatAIContext(calSnap);
-  check('上下文里写明了这是估算值', calCtx.includes('皮褶估算体脂') && calCtx.includes('估算值'));
+  const calCtx = formatAIStateCard(calSnap);
+  check('状态卡里写明了这是估算值', calCtx.includes('皮褶估算体脂') && calCtx.includes('估算值'));
 
   const bmRun = await runTool('get_body_metrics', {});
   const bmJson = JSON.parse(bmRun.json) as {
@@ -3475,10 +3483,10 @@ async function main() {
   const otherDay = await runTool('get_workouts', { from: '2026-10-12', to: '2026-10-12' });
   eq('那天没练就是空的', (JSON.parse(otherDay.json) as WorkoutsOut).sessionCount, 0);
 
-  // 摘要与工具并排：同一份数据，摘要只说得出「最重一组」。
-  // 这就是改动的全部理由，写成断言免得日后有人觉得摘要够用
+  // 状态卡与工具并排：同一份数据，卡里只说得出「最重一组」。
+  // 这就是改动的全部理由，写成断言免得日后有人觉得卡里的数够用
   const summaryLine =
-    formatAIContext({
+    formatAIStateCard({
       ...emptySnap,
       sessions: [
         {
@@ -3490,7 +3498,7 @@ async function main() {
     })
       .split('\n')
       .find((l) => l.startsWith('10-13 ')) ?? '';
-  check('摘要里那句只说得出「最重一组」', summaryLine.includes('硬拉 8组（最重一组 140kg×3）'), summaryLine);
+  check('状态卡里那句只说得出「最重一组」', summaryLine.includes('硬拉 8 组（最重一组 140kg×3）'), summaryLine);
 
   // —— get_exercise_history ——
   const histRes = await runTool('get_exercise_history', { exercise: '硬拉' });

@@ -14,7 +14,7 @@ import {
   buildFirstUserMessage,
   buildSystemPrompt,
   buildTurns,
-  formatAIContext,
+  formatAIStateCard,
 } from '../lib/aiContext';
 import {
   AI_TOOLS,
@@ -331,9 +331,10 @@ export function useAIChat(threadId: ID): AIChatState {
       let failure: string | null = null;
 
       try {
-        // 每轮重新采集：模型每一轮看到的都是最新数据，而不是打开会话那天的。
-        // 摘要继续发 —— 它是模型判断「该去查什么」的索引，精确数字一律靠工具
-        const context = formatAIContext(await getAIContextSnapshot());
+        // 每次发送重新采集：模型看到的是最新数据，而不是打开会话那天的。
+        // 发出的是一张很小的状态卡 —— 它只是「该去查什么」的索引，
+        // 精确数字一律走工具，连工具轮次一起重发时也不会把钱包烧穿
+        const context = formatAIStateCard(await getAIContextSnapshot());
         const turns: WireTurn[] = [
           { role: 'user', content: buildFirstUserMessage(context) },
           ...buildTurns(history),

@@ -2740,7 +2740,7 @@ async function main() {
     check('上下文预览弹层打开了', dialogOpen());
     const previewOk = await waitFor(() => has('## 今天'));
     check('预览里是真正的数据段', previewOk, text().slice(0, 140));
-    check('预览里有库里最新的体重', has('71.2'));
+    check('预览里有库里最新的体重', has('71.5'));
     await clickDialogButton('关闭');
     check('预览弹层能关掉', !dialogOpen());
 
@@ -2807,8 +2807,8 @@ async function main() {
     eq('带上了 Bearer Key', calls[0]?.headers.Authorization, 'Bearer sk-ui-secret');
     const sent = calls[0]?.body.messages as { role: string; content: string }[];
     eq('system 是第一条', sent[0]?.role, 'system');
-    check('首条对话轮次带上了用户数据摘要', (sent[1]?.content ?? '').includes('## 今天'));
-    check('摘要里是库里的真实数字', (sent[1]?.content ?? '').includes('71.2'));
+    check('首条对话轮次带上了用户数据状态卡', (sent[1]?.content ?? '').includes('## 今天'));
+    check('状态卡里是库里的真实数字', (sent[1]?.content ?? '').includes('71.5'));
     check('历史消息也发出去了', sent.some((m) => m.content.includes('100kg 涨到了 110kg')));
     check('提问本身也在里面', sent.some((m) => m.content === '那我该加量吗？'));
 

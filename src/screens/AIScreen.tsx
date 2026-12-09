@@ -16,16 +16,17 @@ import {
   type ConfirmDecision,
 } from '../hooks/useAIChat';
 import { useAIProviders, useAIThread, useAIThreads, useSettings } from '../hooks/useData';
-import { formatAIContext } from '../lib/aiContext';
+import { formatAIStateCard } from '../lib/aiContext';
 import { humanDay } from '../lib/date';
 import { useNav } from '../nav';
 
 /**
- * 空会话页的四个引子。前两句吃摘要，后两句必须去查库 ——
+ * 空会话页的四个引子。前两句吃状态卡里的周训练量和身体趋势，后两句必须去查库 ——
  * 用户点一下就看到了「它会自己翻记录」这件事，不用先读完一段说明。
  *
  * （这里原本有条约束：引子的时间窗要和附带的摘要对得上，问超过八周的就是
- * 让模型编。工具补上之后这条约束没有了，任意日期都查得到。）
+ * 让模型编。工具补上之后这条约束没有了，任意日期都查得到；状态卡收窄到
+ * 最近三周之后，八周的问题会由模型自己去调工具。）
  */
 const SUGGESTIONS = [
   '我最近八周进步了吗？',
@@ -221,7 +222,7 @@ export function AIThreadsScreen() {
           <Empty
             icon="chat"
             title="开始聊点什么"
-            body={`每次提问都会自动带上最近 8 周的训练与身体数据，发给「${active.label}」；需要更早、更细的记录时它会自己去查。它也能帮你往动作库里加动作、补录训练和身体数据、建目标 —— 这类改动会先给你看一张确认卡，你点了确认才写入。可以从下面这些问起。`}
+            body={`每次提问都会自动带上一张训练与身体的状态卡（最近几周的训练量、最近一次训练、进行中的目标），发给「${active.label}」；需要更早、更细的记录时它会自己去查。它也能帮你往动作库里加动作、补录训练和身体数据、建目标 —— 这类改动会先给你看一张确认卡，你点了确认才写入。可以从下面这些问起。`}
             action={
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {SUGGESTIONS.map((q) => (
@@ -354,7 +355,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     setCtxOpen(true);
     setCtx(null);
     void getAIContextSnapshot()
-      .then((snap) => setCtx(formatAIContext(snap)))
+      .then((snap) => setCtx(formatAIStateCard(snap)))
       .catch((err) => console.warn('整理上下文失败', err));
   };
 
@@ -442,7 +443,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
         {messages.length === 0 && !chat.streaming && (
           <div className="chat__intro">
-            会自动带上最近 8 周的训练与身体数据；要精确到某一组、某一天时，它会自己去查完整记录。
+            会自动带上一张训练与身体的状态卡；要精确到某一组、某一天时，它会自己去查完整记录。
             也能让它补录或新增 —— 那种改动会先弹一张确认卡，你点了确认才写入。
             问什么都可以，比如「我 10-13 硬拉做了哪几组」。
           </div>
@@ -531,10 +532,11 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
                 <br />
               </>
             ) : null}
-            下面是每次提问时附带的用户数据摘要。它不落库，每轮重新生成，所以数字永远是最新的。
+            下面是每次提问时附带的状态卡。它不落库，每次发送重新生成，所以数字永远是最新的。
             <br />
-            摘要只是概览（每场训练每个动作只留了最重的一组）。需要精确数字时，它用工具去查本机库里的
-            逐组记录、完整历史、身体指标与目标 —— 任意日期都可以查，但拿不到模型配置和 API Key。
+            状态卡只是概览：只列最近几周的训练量、最近一次训练、几个主要纪录和进行中的目标。
+            需要精确数字时，它用工具去查本机库里的逐组记录、完整历史、身体指标与目标 ——
+            任意日期都可以查，但拿不到模型配置和 API Key。
             <br />
             它也能改动作库、补录训练与身体数据、建目标。每次改动都会先弹一张确认卡列出要写什么，
             你点确认才写入；取消就什么都不写。它没有删除能力，动作只能归档。

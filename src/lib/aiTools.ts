@@ -83,12 +83,12 @@ import { buildSessionLabels, realStartTime, type SessionLabel } from './sessionL
  * 写工具在下面的 `AI_WRITE_TOOLS` 里，它们只能经 `prepareWrite` 交出一个 `apply`
  * 闭包（调用方在用户点过确认之后才调），从 `runTool` 走不到。边界是**只增不改不删**。
  *
- * ## 为什么要有工具，而不是把数据都塞进摘要
+ * ## 为什么要有工具，而不是把数据都塞进状态卡
  *
- * 摘要有硬上限（`MAX_CONTEXT_CHARS`），每个动作每场训练只能留一个代表值。
+ * 状态卡有硬上限（`MAX_STATE_CARD_CHARS`），每个动作每场训练只能留一个代表值。
  * 2026-10-13 用户练了 8 组重量次数各不相同的硬拉，模型从「最重一组 140kg×3」
  * 读成了「8 组 140kg×3」。工具是唯一的解法：**要精确数字就现查**，
- * 而摘要退化成「该去查什么」的索引。
+ * 而状态卡退化成「该去查什么」的索引。
  *
  * 因此 `get_workouts` **逐组**返回，任何「取一组代表」的优化都会重新造出那个 bug。
  */
@@ -121,8 +121,8 @@ const DEFAULT_RANGE_DESC = '省略则默认最近 28 天。不要自己编日期
 
 /**
  * 工具表。名字和参数是**模型看的 API**，措辞直接决定它会不会调对 ——
- * 描述里刻意写死「必须用这个查」和「不要用摘要」，因为摘要就在同一个上下文里，
- * 不明确说模型会图省事直接念摘要。
+ * 描述里刻意写死「必须用这个查」和「不要用状态卡」，因为状态卡就在同一个上下文里，
+ * 不明确说模型会图省事直接念状态卡。
  *
  * 读、写分成两张表、再合成一张发给模型：分表只为了能精确断言那条边界
  * （每个写工具都必须走确认卡），对模型那边是同一份 `AI_TOOLS`。
@@ -147,7 +147,7 @@ export const AI_READ_TOOLS: ToolDef[] = [
   {
     name: 'get_workouts',
     description:
-      '查某段时间里的训练记录，**逐组**返回每一组的重量、次数、RIR、是否热身。用户问「某天/某段时间做了哪几组」「那天怎么练的」「深蹲做了几组」时必须用这个，不要用摘要里的数字 —— 摘要每个动作只给了最重的那一组。' +
+      '查某段时间里的训练记录，**逐组**返回每一组的重量、次数、RIR、是否热身。用户问「某天/某段时间做了哪几组」「那天怎么练的」「深蹲做了几组」时必须用这个，不要用状态卡里的数字 —— 状态卡每个动作只给了最重的那一组。' +
       '返回里每次训练都带 `sessionId` 和 `which`（当天第几次，1 起）：**一天可能练两次**，用户说的「那天第二次」就是 `which: 2`。要把数据加进某次已有训练时，先用这个查清楚是哪一次。',
     parameters: {
       type: 'object',
@@ -171,7 +171,7 @@ export const AI_READ_TOOLS: ToolDef[] = [
   {
     name: 'get_exercise_history',
     description:
-      '某个动作的完整历史：逐组记录 + 个人纪录（最重的一组、估算 1RM、按次数细分的最佳重量）。用户问「我的硬拉 PR 多少」「这个动作最近怎么样」时用它，别用摘要里那句概览。',
+      '某个动作的完整历史：逐组记录 + 个人纪录（最重的一组、估算 1RM、按次数细分的最佳重量）。用户问「我的硬拉 PR 多少」「这个动作最近怎么样」时用它，别用状态卡里那句概览。',
     parameters: {
       type: 'object',
       properties: {
@@ -761,7 +761,7 @@ function biggestArray(value: unknown, best: unknown[] | null = null): unknown[] 
  * 编码成给模型看的 JSON，**保证是完整合法的一段**。
  *
  * 超长时从最大的数组里逐条丢，并显式写上 `truncated` 与一句中文说明 ——
- * 对齐 `formatAIContext` 「绝不静默截断」的做法。**不截字符串**：
+ * 对齐 `formatAIStateCard` 「绝不静默截断」的做法。**不截字符串**：
  * 那会把 JSON 切一半，模型收到的是解不动的一段文本，比少给几条更糟。
  */
 export function encodeToolResult(payload: Record<string, unknown>): string {
@@ -1279,7 +1279,7 @@ async function toolGetMeasurements(args: Args): Promise<ToolOutcome> {
 
 async function toolGetGoals(): Promise<ToolOutcome> {
   // 复用 getAIContextSnapshot：`current` 的算法只该有一处，
-  // 各写一遍必然出现「摘要说还差 5kg、工具说还差 3kg」
+  // 各写一遍必然出现「状态卡说还差 5kg、工具说还差 3kg」
   const snap = await getAIContextSnapshot();
 
   return {
@@ -3373,7 +3373,7 @@ async function planCreateGoal(args: Args): Promise<PrepareResult> {
  * 复用的是**已经存在的权威口径**：体重/体脂/周容量取 `getAIContextSnapshot()`
  * （和工具 `get_goals` 的 `current` 同一个来源），动作类的取
  * `computeRecord(getExerciseHistory(...))`（和 `goalCurrent` 里那一支等价）。
- * 不新写一套「当前值」，否则摘要说 71.2、目标说 70.8。
+ * 不新写一套「当前值」，否则状态卡说 71.2、目标说 70.8。
  */
 async function deriveStartValue(
   metric: GoalMetric,
