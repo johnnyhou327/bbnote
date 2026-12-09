@@ -23,6 +23,7 @@ import {
   buildSystemPrompt,
   buildTurns,
   formatAIStateCard,
+  formatResumeNote,
 } from '../lib/aiContext';
 import {
   AI_TOOLS,
@@ -128,7 +129,7 @@ export interface AIChatState {
    */
   confirm: AIConfirmState | null;
   resolveConfirm: (decision: ConfirmDecision) => void;
-  send: (text: string, image?: AIMessageImage) => Promise<void>;
+  send: (text: string, images?: AIMessageImage[]) => Promise<void>;
   stop: () => void;
   retry: () => Promise<void>;
   /** 末尾那条回复是失败或被打断的，可以重试 */
@@ -356,7 +357,14 @@ export function useAIChat(threadId: ID): AIChatState {
         const turns: WireTurn[] = [
           {
             role: 'user',
-            content: buildFirstUserMessage(context, memories, thread?.summary ?? null),
+            content: buildFirstUserMessage(
+              context,
+              memories,
+              thread?.summary ?? null,
+              // 隔天重开旧会话时先对时：历史没有时间戳，模型会把上次的话
+              // 当成刚说的。这条提示让「今天」重新成为基准
+              formatResumeNote(windowMessages),
+            ),
           },
           ...buildTurns(windowMessages),
         ];
@@ -531,10 +539,11 @@ export function useAIChat(threadId: ID): AIChatState {
   }, []);
 
   const send = useCallback(
-    async (text: string, image?: AIMessageImage) => {
+    async (text: string, images?: AIMessageImage[]) => {
       const trimmed = text.trim();
+      const pics = images ?? [];
       // 图片-only 的消息也合法：文字空、图非空就发
-      if (trimmed === '' && image === undefined) return;
+      if (trimmed === '' && pics.length === 0) return;
 
       await withLock(async () => {
         const provider = await getActiveProvider();
@@ -545,7 +554,12 @@ export function useAIChat(threadId: ID): AIChatState {
 
         // 先落库再发请求。失败了重试才不必让用户把话重打一遍
         try {
-          await appendAIMessage(threadId, 'user', trimmed, image ? { image } : undefined);
+          await appendAIMessage(
+            threadId,
+            'user',
+            trimmed,
+            pics.length > 0 ? { images: pics } : undefined,
+          );
         } catch (err) {
           console.warn('AI 消息保存失败', err);
           setError('发送失败：这条消息没能保存下来');

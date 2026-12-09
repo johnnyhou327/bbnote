@@ -129,8 +129,10 @@ import {
   buildFirstUserMessage,
   buildSystemPrompt,
   buildTurns,
+  dayLabel,
   formatAIStateCard,
   formatMemoryBlock,
+  formatResumeNote,
   type AIContextSnapshot,
 } from '../src/lib/aiContext';
 import {
@@ -302,6 +304,7 @@ import {
   AI_MEMORY_CATEGORY_LABEL,
   GOAL_STATUS_LABEL,
   MAX_MEMORY_CHARS,
+  MAX_MESSAGE_IMAGES,
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
   type AIMessage,
@@ -3173,15 +3176,23 @@ async function main() {
   // 只有图片、没有文字的消息：内容为空但不能当成出错占位
   const imgThread = await createAIThread(activeProvider.id);
   const imgMsg = await appendAIMessage(imgThread.id, 'user', '', {
-    image: { dataUrl: 'data:image/jpeg;base64,QUJD', width: 8, height: 8 },
+    images: [{ dataUrl: 'data:image/jpeg;base64,QUJD', width: 8, height: 8 }],
   });
-  eq('图片原样落库', imgMsg?.image?.dataUrl, 'data:image/jpeg;base64,QUJD');
-  eq('图片尺寸跟着存', `${imgMsg?.image?.width}x${imgMsg?.image?.height}`, '8x8');
+  eq('图片原样落库', imgMsg?.images?.[0]?.dataUrl, 'data:image/jpeg;base64,QUJD');
+  eq('图片尺寸跟着存', `${imgMsg?.images?.[0]?.width}x${imgMsg?.images?.[0]?.height}`, '8x8');
   const imgThreadAfter = await getAIThread(imgThread.id);
   eq('图片-only 的会话预览不是空白', imgThreadAfter?.lastMessagePreview, '［图片］');
   eq('图片-only 也能定标题', imgThreadAfter?.title, '［图片］');
   const imgReloaded = (await listAIMessages(imgThread.id))[0];
-  eq('图片跟着消息读得回来', imgReloaded?.image?.dataUrl, 'data:image/jpeg;base64,QUJD');
+  eq('图片跟着消息读得回来', imgReloaded?.images?.[0]?.dataUrl, 'data:image/jpeg;base64,QUJD');
+
+  const multiImg = await appendAIMessage(imgThread.id, 'user', '看这两张', {
+    images: [
+      { dataUrl: 'data:image/jpeg;base64,QQ==' },
+      { dataUrl: 'data:image/jpeg;base64,Qg==' },
+    ],
+  });
+  eq('一条消息可以带多张图', multiImg?.images?.length, 2);
 
   const doomed2 = await createAIThread(activeProvider.id);
   await appendAIMessage(doomed2.id, 'user', '留下两条');
@@ -3429,12 +3440,27 @@ async function main() {
     'content,role',
   );
 
+  // 1.13.0 存的是单数字段 image。改字段名不能把老消息里的图弄丢
+  const legacyImg = buildTurns([
+    {
+      ...m0!,
+      content: '旧版的图',
+      image: { dataUrl: 'data:image/jpeg;base64,LEGACY' },
+    } as unknown as AIMessage,
+  ])[0]?.content;
+  const legacyParts = Array.isArray(legacyImg) ? legacyImg : [];
+  eq(
+    '1.13.0 单数 image 字段仍然会重放',
+    legacyParts.find((p) => p.type === 'image')?.type === 'image' ? '看图' : '丢了',
+    '看图',
+  );
+
   // 图片消息：内容为空也要保留（它是用户真实发过的图），并且拼成内容块数组
   const imgOnlyTurn = buildTurns([
     {
       ...m0!,
       content: '',
-      image: { dataUrl: 'data:image/jpeg;base64,QUJD', width: 8, height: 8 },
+      images: [{ dataUrl: 'data:image/jpeg;base64,QUJD', width: 8, height: 8 }],
     },
   ]);
   eq('图片-only 的消息不会被当成空占位丢掉', imgOnlyTurn.length, 1);
@@ -3449,7 +3475,7 @@ async function main() {
     {
       ...m0!,
       content: '看这张',
-      image: { dataUrl: 'data:image/jpeg;base64,QUJD' },
+      images: [{ dataUrl: 'data:image/jpeg;base64,QUJD' }],
     },
   ])[0]?.content;
   eq(
@@ -3463,7 +3489,7 @@ async function main() {
     ...m0!,
     seq: i,
     content: `图 ${i}`,
-    image: { dataUrl: `data:image/jpeg;base64,IMG${i}` },
+    images: [{ dataUrl: `data:image/jpeg;base64,IMG${i}` }],
   }));
   const replayed = buildTurns(manyImages);
   const replayArrayCount = replayed.filter((t) => Array.isArray(t.content)).length;
@@ -3477,6 +3503,64 @@ async function main() {
     '最新那张图还在',
     lastImage?.type === 'image' ? lastImage.dataUrl : '',
     `data:image/jpeg;base64,IMG${MAX_HISTORY_IMAGES}`,
+  );
+
+  // 一条消息里的多张图：文字块 + 每张图各一个块
+  const multiParts = buildTurns([
+    {
+      ...m0!,
+      content: '前后对比',
+      images: [
+        { dataUrl: 'data:image/jpeg;base64,BEFORE' },
+        { dataUrl: 'data:image/jpeg;base64,AFTER' },
+      ],
+    },
+  ])[0]?.content;
+  eq(
+    '一条消息的两张图都拼进去',
+    Array.isArray(multiParts) ? multiParts.map((p) => p.type).join(',') : 'string',
+    'text,image,image',
+  );
+  eq('消息张数上限是个正数', MAX_MESSAGE_IMAGES >= 1, true);
+
+  // ── 隔天重开旧会话：历史要带日期，首条要带「对时」提示 ──
+  const noons = new Date('2026-12-09T12:00:00').getTime();
+  const yesterdayNoon = new Date('2026-12-08T12:00:00').getTime();
+  eq('日期标记是本地 MM-DD', dayLabel(noons), '12-09');
+  const dayTurns = buildTurns(
+    [
+      { ...m0!, content: '昨天说的', seq: 0, createdAt: yesterdayNoon },
+      { ...m1!, content: '昨天的回复', seq: 1, createdAt: yesterdayNoon + 60_000 },
+      { ...m2!, content: '今天重新问', seq: 2, createdAt: noons },
+    ],
+    noons,
+  );
+  // 标记打在**边界**上：更早的都是那一天，往回读到这个前缀就知道换天了
+  eq('同一天的首条沿用后一条的日期', dayTurns[0]?.content, '昨天说的');
+  eq('跨天处标出昨天的日期', dayTurns[1]?.content, '【12-08】 昨天的回复');
+  eq('今天的消息不带日期', dayTurns[2]?.content, '今天重新问');
+
+  const resumeNote = formatResumeNote(
+    [
+      { ...m0!, content: '昨天说的', seq: 0, createdAt: yesterdayNoon },
+      { ...m2!, content: '今天重新问', seq: 1, createdAt: noons },
+    ],
+    noons,
+  );
+  check('对时提示说清上次是哪天', resumeNote.includes('12-08'), resumeNote);
+  check('对时提示说清隔了几天', resumeNote.includes('1 天前'), resumeNote);
+  check('对时提示说清今天是哪天', resumeNote.includes('今天是 12-09'), resumeNote);
+  eq(
+    '当天的新会话不需要对时',
+    formatResumeNote([{ ...m2!, createdAt: noons }], noons),
+    '',
+  );
+  const firstWithResume = buildFirstUserMessage('CARD', [], null, resumeNote);
+  check('对时提示进了首条消息', firstWithResume.includes('重新接上这次会话'));
+  check(
+    '对时提示在结束标记之前',
+    firstWithResume.indexOf('重新接上这次会话') <
+      firstWithResume.indexOf('数据概览结束'),
   );
 
   const realSnap = await getAIContextSnapshot();

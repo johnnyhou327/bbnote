@@ -376,14 +376,14 @@ export interface AIMessage extends BaseEntity {
   role: AIMessageRole;
   content: string;
   /**
-   * 用户这条消息附带的图片（v1 每条最多一张）。**只有用户消息会有**；
-   * 它是消息的一部分，会随历史一起重放给模型（只重放最近几张，
-   * 见 `aiContext.MAX_HISTORY_IMAGES`），也会跟着备份走。
+   * 用户这条消息附带的图片（每条消息最多 `MAX_MESSAGE_IMAGES` 张）。
+   * **只有用户消息会有**；它是消息的一部分，会随历史一起重放给模型
+   * （只重放最近几张，见 `aiContext.MAX_HISTORY_IMAGES`），也会跟着备份走。
    *
    * 图片-only 的消息 content 可以是空串 —— `buildTurns` 不能因为文本为空
    * 就把整条消息丢掉。
    */
-  image?: AIMessageImage;
+  images?: AIMessageImage[];
   /**
    * 会话内序号，0 起。
    *
@@ -409,6 +409,17 @@ export interface AIMessage extends BaseEntity {
   toolCalls?: AIToolCallRecord[];
 }
 
+/**
+ * 取一条消息带的图。1.13.0 落库的是单数字段 `image`，1.14.0 起是 `images`；
+ * 读的时候两种都认，写的时候只写 `images`。老消息不能因为改了个字段名就
+ * 在历史里消失 —— 用户看到的是「我发的图不见了」。
+ */
+export function messageImages(m: AIMessage): AIMessageImage[] {
+  if (m.images !== undefined && m.images.length > 0) return m.images;
+  const legacy = (m as AIMessage & { image?: AIMessageImage }).image;
+  return legacy !== undefined ? [legacy] : [];
+}
+
 /** 长期记忆的分类。只影响展示和排序，不参与匹配 */
 export type AIMemoryCategory = 'profile' | 'preference' | 'training' | 'health' | 'other';
 
@@ -419,6 +430,12 @@ export const AI_MEMORY_CATEGORIES = [
   'health',
   'other',
 ] as const;
+
+/**
+ * 一条消息最多带几张图。4 张够发一组训练截图或视频的关键帧，
+ * 再多 token 成本就控制不住了（历史里还会重放）。
+ */
+export const MAX_MESSAGE_IMAGES = 4;
 
 /** 一条记忆的字符上限。一句话能说清的事，不该写成一篇文章 */
 export const MAX_MEMORY_CHARS = 120;

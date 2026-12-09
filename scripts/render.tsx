@@ -117,6 +117,7 @@ const {
   listAIMemories,
   setActiveProvider,
   getActiveProvider,
+  getAIThread,
   updateAIThread,
 } = await import('../src/db/repo');
 const { db } = await import('../src/db/db');
@@ -457,6 +458,20 @@ async function clickRow(exactTitle: string) {
   if (!row) throw new Error(`找不到列表行：${exactTitle}`);
   await act(async () => {
     (row as HTMLElement).click();
+  });
+  await settle();
+}
+
+/** 点会话列表里的某张卡。卡片是 .thread-card，不是通用 .row，标题在 .thread-card__title */
+async function clickThread(exactTitle: string) {
+  const card = [...rootEl.querySelectorAll('.thread-card')].find(
+    (n) => (n.querySelector('.thread-card__title')?.textContent ?? '').trim() === exactTitle,
+  );
+  if (!card) throw new Error(`找不到会话卡：${exactTitle}`);
+  const main = card.querySelector('.thread-card__main');
+  if (!main) throw new Error(`会话卡没有主按钮：${exactTitle}`);
+  await act(async () => {
+    (main as HTMLElement).click();
   });
   await settle();
 }
@@ -2989,8 +3004,11 @@ async function main() {
     );
 
     // ── 文稿导入：文件/字幕内容要能变成一条消息 ──
-    await clickAria('导入文稿');
-    check('导入文稿的入口打开了', dialogOpen() && has('选择文件') && has('粘贴字幕或文稿'));
+    await clickAria('添加附件');
+    check(
+      '附件菜单打开了',
+      dialogOpen() && has('选择文件') && has('粘贴字幕或文稿') && has('从相册选照片'),
+    );
     await clickDialogButton('粘贴字幕或文稿');
     check('粘贴字幕的面板打开了', dialogOpen() && has('粘贴字幕或文稿'));
 
@@ -3009,7 +3027,7 @@ async function main() {
     check('格式标签被去掉了', !imported.includes('<i>'));
 
     // 再贴一段超长的：不悄悄截断，面板里说明原因，输入框不动
-    await clickAria('导入文稿');
+    await clickAria('添加附件');
     await clickDialogButton('粘贴字幕或文稿');
     await typeIntoTextarea('粘贴的文稿', '字'.repeat(20001));
     await clickDialogButton('插入输入框');
@@ -3029,11 +3047,14 @@ async function main() {
     eq('取消后草稿原样保留', boxNow(), '学一下这个 https://www.bilibili.com/video/BV1xx411c7mD');
     await typeIntoTextarea('输入消息', '');
 
-    // ── 图片输入：选图 → 预览 → 只带图片也能发 ──
+    // ── 图片输入：附件菜单 → 相册 → 预览 → 只带图片也能发 ──
+    await clickAria('添加附件');
     check(
-      '能看图的模型显示图片按钮',
-      rootEl.querySelector('button[aria-label="添加图片"]') !== null,
+      '能看图的模型在附件菜单里有相册入口',
+      rootEl.querySelector('button[aria-label="从相册选照片"]') !== null,
     );
+    await clickAria('从相册选照片');
+    check('选完相册入口自动关掉', !dialogOpen());
     const picCalls: { url: string; body: any }[] = [];
     stubFetch(async (url, init) => {
       picCalls.push({ url, body: JSON.parse(init.body) });
@@ -3060,19 +3081,24 @@ async function main() {
     check('聊天页有隐藏的选图框', imgInput !== null);
     // 必须用 jsdom 的 File：Node 全局的 File 和 jsdom 的 FileReader 不是同一套 Blob
     const png = new dom.window.File(['tiny-png'], 'scale.png', { type: 'image/png' });
-    Object.defineProperty(imgInput!, 'files', { value: [png], configurable: true });
+    const jpg = new dom.window.File(['tiny-jpg'], 'meal.jpg', { type: 'image/jpeg' });
+    Object.defineProperty(imgInput!, 'files', { value: [png, jpg], configurable: true });
     await act(async () => {
       imgInput!.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
     });
-    await settle();
-    check(
-      '选完图出现待发送预览',
-      rootEl.querySelector('img[alt="待发送的图片"]') !== null,
+    await waitFor(
+      () => rootEl.querySelectorAll('img[alt="待发送的图片"]').length === 2,
+    );
+    eq(
+      '一次选两张就出现两个预览',
+      rootEl.querySelectorAll('img[alt="待发送的图片"]').length,
+      2,
     );
     check(
-      '预览旁边有移除按钮',
-      rootEl.querySelector('button[aria-label="移除图片"]') !== null,
+      '预览旁边有逐张移除键',
+      rootEl.querySelector('button[aria-label="移除第 1 张图片"]') !== null,
     );
+    check('预览上写着点发送才发出', has('点发送才发出'));
     check(
       '只有图片、没有文字时也能点发送',
       (rootEl.querySelector('.chat-composer .btn--primary') as HTMLButtonElement | null)
@@ -3088,20 +3114,28 @@ async function main() {
       content: string | { type: string; source?: { media_type: string; data: string } }[];
     }[];
     const picUser = [...picMsgs].reverse().find((m) => m.role === 'user');
+    const picBlocks = Array.isArray(picUser?.content)
+      ? picUser.content.filter((p) => p.type === 'image')
+      : [];
+    eq('两张图作为同一条消息的两个 image 块', picBlocks.length, 2);
     check(
       '图片按 Anthropic 的 image 块发出去',
-      Array.isArray(picUser?.content) &&
-        picUser.content.some(
-          (p) => p.type === 'image' && p.source?.media_type === 'image/png',
-        ),
-      JSON.stringify(picUser?.content).slice(0, 200),
+      picBlocks[0]?.source?.media_type === 'image/png' &&
+        picBlocks[1]?.source?.media_type === 'image/jpeg',
+      JSON.stringify(picBlocks).slice(0, 200),
     );
     const picSaved = await waitForAsync(async () =>
-      (await listAIMessages(thread.id)).some((m) => m.image !== undefined),
+      (await listAIMessages(thread.id)).some((m) => (m.images?.length ?? 0) > 0),
     );
     check('图片跟着消息落了库', picSaved);
-    const picStored = (await listAIMessages(thread.id)).find((m) => m.image !== undefined);
-    check('落库的是 data URL', picStored?.image?.dataUrl.startsWith('data:image/png;base64,') === true);
+    const picStored = (await listAIMessages(thread.id)).find(
+      (m) => (m.images?.length ?? 0) > 0,
+    );
+    eq('两张图都落库了', picStored?.images?.length, 2);
+    check(
+      '落库的是 data URL',
+      picStored?.images?.[0]?.dataUrl.startsWith('data:image/png;base64,') === true,
+    );
     check(
       '历史里按图片渲染',
       rootEl.querySelector('img[alt="发送的图片"]') !== null,
@@ -3136,6 +3170,23 @@ async function main() {
     await clickAria('返回');
     check('返回后回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
     check('标签栏又回来了', rootEl.querySelector('.tabbar') !== null);
+
+    // ── 会话列表：卡片外观 + 自定义标题 ──
+    check(
+      '会话列表是卡片而不是普通行',
+      rootEl.querySelectorAll('.thread-card').length >= 1,
+    );
+    check(
+      '列表行上有重命名入口',
+      rootEl.querySelector('button[aria-label="重命名 我最近三个月进步了吗？"]') !== null,
+    );
+    await clickAria('重命名 我最近三个月进步了吗？');
+    check('重命名面板打开', dialogOpen() && has('重命名会话'));
+    await typeInto('会话标题', '夏季增肌计划');
+    await clickDialogButton('保存');
+    const renamedOk = await waitFor(() => has('夏季增肌计划'));
+    check('改完的标题出现在列表里', renamedOk);
+    eq('标题写回了库里', (await getAIThread(thread.id))?.title, '夏季增肌计划');
   });
   // 无论上面哪一步抛了异常，桩都必须拆掉
   restoreFetch();
@@ -3235,7 +3286,7 @@ async function main() {
     });
     await settle();
     check('会话列表能看到这条长会话', has('旧消息 1'));
-    await clickRow('旧消息 1');
+    await clickThread('旧消息 1');
     check('历史消息照常全部显示', has('旧消息 16'));
 
     const calls: { body: any }[] = [];
@@ -4055,15 +4106,30 @@ async function main() {
       await clickExactButton('新建');
       check('弹出了新建配置表单', has('新建配置'), `实际：${text().slice(0, 160)}`);
 
-      // 图片开关默认关着：给纯文本模型发图会直接 400
-      const visionBtn = () =>
-        rootEl.querySelector('button[aria-label="这个模型能看图"]');
-      check('配置表单里有「能看图」开关', visionBtn() !== null);
-      eq('默认是关的', visionBtn()?.getAttribute('aria-pressed'), 'false');
-      await clickAria('这个模型能看图');
-      eq('点一下会打开', visionBtn()?.getAttribute('aria-pressed'), 'true');
-      await clickAria('这个模型能看图');
-      eq('再点一下又关上', visionBtn()?.getAttribute('aria-pressed'), 'false');
+      // 看图能力默认关着：给纯文本模型发图会直接 400
+      const visionChip = (label: string) =>
+        [...rootEl.querySelectorAll('button')].find(
+          (b) => b.textContent?.trim() === label,
+        );
+      check('配置表单里有看图能力选项', has('看图能力'));
+      check('有「能看图（多模态）」选项', visionChip('能看图（多模态）') !== undefined);
+      eq(
+        '默认选的是只能看文字',
+        visionChip('只能看文字')?.getAttribute('aria-pressed'),
+        'true',
+      );
+      await click('能看图（多模态）');
+      eq(
+        '点一下就切到能看图',
+        visionChip('能看图（多模态）')?.getAttribute('aria-pressed'),
+        'true',
+      );
+      await click('只能看文字');
+      eq(
+        '能切回来',
+        visionChip('只能看文字')?.getAttribute('aria-pressed'),
+        'true',
+      );
 
       const warn = 'iOS 默认不允许发出明文 http 请求';
       await typeInto('接口地址', 'http://example.com/v1');

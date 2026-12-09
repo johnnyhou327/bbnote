@@ -2067,7 +2067,7 @@ export async function appendAIMessage(
     /** 这条回答查过哪些数据（界面元数据，不参与拼请求，见 types.ts） */
     toolCalls?: AIToolCallRecord[];
     /** 用户发的图（压缩过的 data URL），见 types.ts 的 AIMessageImage */
-    image?: AIMessageImage;
+    images?: AIMessageImage[];
   },
 ): Promise<AIMessage | undefined> {
   return db.transaction('rw', db.aiMessages, db.aiThreads, async () => {
@@ -2093,7 +2093,7 @@ export async function appendAIMessage(
       ...(opts?.errorText ? { errorText: opts.errorText } : {}),
       ...(opts?.model ? { model: opts.model } : {}),
       ...(toolCalls ? { toolCalls } : {}),
-      ...(opts?.image ? { image: opts.image } : {}),
+      ...(opts?.images && opts.images.length > 0 ? { images: opts.images } : {}),
       createdAt: t,
       updatedAt: t,
       deletedAt: null,
@@ -2102,7 +2102,8 @@ export async function appendAIMessage(
 
     const live = siblings.filter((m) => !m.deletedAt);
     // 图片-only 的消息没有文字，列表页不能显示空白一行
-    const previewText = content.trim() === '' && opts?.image ? '［图片］' : content;
+    const previewText =
+      content.trim() === '' && opts?.images && opts.images.length > 0 ? '［图片］' : content;
     await db.aiThreads.update(threadId, {
       lastMessageAt: t,
       lastMessagePreview: previewOf(previewText, 40),

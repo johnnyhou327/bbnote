@@ -454,29 +454,14 @@ function ProviderSheet({
           </div>
         </div>
 
-        <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>图片</div>
-          <button
-            className="btn"
-            aria-pressed={draft.supportsVision}
-            aria-label="这个模型能看图"
-            style={{
-              width: '100%',
-              justifyContent: 'space-between',
-              borderColor: draft.supportsVision ? 'var(--accent)' : 'var(--border)',
-            }}
-            onClick={() => patch({ supportsVision: !draft.supportsVision })}
-          >
-            <span>{draft.supportsVision ? '这个模型能看图' : '这个模型只能看文字'}</span>
-            <span style={{ color: draft.supportsVision ? 'var(--accent)' : 'var(--text-faint)' }}>
-              {draft.supportsVision ? '✓' : '关'}
-            </span>
-          </button>
-          <div style={{ marginTop: 6, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
-            打开后聊天页才会出现图片按钮。只有多模态模型（GPT-4o、Claude、Gemini、Qwen-VL
-            这类）能收图片；纯文本模型收到图片会直接报错，不确定就先关着。
-          </div>
-        </div>
+        <ChipGroup
+          label="看图能力"
+          options={['vision', 'text']}
+          value={draft.supportsVision ? 'vision' : 'text'}
+          onChange={(v) => patch({ supportsVision: v === 'vision' })}
+          labels={{ vision: '能看图（多模态）', text: '只能看文字' }}
+          hint="选「能看图」之后，聊天里的附件菜单才会出现「从相册选照片」。只有多模态模型（GPT-4o、Claude、Gemini、Qwen-VL 这类）能收图片；纯文本模型收到图片会直接报错，不确定就先选「只能看文字」。"
+        />
 
         <div style={{ marginBottom: 16 }}>
           <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>API Key</div>

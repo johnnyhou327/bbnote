@@ -14,6 +14,7 @@ import {
   GOAL_METRIC_LABEL,
   GOAL_METRIC_UNIT,
   MUSCLE_GROUP_LABEL,
+  messageImages,
 } from '../db/types';
 import type { ChatContentPart, ChatTurn } from './llm';
 
@@ -241,6 +242,7 @@ export function buildSystemPrompt(): string {
     '21. 「长期记忆」是用户确认过、可以长期沿用的偏好和事实（伤病、器械、作息、称呼等）。用它少问重复的问题，但不要拿它当训练数据的来源；和用户当轮说的话冲突时，以当轮为准。用户明确说「记住…」时，用 save_memory 提议写入 —— 会先弹确认卡，用户点了才会存。',
     '22. 「前情提要」是本会话里较早、已经滑出原文窗口的对话摘要。它让你接上之前聊到哪，但不是用户刚说的话；和当轮原文冲突时以原文为准。需要其中提到的精确数据时，仍然先调工具查。',
     '23. 用户可能随消息发来图片（训练截图、体脂秤/皮褶读数、动作姿势照片、课表等）。只描述图里真实看得到的内容，看不清就说看不清，不要脑补；图里的数字可以作为讨论依据，但要写进训练或身体数据仍然得走工具和确认卡。图片是用户发给服务商看的，不要在回答里复述「我收到了图片」这类废话。',
+    '24. 历史消息前面可能带【MM-DD】，表示那句话是那天说的；没带日期的是今天。用户隔了几天重新打开会话、或者看到「重新接上这次会话」时，先以今天的状态卡和用户这次说的话为准，历史只当背景 —— 不要默认上次聊的话题、上次的数字今天还成立，也不要在用户问今天安排时接着上次的进度往下说。',
   ].join('\n');
 }
 
@@ -259,13 +261,55 @@ export function buildFirstUserMessage(
   context: string,
   memories: AIMemory[] = [],
   summary: string | null = null,
+  resume: string | null = null,
 ): string {
-  const extras = [formatMemoryBlock(memories), formatSummaryBlock(summary)].filter(
-    (b) => b !== '',
-  );
+  const extras = [
+    formatMemoryBlock(memories),
+    formatSummaryBlock(summary),
+    resume ?? '',
+  ].filter((b) => b !== '');
   return `[以下是用户的最新数据概览（状态卡），每次对话都会重新生成；精确数据请用工具查]\n${context}${
     extras.length > 0 ? `\n\n${extras.join('\n\n')}` : ''
   }\n[数据概览结束。下面是正常的对话]`;
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/** 本地日期，`MM-DD`。历史消息靠它标出「这是哪天说的」 */
+export function dayLabel(ms: number): string {
+  const d = new Date(ms);
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function dayStart(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/**
+ * 隔了几天重新打开一个旧会话时，给模型的一段「对时」提示。
+ *
+ * 状态卡里一直有「今天」，但历史消息只有 role/content、没有时间 ——
+ * 模型会把上次聊的内容当成刚发生的，于是用户今天问计划，它还在说上次那组
+ * 训练。这里把「上次是几天前」明说出来，再配一条规则让历史只当背景。
+ */
+export function formatResumeNote(
+  messages: AIMessage[],
+  nowMs: number = Date.now(),
+): string {
+  const start = dayStart(nowMs);
+  const older = messages.filter((m) => m.createdAt < start);
+  const last = older[older.length - 1];
+  if (!last) return '';
+  const days = Math.max(1, Math.round((start - dayStart(last.createdAt)) / 86_400_000));
+  return [
+    '## 重新接上这次会话',
+    `上次对话发生在 ${dayLabel(last.createdAt)}（${days} 天前），今天是 ${dayLabel(nowMs)}。`,
+    '先按今天的状态和用户这次说的话回答；历史只当背景，不要默认上次聊的话题、上次的数字今天还成立。',
+  ].join('\n');
 }
 
 /** 状态卡的降级视图：超长时按这个顺序往下砍 */
@@ -499,33 +543,48 @@ function renderState(snap: AIContextSnapshot, view: StateView): string {
  * 不然刚发的那句话可能被它自己挤掉。图片只重放最近 `MAX_HISTORY_IMAGES`
  * 张，更早的退化成纯文字。
  */
-export function buildTurns(messages: AIMessage[]): ChatTurn[] {
-  const usable = messages.filter((m) => m.content.trim() !== '' || m.image !== undefined);
+export function buildTurns(messages: AIMessage[], nowMs: number = Date.now()): ChatTurn[] {
+  const usable = messages.filter(
+    (m) => m.content.trim() !== '' || messageImages(m).length > 0,
+  );
   const picked: ChatTurn[] = [];
   let chars = 0;
   let images = 0;
+  const today = dayLabel(nowMs);
+  /** 最近一条已收进历史的日期。跨天时给更早那条打上日期标记 */
+  let newerDay: string | null = null;
 
   for (let i = usable.length - 1; i >= 0; i -= 1) {
     const m = usable[i];
     if (!m) continue;
     if (picked.length >= MAX_HISTORY_TURNS) break;
 
-    const withImage = m.image !== undefined && images < MAX_HISTORY_IMAGES;
+    // 这条消息还能带上几张图：全局只重放最近 MAX_HISTORY_IMAGES 张
+    const slots = Math.max(0, MAX_HISTORY_IMAGES - images);
+    const usedImages = messageImages(m).slice(0, slots);
     // 预算用超了：图片不再带，纯文字的更早消息也不再进来
-    const weight = m.content.length + (withImage ? HISTORY_IMAGE_CHARS : 0);
+    const weight = m.content.length + usedImages.length * HISTORY_IMAGE_CHARS;
     if (chars + weight > MAX_HISTORY_CHARS && picked.length > 0) break;
     // 一条既没文字、图片又被预算挤掉的消息不携带任何信息
-    if (m.content.trim() === '' && !withImage) continue;
+    if (m.content.trim() === '' && usedImages.length === 0) continue;
 
-    if (withImage && m.image) {
-      images += 1;
+    const day = dayLabel(m.createdAt);
+    // 今天的话不用标；更早的日期在跨天处标一次，让模型知道那段不是刚说的。
+    // 最新一条如果本来就是前几天（例如第二天点重试），也要标出来
+    const mark =
+      (newerDay === null ? day !== today : day !== newerDay) ? `【${day}】` : '';
+    const text = mark === '' ? m.content : m.content === '' ? mark : `${mark} ${m.content}`;
+
+    if (usedImages.length > 0) {
+      images += usedImages.length;
       const parts: ChatContentPart[] = [];
-      if (m.content !== '') parts.push({ type: 'text', text: m.content });
-      parts.push({ type: 'image', dataUrl: m.image.dataUrl });
+      if (text !== '') parts.push({ type: 'text', text });
+      for (const img of usedImages) parts.push({ type: 'image', dataUrl: img.dataUrl });
       picked.push({ role: m.role, content: parts });
     } else {
-      picked.push({ role: m.role, content: m.content });
+      picked.push({ role: m.role, content: text });
     }
+    newerDay = day;
     chars += weight;
   }
 

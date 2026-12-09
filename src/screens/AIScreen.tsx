@@ -11,8 +11,11 @@ import {
 } from '../db/repo';
 import {
   LLM_PROTOCOL_LABEL,
+  MAX_MESSAGE_IMAGES,
+  messageImages,
   type AIMessage,
   type AIMessageImage,
+  type AIThread,
   type ID,
 } from '../db/types';
 import {
@@ -200,6 +203,8 @@ export function AIThreadsScreen() {
   const memories = useAIMemories();
   const pendingMemories = usePendingMemories();
   const savedCount = memories?.length ?? 0;
+  const [renaming, setRenaming] = useState<AIThread | null>(null);
+  const [titleDraft, setTitleDraft] = useState('');
 
   const openNew = (question?: string) => {
     // 连点两下会建出两个空会话 —— state 更新是异步的，挡不住第二次点击
@@ -270,32 +275,36 @@ export function AIThreadsScreen() {
           // 原来写的是 threads !== undefined && length === 0，于是「providers 回来了、
           // threads 还没回来」的那一帧会走到这个分支，渲染出一张没有子节点的卡片 ——
           // 屏幕上先闪一条 2px 高的空框横线，下一帧才被真实内容替换
-          <div className="card card--flush">
+          <div className="thread-list">
             {threads.map((t) => (
-              <button
-                className="row row--tap"
-                key={t.id}
-                style={{ width: '100%', textAlign: 'left' }}
-                onClick={() => nav.push({ name: 'ai-chat', threadId: t.id })}
-              >
-                <div className="row__main">
-                  <div className="row__title">{t.title}</div>
-                  <div className="row__sub">
+              <div className="thread-card" key={t.id}>
+                <button
+                  className="thread-card__main"
+                  onClick={() => nav.push({ name: 'ai-chat', threadId: t.id })}
+                >
+                  <div className="thread-card__title">{t.title}</div>
+                  <div className="thread-card__preview">
                     {/* 建会话时 lastMessageAt 就被写成当下，所以「0 条」的会话会显示成
                         「今天」—— 看着像聊过。一条消息都还没有时直说 */}
                     {t.messageCount === 0
-                      ? `还没有消息 · ${humanDay(t.lastMessageAt)}`
-                      : [
-                          humanDay(t.lastMessageAt),
-                          t.lastMessagePreview,
-                          `${t.messageCount} 条`,
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
+                      ? '还没有消息，点进去问第一句'
+                      : t.lastMessagePreview || '（没有文字预览）'}
                   </div>
-                </div>
-                <span className="row__chevron">›</span>
-              </button>
+                  <div className="thread-card__meta">
+                    {humanDay(t.lastMessageAt)} · {t.messageCount} 条
+                  </div>
+                </button>
+                <button
+                  className="thread-card__rename"
+                  aria-label={`重命名 ${t.title}`}
+                  onClick={() => {
+                    setRenaming(t);
+                    setTitleDraft(t.title);
+                  }}
+                >
+                  ✎
+                </button>
+              </div>
             ))}
           </div>
         )}
@@ -352,7 +361,45 @@ export function AIThreadsScreen() {
             </button>
           </div>
         )}
+
+        {threads !== undefined && threads.length > 0 && (
+          <div style={{ marginTop: 14, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.7 }}>
+            长会话会自动把滑出窗口的较早内容压成一段前情提要，原文一条都不会删；
+            点进会话右上角的 ⓘ 能看到这次到底发了什么。想改标题，点列表行右边的 ✎。
+          </div>
+        )}
       </div>
+
+      {renaming !== null && (
+        <Sheet
+          title="重命名会话"
+          onClose={() => setRenaming(null)}
+          footer={
+            <button
+              className="btn btn--primary btn--block"
+              disabled={titleDraft.trim() === ''}
+              onClick={() => {
+                const title = titleDraft.trim();
+                if (title === '') return;
+                void updateAIThread(renaming.id, { title }).then(() => setRenaming(null));
+              }}
+            >
+              保存
+            </button>
+          }
+        >
+          <input
+            className="input"
+            aria-label="会话标题"
+            value={titleDraft}
+            maxLength={40}
+            onChange={(e) => setTitleDraft(e.target.value)}
+          />
+          <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+            默认标题是第一条消息的前几个字；改过之后就一直用你起的名字。
+          </div>
+        </Sheet>
+      )}
     </>
   );
 }
@@ -379,10 +426,10 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   );
   const [pending, setPending] = useState<{
     text: string;
-    image: AIMessageImage | null;
+    images: AIMessageImage[];
   } | null>(null);
-  /** 待发送的图片（v1 每条消息一张）。发送或移除后清空 */
-  const [image, setImage] = useState<AIMessageImage | null>(null);
+  /** 待发送的图片（每条消息最多 MAX_MESSAGE_IMAGES 张）。发送或移除后清空 */
+  const [images, setImages] = useState<AIMessageImage[]>([]);
   const [imageBusy, setImageBusy] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
@@ -465,13 +512,13 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
   const canSend = active !== undefined && thread !== undefined;
 
-  const fire = (text: string, img: AIMessageImage | null) => {
+  const fire = (text: string, pics: AIMessageImage[]) => {
     speech.stop();
     setDraft('');
-    setImage(null);
+    setImages([]);
     setImageError(null);
     // 不接住的话，任何一次 rejection 都会变成 Node 的 unhandled rejection
-    void chat.send(text, img ?? undefined).catch((err) => console.warn('AI 发送失败', err));
+    void chat.send(text, pics).catch((err) => console.warn('AI 发送失败', err));
   };
 
   /** 过完「B 站链接」这一关之后真正发送：同意页 → 请求 */
@@ -479,18 +526,18 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     speech.stop();
     // 第一次联网前必须明确同意。aiConsentedAt 为空时一个请求都不发
     if (settings?.aiConsentedAt == null) {
-      setPending({ text, image });
+      setPending({ text, images });
       return;
     }
-    fire(text, image);
+    fire(text, images);
   };
 
   const submit = () => {
     const t = draft.trim();
-    if ((t === '' && image === null) || !canSend || chat.streaming) return;
+    if ((t === '' && images.length === 0) || !canSend || chat.streaming) return;
     // 模型打不开 B 站视频。先拦住并给出「怎么把内容弄进来」，而不是让它
     // 回一句「我无法访问链接」，白等一轮。带图时不拦 —— 图本身就是要发的内容
-    if (image === null) {
+    if (images.length === 0) {
       const link = findVideoLink(t);
       if (link !== null) {
         setVideo({ link, text: t });
@@ -500,19 +547,40 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     deliver(t);
   };
 
-  const pickImage = (file: File) => {
+  /** 逐张处理：一张失败不影响其余的，失败原因留在输入栏上方 */
+  const pickImages = (files: File[]) => {
+    const room = MAX_MESSAGE_IMAGES - images.length;
+    if (room <= 0) {
+      setImageError(`一条消息最多带 ${MAX_MESSAGE_IMAGES} 张图`);
+      return;
+    }
+    const batch = files.slice(0, room);
+    if (files.length > room) {
+      setImageError(`一条消息最多带 ${MAX_MESSAGE_IMAGES} 张图，多出的没有加进来`);
+    } else {
+      setImageError(null);
+    }
     setImageBusy(true);
-    setImageError(null);
-    void fileToChatImage(file)
-      .then((result) => {
-        if (result.ok) setImage(result.image);
-        else setImageError(result.error);
-      })
-      .catch((err) => {
+    void (async () => {
+      try {
+        for (const file of batch) {
+          const result = await fileToChatImage(file);
+          if (!result.ok) {
+            setImageError(result.error);
+            continue;
+          }
+          // 用函数式更新：循环里别的状态可能已经变了
+          setImages((prev) =>
+            prev.length >= MAX_MESSAGE_IMAGES ? prev : [...prev, result.image],
+          );
+        }
+      } catch (err) {
         console.warn('图片处理失败', err);
         setImageError('读不出这张图，换一张试试。');
-      })
-      .finally(() => setImageBusy(false));
+      } finally {
+        setImageBusy(false);
+      }
+    })();
   };
 
   /** 把整理好的文稿接在草稿后面；返回是否成功，失败原因由调用方展示 */
@@ -619,15 +687,16 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
       <div className="screen chat" ref={listRef} onScroll={onScroll}>
         {messages.map((m) => (
           <div className={`chat__msg chat__msg--${m.role}`} key={m.id}>
-            {m.image && (
+            {messageImages(m).map((img, i) => (
               <img
                 className="chat__image"
-                src={m.image.dataUrl}
+                key={`${m.id}-img-${i}`}
+                src={img.dataUrl}
                 alt="发送的图片"
-                width={m.image.width}
-                height={m.image.height}
+                width={img.width}
+                height={img.height}
               />
-            )}
+            ))}
             {m.content !== '' && <div className="chat__bubble">{m.content}</div>}
             {/* 重开 app 后活动行从消息自己身上读回来 —— 那段工具返回没落库，
                 所以这里只能显示「查了什么」，不能显示「查到了什么」 */}
@@ -707,17 +776,23 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
       {imageError !== null && <div className="chat__hint">{imageError}</div>}
 
-      {image !== null && (
+      {images.length > 0 && (
         <div className="chat__attach">
-          <img className="chat__attach-thumb" src={image.dataUrl} alt="待发送的图片" />
-          <button
-            className="btn btn--ghost"
-            style={{ minHeight: 32, fontSize: 13.5, padding: '0 10px' }}
-            aria-label="移除图片"
-            onClick={() => setImage(null)}
-          >
-            移除
-          </button>
+          {images.map((img, i) => (
+            <div className="chat__attach-item" key={`pending-${i}`}>
+              <img className="chat__attach-thumb" src={img.dataUrl} alt="待发送的图片" />
+              <button
+                className="chat__attach-x"
+                aria-label={`移除第 ${i + 1} 张图片`}
+                onClick={() => setImages((prev) => prev.filter((_, j) => j !== i))}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          <div className="chat__attach-note">
+            {images.length}/{MAX_MESSAGE_IMAGES} 张 · 点发送才发出
+          </div>
         </div>
       )}
 
@@ -738,31 +813,18 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           ref={imageRef}
           type="file"
           accept="image/jpeg,image/png,image/webp,image/gif"
+          multiple
           style={{ display: 'none' }}
           onChange={(e) => {
-            const file = e.target.files?.[0];
+            const files = Array.from(e.target.files ?? []);
             e.target.value = '';
-            if (file) pickImage(file);
+            if (files.length > 0) pickImages(files);
           }}
         />
-        {active?.supportsVision === true && (
-          <button
-            className="btn btn--ghost chat__round"
-            style={{ flexShrink: 0, minHeight: 44 }}
-            aria-label="添加图片"
-            disabled={!canSend || chat.streaming || imageBusy || image !== null}
-            onClick={() => {
-              setImageError(null);
-              imageRef.current?.click();
-            }}
-          >
-            <AppIcon name="image" size={21} />
-          </button>
-        )}
         <button
           className="btn btn--ghost chat__round"
           style={{ flexShrink: 0, minHeight: 44 }}
-          aria-label="导入文稿"
+          aria-label="添加附件"
           disabled={!canSend || chat.streaming}
           onClick={() => {
             setImportError(null);
@@ -808,7 +870,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           <button
             className="btn btn--primary"
             style={{ flexShrink: 0, minHeight: 44 }}
-            disabled={!canSend || (draft.trim() === '' && image === null)}
+            disabled={!canSend || (draft.trim() === '' && images.length === 0)}
             onClick={submit}
           >
             发送
@@ -827,7 +889,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           onConfirm={() => {
             const p = pending;
             void updateSettings({ aiConsentedAt: Date.now() })
-              .then(() => fire(p.text, p.image))
+              .then(() => fire(p.text, p.images))
               .catch((err) => console.warn('记录同意时间失败', err));
           }}
           onClose={() => setPending(null)}
@@ -859,11 +921,31 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
       )}
 
       {attachOpen && (
-        <Sheet title="导入文稿" onClose={() => setAttachOpen(false)}>
+        <Sheet title="添加附件" onClose={() => setAttachOpen(false)}>
           <div style={{ fontSize: 13.5, color: 'var(--text-dim)', lineHeight: 1.7 }}>
-            可以把训练笔记、CSV，或视频字幕（txt / md / csv / srt / vtt）导入成一条消息。
-            srt 和 vtt 会自动去掉时间轴与序号，最多 {MAX_IMPORT_CHARS} 字。
+            附件和输入框里的文字会作为**同一条消息**发出：选完只是放进输入栏上方的
+            预览，点了「发送」才会真的发出去，不会在你打字之前先让助手开始看。
           </div>
+
+          <button
+            className="btn btn--block"
+            style={{ marginTop: 12 }}
+            aria-label="从相册选照片"
+            disabled={active?.supportsVision !== true || imageBusy}
+            onClick={() => {
+              setAttachOpen(false);
+              setImageError(null);
+              imageRef.current?.click();
+            }}
+          >
+            {imageBusy ? '正在处理图片…' : `从相册选照片（最多 ${MAX_MESSAGE_IMAGES} 张）`}
+          </button>
+          <div style={{ marginTop: 6, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+            {active?.supportsVision === true
+              ? '训练截图、体脂秤/皮褶读数、动作姿势都可以。发之前会自动压缩。'
+              : '当前模型没开启看图。去「模型配置」编辑在用的那份，把「看图能力」选成「能看图」。'}
+          </div>
+
           <button
             className="btn btn--block"
             style={{ marginTop: 12 }}
@@ -872,11 +954,16 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
               fileRef.current?.click();
             }}
           >
-            选择文件
+            选择文件（笔记 / CSV / 字幕）
           </button>
+          <div style={{ marginTop: 6, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
+            支持 txt / md / csv / srt / vtt，srt 和 vtt 会自动去掉时间轴与序号，
+            最多 {MAX_IMPORT_CHARS} 字。内容会插进输入框，可以接着写问题。
+          </div>
+
           <button
             className="btn btn--block"
-            style={{ marginTop: 8 }}
+            style={{ marginTop: 12 }}
             onClick={() => {
               setAttachOpen(false);
               setPasteError(null);
@@ -885,6 +972,20 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           >
             粘贴字幕或文稿
           </button>
+
+          <div
+            style={{
+              marginTop: 16,
+              paddingTop: 12,
+              borderTop: '1px solid var(--border)',
+              fontSize: 12.5,
+              color: 'var(--text-faint)',
+              lineHeight: 1.7,
+            }}
+          >
+            视频暂时不能直接发给模型（OpenAI / Anthropic 的接口都不吃视频文件）。
+            想让它看动作，可以截 2–4 张关键帧当照片发；想看讲解，就复制字幕走上面的导入。
+          </div>
         </Sheet>
       )}
 
