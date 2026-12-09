@@ -59,6 +59,7 @@ import {
   type AIMessage,
   type AIMessageImage,
   type AIToolCallRecord,
+  type AIWriteProposal,
   type AIMessageFinish,
   type AIMessageRole,
   type AIProvider,
@@ -81,6 +82,7 @@ import {
   type MuscleGroup,
   type PlanItem,
   type PlanRole,
+  type PlanSetTarget,
   type PlanSource,
   type SetEntry,
   type WorkoutExercise,
@@ -89,6 +91,11 @@ import {
 } from './types';
 import { CALIPER_METHOD, caliperBodyFat, resolveCaliper } from '../lib/bodyFat';
 import { computeDerived } from '../lib/derivedMetrics';
+import {
+  deriveTargetScalars,
+  normalizeTargetRow,
+  planTargetsOfItem,
+} from '../lib/planTargets';
 
 /**
  * 全部数据读写的唯一入口。
@@ -307,6 +314,8 @@ export async function startSessionWithExercises(
 /** 准备页/计划带下来的一个动作条目。目标为空 = 只加动作，不设要求 */
 export interface SessionPlanEntry {
   exerciseId: ID;
+  /** 逐组目标快照。有它时下面的标量由它派生，不必调用方再算一遍 */
+  targetPlan?: PlanSetTarget[];
   targetSets?: number | null;
   targetReps?: number | null;
   targetWeightKg?: number | null;
@@ -316,11 +325,25 @@ export interface SessionPlanEntry {
 
 /** 只把真正有值的目标准字段摘出来 —— 空字段不入库，老数据的形状保持干净 */
 function targetFields(entry: SessionPlanEntry): Partial<WorkoutExercise> {
+  const plan = entry.targetPlan && entry.targetPlan.length > 0 ? entry.targetPlan : null;
+  // 逐组目标在的时候，标量必须由行派生：调用方（准备页）未必同时带标量，
+  // 而旧界面/旧读法还指望 targetSets 等字段拿得到摘要
+  const derived = plan ? deriveTargetScalars(plan) : null;
   return {
-    ...(entry.targetSets != null ? { targetSets: entry.targetSets } : {}),
-    ...(entry.targetReps != null ? { targetReps: entry.targetReps } : {}),
-    ...(entry.targetWeightKg != null ? { targetWeightKg: entry.targetWeightKg } : {}),
-    ...(entry.targetRir != null ? { targetRir: entry.targetRir } : {}),
+    ...(plan ? { targetPlan: plan } : {}),
+    ...(derived
+      ? {
+          targetSets: derived.targetSets,
+          ...(derived.targetReps != null ? { targetReps: derived.targetReps } : {}),
+          ...(derived.targetWeightKg != null ? { targetWeightKg: derived.targetWeightKg } : {}),
+          ...(derived.targetRir != null ? { targetRir: derived.targetRir } : {}),
+        }
+      : {
+          ...(entry.targetSets != null ? { targetSets: entry.targetSets } : {}),
+          ...(entry.targetReps != null ? { targetReps: entry.targetReps } : {}),
+          ...(entry.targetWeightKg != null ? { targetWeightKg: entry.targetWeightKg } : {}),
+          ...(entry.targetRir != null ? { targetRir: entry.targetRir } : {}),
+        }),
     ...(entry.planNote ? { planNote: entry.planNote } : {}),
   };
 }
@@ -521,6 +544,8 @@ export async function logWorkout(input: {
           restSec: null,
           isWarmup: s.isWarmup ?? false,
           isFailure: false,
+          // AI 补录不知道计划行；显式 null 让对照逻辑不要把它当成老数据
+          planRow: null,
           completedAt: at,
           createdAt: at,
           updatedAt: at,
@@ -677,6 +702,8 @@ export async function appendToSession(input: {
           restSec: null,
           isWarmup: s.isWarmup ?? false,
           isFailure: false,
+          // 追加的组一律算计划外：AI 不知道用户练到计划第几行了
+          planRow: null,
           completedAt: at,
           createdAt: t,
           updatedAt: t,
@@ -737,24 +764,47 @@ export interface WorkoutPlanInput {
   source?: PlanSource;
 }
 
-/** 把计划条目的可选字段收干净：去空白、空串当没有、目标只留正数 */
+/**
+ * 把计划条目的可选字段收干净：去空白、空串当没有、目标只留合法值。
+ *
+ * 有 `targets` 时以行为准，标量由行派生；没有时走旧版单值路径。
+ * 注意两处与 1.16 不同的地方：**重量 0**（自重动作）和 **RIR 0**（力竭）
+ * 都是合法目标，旧代码的 `> 0` 会把它们静默丢掉。
+ */
 function normalizePlanItem(item: PlanItem): PlanItem {
   const positive = (v: number | null | undefined): number | null | undefined => {
     if (v == null) return v;
     return Number.isFinite(v) && v > 0 ? v : null;
   };
+  const nonNegative = (v: number | null | undefined): number | null | undefined => {
+    if (v == null) return v;
+    return Number.isFinite(v) && v >= 0 ? v : null;
+  };
   const normalized: PlanItem = {
     exerciseId: item.exerciseId,
     exerciseName: item.exerciseName.trim(),
   };
-  const sets = positive(item.targetSets);
-  const reps = positive(item.targetReps);
-  const weight = positive(item.targetWeightKg);
-  const rir = positive(item.targetRir);
-  if (sets != null) normalized.targetSets = sets;
-  if (reps != null) normalized.targetReps = reps;
-  if (weight != null) normalized.targetWeightKg = weight;
-  if (rir != null) normalized.targetRir = rir;
+
+  if (item.targets && item.targets.length > 0) {
+    // 空行是有效信息（只要求做完 N 组），不丢；数值/备注各自清洗
+    const rows = item.targets.map(normalizeTargetRow);
+    normalized.targets = rows;
+    const derived = deriveTargetScalars(rows);
+    normalized.targetSets = derived.targetSets;
+    if (derived.targetReps != null) normalized.targetReps = derived.targetReps;
+    if (derived.targetWeightKg != null) normalized.targetWeightKg = derived.targetWeightKg;
+    if (derived.targetRir != null) normalized.targetRir = derived.targetRir;
+  } else {
+    const sets = positive(item.targetSets);
+    const reps = positive(item.targetReps);
+    const weight = nonNegative(item.targetWeightKg);
+    const rir = nonNegative(item.targetRir);
+    if (sets != null) normalized.targetSets = sets;
+    if (reps != null) normalized.targetReps = reps;
+    if (weight != null) normalized.targetWeightKg = weight;
+    if (rir != null) normalized.targetRir = rir;
+  }
+
   if (item.note?.trim()) normalized.note = item.note.trim();
   return normalized;
 }
@@ -868,14 +918,20 @@ export async function startSessionFromPlan(
   const plan = await getWorkoutPlan(planId);
   if (!plan) return null;
   return startSessionWithEntries(
-    plan.items.map((item) => ({
-      exerciseId: item.exerciseId,
-      targetSets: item.targetSets,
-      targetReps: item.targetReps,
-      targetWeightKg: item.targetWeightKg,
-      targetRir: item.targetRir,
-      planNote: item.note,
-    })),
+    plan.items.map((item) => {
+      // 旧计划没有 targets 时也显式铺成行快照。之后计划怎么改，这次训练都
+      // 看自己这份快照 —— 这就是「历史回看看到的是当时的计划」。
+      const targetPlan = planTargetsOfItem(item);
+      return {
+        exerciseId: item.exerciseId,
+        ...(targetPlan ? { targetPlan } : {}),
+        targetSets: item.targetSets,
+        targetReps: item.targetReps,
+        targetWeightKg: item.targetWeightKg,
+        targetRir: item.targetRir,
+        planNote: item.note,
+      };
+    }),
     title ?? plan.title,
     plan.id,
   );
@@ -982,6 +1038,10 @@ export interface NewSetInput {
   rir?: number | null;
   durationSec?: number | null;
   isWarmup?: boolean;
+  /** 对应计划里的第几行；计划外/普通记录写 null（不写 undefined） */
+  planRow?: number | null;
+  qualityMet?: boolean | null;
+  note?: string;
 }
 
 /** 追加一组。这必须在用户点下按钮的瞬间就落库 —— 手机随时可能被系统杀掉 */
@@ -1001,6 +1061,11 @@ export async function addSet(input: NewSetInput): Promise<SetEntry> {
     restSec: null,
     isWarmup: input.isWarmup ?? false,
     isFailure: false,
+    // 显式写 null：读的时候要区分「新记录、明确不在计划里」（null）和
+    // 「1.17 之前的老数据、根本不知道有 planRow 这回事」（undefined）
+    planRow: input.planRow ?? null,
+    ...(input.qualityMet !== undefined ? { qualityMet: input.qualityMet } : {}),
+    ...(input.note?.trim() ? { note: input.note.trim() } : {}),
     completedAt: t,
     createdAt: t,
     updatedAt: t,
@@ -2255,11 +2320,30 @@ function previewOf(text: string, max: number): string {
 /** 一条消息最多记几次工具调用、每条记录最多留多少字 */
 const MAX_TOOL_CALLS_PER_MESSAGE = 20;
 const MAX_TOOL_PREVIEW_CHARS = 200;
+/** 被拒绝的提议快照：最多几行、每行多少字 */
+const MAX_PROPOSAL_ROWS = 30;
+const MAX_PROPOSAL_VALUE_CHARS = 160;
+
+function capProposal(p: AIWriteProposal): AIWriteProposal {
+  return {
+    title: previewOf(p.title, 100),
+    label: previewOf(p.label, 100),
+    rows: p.rows.slice(0, MAX_PROPOSAL_ROWS).map((r) => ({
+      label: previewOf(r.label, 60),
+      value: previewOf(r.value, MAX_PROPOSAL_VALUE_CHARS),
+      ...(r.from !== undefined ? { from: previewOf(r.from, MAX_PROPOSAL_VALUE_CHARS) } : {}),
+    })),
+    ...(p.note ? { note: previewOf(p.note, 200) } : {}),
+  };
+}
 
 /**
  * 把工具活动压进上限里。模型偶尔会连查十几次，不封顶的话一条消息能带上
  * 几十 KB 的预览，`aiMessages` 会跟着备份一起越长越大 ——
  * 而这些字段本来就只是「让用户看见查了什么」。
+ *
+ * 新增的 `planId` / `proposal` 也必须在这里显式带上：这个函数是重建对象，
+ * 漏一个字段就等于落库时把它扔掉（「查看计划」「查看提议」都会失效）。
  */
 function capToolCalls(calls: AIToolCallRecord[] | undefined): AIToolCallRecord[] | undefined {
   if (!calls || calls.length === 0) return undefined;
@@ -2269,6 +2353,8 @@ function capToolCalls(calls: AIToolCallRecord[] | undefined): AIToolCallRecord[]
     argsPreview: previewOf(c.argsPreview, MAX_TOOL_PREVIEW_CHARS),
     status: c.status,
     ...(c.resultPreview ? { resultPreview: previewOf(c.resultPreview, MAX_TOOL_PREVIEW_CHARS) } : {}),
+    ...(c.planId ? { planId: c.planId } : {}),
+    ...(c.proposal ? { proposal: capProposal(c.proposal) } : {}),
   }));
 }
 

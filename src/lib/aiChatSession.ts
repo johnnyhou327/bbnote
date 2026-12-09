@@ -14,6 +14,7 @@ import type {
   AIMessageFinish,
   AIMessageImage,
   AIToolCallRecord,
+  AIWriteProposal,
   ID,
 } from '../db/types';
 import {
@@ -90,6 +91,10 @@ export interface AIToolActivity {
   argsPreview: string;
   status: 'running' | 'ok' | 'error' | 'denied';
   resultPreview?: string;
+  /** 成功建/改计划后可以点开看的那份计划 */
+  planId?: ID;
+  /** 被拒绝的提议快照，点开可以看到当时要写的每一行 */
+  proposal?: AIWriteProposal;
 }
 
 /**
@@ -448,6 +453,13 @@ export class AIChatSession {
           ok: false,
           denied: true,
           label: `${intent.label}（已取消）`,
+          // 卡一关就没了。留一份快照，用户事后还能在对话里点开看当时提议了什么
+          proposal: {
+            title: intent.title,
+            label: intent.label,
+            rows: intent.rows.map((r) => ({ ...r })),
+            ...(intent.note ? { note: intent.note } : {}),
+          },
           json: JSON.stringify({
             denied: true,
             reason:
@@ -465,11 +477,18 @@ export class AIChatSession {
         // AI 的写入（补录体重、改训练组）同样可能让目标越线。横幅只在这里
         // 静默补记 —— 不往工具结果里塞，模型不该因为「用户达成了目标」而改变回答
         announceAchievements(await markGoalAchievements());
+        // 只有计划类写工具的成功 payload 才带 id；别让一个同名 id 字段把
+        // 用户带到不相关的计划上
+        const planId =
+          call.name === 'create_training_plan' || call.name === 'update_training_plan'
+            ? out.payload['id']
+            : undefined;
         return {
           name: call.name,
           ok: out.ok !== false,
           label: out.label,
           json: encodeToolResult(out.payload),
+          ...(typeof planId === 'string' ? { planId } : {}),
         };
       } catch (err) {
         const message = err instanceof Error && err.message ? err.message : '写入失败';
@@ -593,6 +612,8 @@ export class AIChatSession {
             argsPreview,
             status: res.denied ? 'denied' : res.ok ? 'ok' : 'error',
             resultPreview: flatLine(res.json, PREVIEW_CHARS),
+            ...(res.planId !== undefined ? { planId: res.planId } : {}),
+            ...(res.proposal !== undefined ? { proposal: res.proposal } : {}),
           };
           this.setState({ tools: [...activity] });
           results.push({ toolCallId: call.id, content: res.json });
@@ -654,6 +675,8 @@ export class AIChatSession {
       // 此刻循环已经结束，不可能还有 running
       status: a.status === 'error' ? 'error' : a.status === 'denied' ? 'denied' : 'ok',
       ...(a.resultPreview ? { resultPreview: a.resultPreview } : {}),
+      ...(a.planId !== undefined ? { planId: a.planId } : {}),
+      ...(a.proposal !== undefined ? { proposal: a.proposal } : {}),
     }));
 
     try {

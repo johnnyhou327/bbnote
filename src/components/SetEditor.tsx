@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import type { Equipment, MetricType, SetEntry } from '../db/types';
+import type { Equipment, MetricType, PlanSetTarget, SetEntry } from '../db/types';
 import { WEIGHT_STEP } from '../db/types';
+import { planSetTargetText } from '../lib/planTargets';
 import { Sheet } from './ui';
 
 function Stepper({
@@ -78,6 +79,15 @@ export interface SetDraft {
   durationSec: string;
   rir: number | null;
   isWarmup: boolean;
+  /** 本组备注（质量细节，例如「停顿约 2 秒」） */
+  note: string;
+  /** 质量是否达标。null = 还没记录 */
+  qualityMet: boolean | null;
+  /**
+   * 对应计划第几行。number = 计划行；null = 明确的计划外；undefined =
+   * 老数据、不碰这个字段（保存时也不会凭空写进去）
+   */
+  planRow: number | null | undefined;
 }
 
 export function SetEditor({
@@ -88,6 +98,7 @@ export function SetEditor({
   onDelete,
   onClose,
   title,
+  planTarget,
 }: {
   metricType: MetricType;
   equipment: Equipment;
@@ -97,6 +108,8 @@ export function SetEditor({
   onDelete?: () => void;
   onClose: () => void;
   title: string;
+  /** 这一组对应的计划目标。有值时显示要求、质量开关与预填 */
+  planTarget?: PlanSetTarget | undefined;
 }) {
   // 草稿只在挂载时取一次。
   //
@@ -147,6 +160,30 @@ export function SetEditor({
         </div>
       }
     >
+      {planTarget && (
+        <div
+          style={{
+            marginBottom: 16,
+            padding: '10px 12px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--surface-2)',
+            border: '1px solid var(--border)',
+          }}
+        >
+          <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginBottom: 4 }}>
+            计划要求
+          </div>
+          <div style={{ fontSize: 15, fontWeight: 650 }}>
+            {planSetTargetText(planTarget, metricType) || '完成这一组'}
+          </div>
+          {planTarget.note && (
+            <div style={{ fontSize: 13.5, color: 'var(--gold)', marginTop: 4 }}>
+              {planTarget.note}
+            </div>
+          )}
+        </div>
+      )}
+
       {showWeight && (
         <Stepper
           label="重量"
@@ -209,24 +246,79 @@ export function SetEditor({
         这组做完还剩几次力。0 表示力竭。留 1–3 次是增肌的常见练法，长期力竭会拖累恢复。
       </div>
 
-      <button
-        className="row"
-        style={{
-          width: '100%',
-          border: '1px solid var(--border)',
-          borderRadius: 'var(--radius-sm)',
-          background: 'var(--surface-2)',
-        }}
-        onClick={() => setLocal((prev) => ({ ...prev, isWarmup: !prev.isWarmup }))}
-      >
-        <div className="row__main">
-          <div className="row__title">热身组</div>
-          <div className="row__sub">不计入容量统计，也不会算作个人纪录</div>
-        </div>
-        <span className={`badge ${local.isWarmup ? 'badge--accent' : ''}`}>
-          {local.isWarmup ? '是' : '否'}
-        </span>
-      </button>
+      {planTarget && (
+        <>
+          <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
+            质量达标（可选）
+          </div>
+          <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+            {(
+              [
+                [true, '达标'],
+                [false, '没做到'],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={label}
+                className="btn"
+                style={{
+                  flex: 1,
+                  minHeight: 44,
+                  background: local.qualityMet === value ? 'var(--accent)' : 'var(--surface-2)',
+                  borderColor: local.qualityMet === value ? 'var(--accent)' : 'var(--border)',
+                  fontWeight: 650,
+                }}
+                onClick={() =>
+                  setLocal((prev) => ({
+                    ...prev,
+                    qualityMet: prev.qualityMet === value ? null : value,
+                  }))
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-faint)', marginBottom: 16, lineHeight: 1.5 }}>
+            对照计划里这一组的质量要求（例如底部停顿）。再点一次可以取消记录。
+          </div>
+        </>
+      )}
+
+      <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 6 }}>
+        本组备注（可选）
+      </div>
+      <textarea
+        className="input"
+        value={local.note}
+        onChange={(e) => setLocal((prev) => ({ ...prev, note: e.target.value }))}
+        placeholder="例如：停顿约 2 秒"
+        aria-label="本组备注"
+        rows={2}
+        style={{ resize: 'vertical', marginBottom: 16 }}
+      />
+
+      {/* 计划行必须是工作组：标成热身会让这一组不再算作完成计划行 */}
+      {!planTarget && (
+        <button
+          className="row"
+          style={{
+            width: '100%',
+            border: '1px solid var(--border)',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--surface-2)',
+          }}
+          onClick={() => setLocal((prev) => ({ ...prev, isWarmup: !prev.isWarmup }))}
+        >
+          <div className="row__main">
+            <div className="row__title">热身组</div>
+            <div className="row__sub">不计入容量统计，也不会算作个人纪录</div>
+          </div>
+          <span className={`badge ${local.isWarmup ? 'badge--accent' : ''}`}>
+            {local.isWarmup ? '是' : '否'}
+          </span>
+        </button>
+      )}
     </Sheet>
   );
 }
@@ -239,6 +331,24 @@ export function draftFromSet(s: SetEntry): SetDraft {
     durationSec: s.durationSec ? String(s.durationSec) : '',
     rir: s.rir ?? null,
     isWarmup: s.isWarmup,
+    note: s.note ?? '',
+    qualityMet: s.qualityMet ?? null,
+    // 保留三态：老组 `planRow` 是 undefined，编辑时不要把它变成 null
+    planRow: s.planRow,
+  };
+}
+
+/** 还没做的计划行：用目标预填，质量与备注留空等用户判断 */
+export function draftFromTarget(target: PlanSetTarget, planRow: number): SetDraft {
+  return {
+    weightKg: target.weightKg != null ? String(target.weightKg) : '',
+    reps: target.reps != null ? String(target.reps) : '',
+    durationSec: target.durationSec != null ? String(target.durationSec) : '',
+    rir: target.rir ?? null,
+    isWarmup: false,
+    note: '',
+    qualityMet: null,
+    planRow,
   };
 }
 
@@ -248,12 +358,19 @@ export function parseDraft(d: SetDraft): {
   durationSec: number | null;
   rir: number | null;
   isWarmup: boolean;
+  note: string | undefined;
+  qualityMet: boolean | null;
+  planRow: number | null | undefined;
 } {
+  const note = d.note.trim();
   return {
     weightKg: Number(d.weightKg) || 0,
     reps: Number(d.reps) || 0,
     durationSec: d.durationSec.trim() === '' ? null : Number(d.durationSec) || 0,
     rir: d.rir,
     isWarmup: d.isWarmup,
+    note: note ? note : undefined,
+    qualityMet: d.qualityMet,
+    planRow: d.planRow,
   };
 }

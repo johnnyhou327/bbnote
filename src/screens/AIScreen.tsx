@@ -75,8 +75,8 @@ const SUGGESTIONS = [
 /** 粘在底部时算「用户还在看最新内容」的距离阈值 */
 const STICK_PX = 80;
 
-/** 落库的记录与内存里的活动行只差一个 'running'，这行小字用不到别的字段 */
-type ToolLineItem = Pick<AIToolActivity, 'name' | 'label' | 'status'>;
+/** 落库的记录与内存里的活动行只差一个 'running'；计划和提议链接两边都要能点 */
+type ToolLineItem = Pick<AIToolActivity, 'name' | 'label' | 'status' | 'planId' | 'proposal'>;
 
 /**
  * 一条回答查了哪些数据 —— 让用户看得见「它刚才去翻了库」，
@@ -87,27 +87,86 @@ type ToolLineItem = Pick<AIToolActivity, 'name' | 'label' | 'status'>;
  * 具体原因模型会在回答里讲 —— 它收到的是同一句话。
  */
 function ToolLines({ items }: { items: ToolLineItem[] }) {
+  const nav = useNav();
+  // 被拒绝的提议只活在历史行上，点开时才铺成和确认卡一样的逐行样式
+  const [proposal, setProposal] = useState<ToolLineItem['proposal'] | null>(null);
   if (items.length === 0) return null;
   return (
-    <div className="chat__tools">
-      {items.map((t, i) => (
-        <div
-          className={`chat__tool${
-            t.status === 'error'
-              ? ' chat__tool--bad'
-              : t.status === 'denied'
-                ? ' chat__tool--denied'
-                : ''
-          }`}
-          // 同名工具可以在一条回答里查好几次，index 是唯一稳的 key
-          key={`${t.name}-${i}`}
-        >
-          {t.label}
-          {t.status === 'running' ? '…' : ''}
-          {t.status === 'denied' ? '（已取消）' : ''}
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="chat__tools">
+        {items.map((t, i) => (
+          <div
+            className={`chat__tool${
+              t.status === 'error'
+                ? ' chat__tool--bad'
+                : t.status === 'denied'
+                  ? ' chat__tool--denied'
+                  : ''
+            }`}
+            // 同名工具可以在一条回答里查好几次，index 是唯一稳的 key
+            key={`${t.name}-${i}`}
+          >
+            <span>
+              {t.label}
+              {t.status === 'running' ? '…' : ''}
+              {t.status === 'denied' ? '（已取消）' : ''}
+            </span>
+            {t.planId ? (
+              <button
+                className="btn btn--ghost"
+                style={{ minHeight: 28, padding: '0 8px', fontSize: 12.5, flexShrink: 0 }}
+                onClick={() => nav.push({ name: 'plan-detail', planId: t.planId as ID })}
+              >
+                查看计划 ›
+              </button>
+            ) : t.proposal ? (
+              <button
+                className="btn btn--ghost"
+                style={{ minHeight: 28, padding: '0 8px', fontSize: 12.5, flexShrink: 0 }}
+                onClick={() => setProposal(t.proposal ?? null)}
+              >
+                查看提议 ›
+              </button>
+            ) : null}
+          </div>
+        ))}
+      </div>
+
+      {proposal && (
+        <Sheet title={proposal.title || '当时的提议'} onClose={() => setProposal(null)}>
+          <div className="card__hint" style={{ marginBottom: 10, lineHeight: 1.6 }}>
+            {proposal.label}
+          </div>
+          {proposal.rows.map((r, i) => (
+            <div
+              key={i}
+              style={{
+                display: 'flex',
+                gap: 10,
+                padding: '6px 0',
+                fontSize: 14.5,
+                borderTop: i > 0 ? '1px solid var(--border)' : 'none',
+              }}
+            >
+              <span style={{ flexShrink: 0, minWidth: 58, color: 'var(--text-faint)' }}>
+                {r.label}
+              </span>
+              <span style={{ minWidth: 0, lineHeight: 1.5 }}>
+                {r.from !== undefined ? `${r.from} → ${r.value}` : r.value}
+              </span>
+            </div>
+          ))}
+          {proposal.note && (
+            <div className="card__hint" style={{ marginTop: 10, lineHeight: 1.6 }}>
+              {proposal.note}
+            </div>
+          )}
+          <div className="card__hint" style={{ marginTop: 10 }}>
+            这次提议被拒绝了，没有写入任何数据。
+          </div>
+        </Sheet>
+      )}
+    </>
   );
 }
 

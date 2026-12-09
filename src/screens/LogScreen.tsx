@@ -9,14 +9,26 @@ import {
   finishSession,
   markGoalAchievements,
   removeWorkoutExercise,
-  updateSession,
   updateSet,
 } from '../db/repo';
 import { announceAchievements } from '../lib/achievementBanner';
-import type { Exercise, ID, SetEntry, WorkoutExercise } from '../db/types';
-import { Header, Sheet, ConfirmSheet, Empty } from '../components/ui';
+import type {
+  Exercise,
+  ID,
+  PlanSetTarget,
+  SetEntry,
+  WorkoutExercise,
+} from '../db/types';
+import { Header, ConfirmSheet, Empty } from '../components/ui';
+import { SessionTitleSheet } from '../components/SessionTitleSheet';
 import { ExercisePicker } from '../components/ExercisePicker';
-import { SetEditor, draftFromSet, parseDraft, type SetDraft } from '../components/SetEditor';
+import {
+  SetEditor,
+  draftFromSet,
+  draftFromTarget,
+  parseDraft,
+  type SetDraft,
+} from '../components/SetEditor';
 import {
   useAllSets,
   useBodyMetrics,
@@ -35,10 +47,14 @@ import {
   computeRecord,
   detectPR,
   estimate1RM,
-  planProgress,
   roundTo,
   setVolume,
 } from '../lib/calc';
+import {
+  planRowsProgress,
+  planSetTargetText,
+  planTargetsOfExercise,
+} from '../lib/planTargets';
 import { isNative } from '../lib/platform';
 
 /** 休息结束的提示音。iOS 上 navigator.vibrate 不可用，声音是唯一能穿透耳机/嘈杂环境的通道 */
@@ -149,14 +165,19 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
   useWakeLock(true);
 
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [editing, setEditing] = useState<{ set: SetEntry; we: WorkoutExercise } | null>(null);
+  const [editing, setEditing] = useState<{
+    we: WorkoutExercise;
+    /** null = 还没做的计划行，保存时新建一组 */
+    set: SetEntry | null;
+    planRow: number | null | undefined;
+    target: PlanSetTarget | null;
+  } | null>(null);
   const [confirmFinish, setConfirmFinish] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [restEndsAt, setRestEndsAt] = useState<number | null>(null);
   const [prToast, setPrToast] = useState<string | null>(null);
   const [newSetId, setNewSetId] = useState<string | null>(null);
   const [titleEditing, setTitleEditing] = useState(false);
-  const [titleDraft, setTitleDraft] = useState('');
 
   const workoutExercises = useLiveQuery(async () => {
     const list = await db.workoutExercises.where('sessionId').equals(sessionId).toArray();
@@ -265,6 +286,10 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
       durationSec: source?.durationSec ?? null,
       rir: source?.rir ?? null,
       isWarmup: false,
+      // 只复制数值。planRow/质量/备注不能跟着复制 —— 否则计划行会多出第二组，
+      // 或者一个计划外组被误认为完成了某一行
+      planRow: null,
+      qualityMet: null,
     });
 
     setNewSetId(created.id);
@@ -276,11 +301,43 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
     if (secs > 0) setRestEndsAt(Date.now() + secs * 1000);
   };
 
-  const handleSaveEdit = async (set: SetEntry, we: WorkoutExercise, draft: SetDraft) => {
+  /** 编辑已有组，或完成一条待做的计划行（set 为 null 时新建） */
+  const handleSaveEdit = async (
+    we: WorkoutExercise,
+    set: SetEntry | null,
+    planRow: number | null | undefined,
+    draft: SetDraft,
+  ) => {
     const parsed = parseDraft(draft);
-    await updateSet(set.id, parsed);
-    checkPR({ ...set, ...parsed }, we.exerciseId);
+    let saved: SetEntry;
+    let created = false;
+    if (set) {
+      await updateSet(set.id, parsed);
+      saved = { ...set, ...parsed };
+    } else {
+      saved = await addSet({
+        workoutExerciseId: we.id,
+        sessionId,
+        exerciseId: we.exerciseId,
+        weightKg: parsed.weightKg,
+        reps: parsed.reps,
+        durationSec: parsed.durationSec,
+        rir: parsed.rir,
+        isWarmup: parsed.isWarmup,
+        planRow: planRow ?? null,
+        qualityMet: parsed.qualityMet,
+        note: parsed.note,
+      });
+      created = true;
+      setNewSetId(saved.id);
+    }
+    checkPR(saved, we.exerciseId);
     announceAchievements(await markGoalAchievements());
+
+    if (created) {
+      const secs = settings?.defaultRestSec ?? 90;
+      if (secs > 0) setRestEndsAt(Date.now() + secs * 1000);
+    }
   };
 
   const handleAddExercise = async (exerciseId: ID) => {
@@ -304,10 +361,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
     <>
       <Header
         title={session.title || '训练中'}
-        onTitleTap={() => {
-          setTitleDraft(session.title ?? '');
-          setTitleEditing(true);
-        }}
+        onTitleTap={() => setTitleEditing(true)}
         sub={`${formatTime(session.startedAt)} 开始 · ${formatDuration(now - session.startedAt)} · ${workingTotal} 组`}
         onBack={() => nav.back()}
         actions={
@@ -339,28 +393,89 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
           const sets = setsByWe.get(we.id) ?? [];
           const history = historyByExercise.get(we.exerciseId) ?? [];
           const record = computeRecord(history);
-          // 上次训练（不含今天这次）的组，作为「上次 60×8」的提示来源
+          const metricType = exerciseById.get(we.exerciseId)?.metricType;
+          // 上次训练（不含今天这次）的组，作为「上次 60×8」的提示来源。
+          // 它必须摆在卡片最底下：紧贴动作名时，用户会把上次数值当成今天的目标
           const prevSessionSets = history.filter((s) => s.sessionId !== sessionId && !s.isWarmup);
           const lastTimeSummary = prevSessionSets.slice(-3);
-          const plan = planProgress(
-            {
-              targetSets: we.targetSets,
-              targetReps: we.targetReps,
-              targetWeightKg: we.targetWeightKg,
-              targetRir: we.targetRir,
-            },
-            sets,
-            bodyweightOf,
-          );
-          const targetParts: string[] = [];
-          if (we.targetSets != null && we.targetReps != null) {
-            targetParts.push(`${we.targetSets}×${we.targetReps}`);
-          } else if (we.targetSets != null) {
-            targetParts.push(`${we.targetSets} 组`);
-          } else if (we.targetReps != null) {
-            targetParts.push(`${we.targetReps} 次`);
-          }
-          if (we.targetWeightKg != null) targetParts.push(`@${we.targetWeightKg}kg`);
+          const targets = planTargetsOfExercise(we);
+          const plan = targets
+            ? planRowsProgress(targets, sets, { metricType, bodyweight: bodyweightOf })
+            : null;
+          // 计划外的组（热身 + 多做的组）继续按原样列出；计划行本身不进这个列表，
+          // 否则同一组会出现两遍
+          const otherSets = plan
+            ? [...sets.filter((s) => s.isWarmup), ...plan.extraSets].sort(bySetOrder)
+            : sets;
+
+          const renderSet = (s: SetEntry, label: string) => {
+            const verdict = detectPR(s, history);
+            const isNew = s.id === newSetId;
+            return (
+              <button
+                key={s.id}
+                className="row row--tap"
+                style={{
+                  width: '100%',
+                  textAlign: 'left',
+                  paddingLeft: 0,
+                  paddingRight: 0,
+                  background: isNew ? 'var(--surface-2)' : undefined,
+                  borderRadius: isNew ? 8 : undefined,
+                }}
+                onClick={() =>
+                  setEditing({
+                    we,
+                    set: s,
+                    planRow: s.planRow,
+                    target:
+                      typeof s.planRow === 'number' ? targets?.[s.planRow] ?? null : null,
+                  })
+                }
+              >
+                <span
+                  style={{
+                    width: 22,
+                    fontSize: 13.5,
+                    color: 'var(--text-faint)',
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {label}
+                </span>
+                <div className="row__main">
+                  <div
+                    className="num"
+                    style={{ fontSize: 16, fontWeight: 650, display: 'flex', alignItems: 'center', gap: 6 }}
+                  >
+                    {s.isWarmup && <span className="badge">热身</span>}
+                    <span>
+                      {s.weightKg > 0 ? `${s.weightKg}kg × ${s.reps}` : `${s.reps} 次`}
+                    </span>
+                    {s.durationSec ? (
+                      <span style={{ color: 'var(--text-dim)' }}>{s.durationSec}秒</span>
+                    ) : null}
+                    {/* 两个徽标各说各的：重量 PB 是「举起了没用过的重量」，力量 PB
+                        是「估算 1RM 最高」。一组可以只占其一 —— 120kg×1 是重量 PB
+                        但不是力量 PB（如果历史上有 110kg×3 的话），两个都要显示 */}
+                    {verdict.isWeightPR && <span className="badge badge--pr">🏆 重量PB</span>}
+                    {verdict.isStrengthPR && (
+                      <span className="badge badge--green">📈 力量PB</span>
+                    )}
+                  </div>
+                  {s.note && (
+                    <div className="row__sub" style={{ marginTop: 2 }}>
+                      {s.note}
+                    </div>
+                  )}
+                </div>
+                {s.rir !== null && s.rir !== undefined && (
+                  <span className="badge">RIR {s.rir}</span>
+                )}
+                <span className="row__chevron">›</span>
+              </button>
+            );
+          };
 
           return (
             <div className="card" key={we.id} style={{ marginBottom: 12 }}>
@@ -375,15 +490,7 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
                       <span className="badge badge--pr">PB {record.maxWeight}kg</span>
                     )}
                   </div>
-                  {lastTimeSummary.length > 0 && (
-                    <div className="card__hint" style={{ marginTop: 3 }}>
-                      上次{' '}
-                      {lastTimeSummary
-                        .map((s) => `${s.weightKg > 0 ? `${s.weightKg}kg×` : ''}${s.reps}`)
-                        .join('、')}
-                    </div>
-                  )}
-                  {plan.hasTarget && (
+                  {plan && targets && (
                     <div
                       className="card__hint"
                       style={{
@@ -393,13 +500,13 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
                       }}
                     >
                       {plan.achieved ? '✓ 已达标 · ' : ''}
-                      目标 {targetParts.join(' ')} ·{' '}
-                      {we.targetSets != null
-                        ? `达标 ${plan.doneSets}/${we.targetSets} 组`
-                        : `已做 ${plan.doneSets} 组`}
+                      按计划 {targets.length} 组
+                      {plan.targetVolume != null
+                        ? ` · 计划容量 ${Math.round(plan.targetVolume).toLocaleString('zh-CN')} kg`
+                        : ''}
                     </div>
                   )}
-                  {!plan.hasTarget && we.planNote && (
+                  {we.planNote && (
                     <div className="card__hint" style={{ marginTop: 3 }}>
                       {we.planNote}
                     </div>
@@ -415,22 +522,29 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
                 </button>
               </div>
 
-              {sets.map((s, i) => {
-                const verdict = detectPR(s, history);
-                const isNew = s.id === newSetId;
+              {plan?.rows.map((row) => {
+                const actual = row.set;
+                const targetText = planSetTargetText(row.target, metricType);
                 return (
                   <button
-                    key={s.id}
+                    key={`plan-${row.index}`}
                     className="row row--tap"
                     style={{
                       width: '100%',
                       textAlign: 'left',
                       paddingLeft: 0,
                       paddingRight: 0,
-                      background: isNew ? 'var(--surface-2)' : undefined,
-                      borderRadius: isNew ? 8 : undefined,
+                      background: actual?.id === newSetId ? 'var(--surface-2)' : undefined,
+                      borderRadius: actual?.id === newSetId ? 8 : undefined,
                     }}
-                    onClick={() => setEditing({ set: s, we })}
+                    onClick={() =>
+                      setEditing({
+                        we,
+                        set: actual,
+                        planRow: row.index,
+                        target: row.target,
+                      })
+                    }
                   >
                     <span
                       style={{
@@ -440,50 +554,82 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
                         fontVariantNumeric: 'tabular-nums',
                       }}
                     >
-                      {i + 1}
+                      {row.index + 1}
                     </span>
                     <div className="row__main">
                       <div
                         className="num"
-                        style={{ fontSize: 16, fontWeight: 650, display: 'flex', alignItems: 'center', gap: 6 }}
+                        style={{
+                          fontSize: 16,
+                          fontWeight: 650,
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                        }}
                       >
-                        {s.isWarmup && <span className="badge">热身</span>}
-                        <span>
-                          {s.weightKg > 0 ? `${s.weightKg}kg × ${s.reps}` : `${s.reps} 次`}
-                        </span>
-                        {!s.weightKg && s.durationSec ? <span>{s.durationSec} 秒</span> : null}
-                        {s.weightKg > 0 && s.durationSec ? (
-                          <span style={{ color: 'var(--text-dim)' }}>{s.durationSec}秒</span>
-                        ) : null}
-                        {/* 两个徽标各说各的：重量 PB 是「举起了没用过的重量」，力量 PB
-                            是「估算 1RM 最高」。一组可以只占其一 —— 120kg×1 是重量 PB
-                            但不是力量 PB（如果历史上有 110kg×3 的话），两个都要显示 */}
-                        {verdict.isWeightPR && <span className="badge badge--pr">🏆 重量PB</span>}
-                        {verdict.isStrengthPR && (
-                          <span className="badge badge--green">📈 力量PB</span>
+                        {actual ? (
+                          <span>
+                            {actual.weightKg > 0
+                              ? `${actual.weightKg}kg × ${actual.reps}`
+                              : `${actual.reps} 次`}
+                            {actual.durationSec ? ` · ${actual.durationSec} 秒` : ''}
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--gold)' }}>
+                            {targetText || '完成这一组'}
+                          </span>
                         )}
+                        {actual && row.met === true && (
+                          <span className="badge badge--green">✓ 达标</span>
+                        )}
+                        {actual && row.met === false && (
+                          <span className="badge" style={{ color: 'var(--red)' }}>
+                            未达标
+                          </span>
+                        )}
+                        {actual && row.quality === true && (
+                          <span className="badge badge--green">质量✓</span>
+                        )}
+                        {actual && row.quality === false && <span className="badge">质量✗</span>}
+                      </div>
+                      <div className="row__sub" style={{ marginTop: 2 }}>
+                        {actual ? `目标 ${targetText || '完成这一组'}` : '待做'}
+                        {row.target.note ? ` · ${row.target.note}` : ''}
+                        {actual?.note ? ` · 备注：${actual.note}` : ''}
                       </div>
                     </div>
-                    {s.rir !== null && s.rir !== undefined && (
-                      <span className="badge">RIR {s.rir}</span>
-                    )}
                     <span className="row__chevron">›</span>
                   </button>
                 );
               })}
+
+              {otherSets.map((s, i) => renderSet(s, String((plan?.rows.length ?? 0) + i + 1)))}
 
               <button
                 className="btn btn--dashed btn--block"
                 style={{ marginTop: sets.length > 0 ? 10 : 0 }}
                 onClick={() => void handleAddSet(we)}
               >
-                ＋ 添加一组
+                {plan ? '＋ 添加计划外一组' : '＋ 添加一组'}
                 {sets.length > 0 && (
                   <span style={{ color: 'var(--text-faint)', fontWeight: 400 }}>
                     （复制上一组）
                   </span>
                 )}
               </button>
+
+              {lastTimeSummary.length > 0 && (
+                <div
+                  className="card__hint"
+                  style={{ marginTop: 10, color: 'var(--text-faint)', fontSize: 12.5 }}
+                >
+                  上次训练：
+                  {lastTimeSummary
+                    .map((s) => `${s.weightKg > 0 ? `${s.weightKg}kg×` : ''}${s.reps}`)
+                    .join('、')}
+                </div>
+              )}
             </div>
           );
         })}
@@ -575,13 +721,36 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
           // 换一组编辑时按 id 重挂载，草稿才会重新取。不要靠组件内部同步
           // draft —— 父页面每次重渲染都会现造一个 draft 对象，那样会把
           // 正在输入的数字冲回旧值
-          key={editing.set.id}
+          key={editing.set?.id ?? `plan-${editing.we.id}-${editing.planRow}`}
           metricType={exerciseById.get(editing.we.exerciseId)?.metricType ?? 'weight_reps'}
           equipment={exerciseById.get(editing.we.exerciseId)?.equipment ?? 'barbell'}
-          draft={draftFromSet(editing.set)}
-          title={editing.we.exerciseNameSnapshot}
-          onSave={(d) => void handleSaveEdit(editing.set, editing.we, d)}
-          onDelete={() => void deleteSet(editing.set.id)}
+          draft={
+            editing.set
+              ? draftFromSet(editing.set)
+              : draftFromTarget(
+                  editing.target ?? {},
+                  typeof editing.planRow === 'number' ? editing.planRow : 0,
+                )
+          }
+          title={
+            editing.set
+              ? editing.we.exerciseNameSnapshot
+              : `${editing.we.exerciseNameSnapshot} · 第 ${
+                  typeof editing.planRow === 'number' ? editing.planRow + 1 : '?'
+                } 组`
+          }
+          planTarget={editing.target ?? undefined}
+          onSave={(d) =>
+            void handleSaveEdit(editing.we, editing.set, editing.planRow, d)
+          }
+          onDelete={
+            editing.set
+              ? () => {
+                  const target = editing.set;
+                  if (target) void deleteSet(target.id);
+                }
+              : undefined
+          }
           onClose={() => setEditing(null)}
         />
       )}
@@ -620,29 +789,11 @@ export function LogScreen({ sessionId }: { sessionId: ID }) {
       )}
 
       {titleEditing && (
-        <Sheet
-          title="训练名称"
+        <SessionTitleSheet
+          sessionId={sessionId}
+          title={session.title ?? ''}
           onClose={() => setTitleEditing(false)}
-          footer={
-            <button
-              className="btn btn--primary btn--block"
-              onClick={() => {
-                void updateSession(sessionId, { title: titleDraft.trim() || undefined });
-                setTitleEditing(false);
-              }}
-            >
-              保存
-            </button>
-          }
-        >
-          <input
-            className="input"
-            value={titleDraft}
-            onChange={(e) => setTitleDraft(e.target.value)}
-            placeholder="例如：腿日 A"
-            autoFocus
-          />
-        </Sheet>
+        />
       )}
     </>
   );

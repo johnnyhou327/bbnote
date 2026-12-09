@@ -280,7 +280,11 @@ function has(s: string): boolean {
  * —— 训练标签页的快捷入口里就有一行叫「动作库」。
  */
 function headerTitle(): string {
-  return (rootEl.querySelector('.header__title')?.textContent ?? '').replace(/\s+/g, '').trim();
+  // 标题旁的 ✎ 是「可改名」的提示，不是标题的一部分
+  return (rootEl.querySelector('.header__title')?.textContent ?? '')
+    .replace(/\s+/g, '')
+    .replace('✎', '')
+    .trim();
 }
 
 /** 已记录的组行数。用于验证「加了一组」这类计数断言，而不是看某个文案在不在 */
@@ -486,6 +490,16 @@ async function clickThread(exactTitle: string) {
  * 列表行的 aria-label（「查看 最大握力」）和它的可见文字（一长串数值）不是一回事，
  * 按文字找不着它
  */
+/** 点页头标题改名。标题可能带「（第 2 次）」这类自动后缀，只按前缀找 */
+async function clickTitleRename() {
+  const el = rootEl.querySelector('.header button[aria-label^="重命名："]');
+  if (!el) throw new Error('页头标题不可改名');
+  await act(async () => {
+    (el as HTMLElement).click();
+  });
+  await settle();
+}
+
 async function clickAria(ariaLabel: string) {
   const el = rootEl.querySelector(`[aria-label="${ariaLabel}"]`);
   if (!el) throw new Error(`找不到 aria-label：${ariaLabel}`);
@@ -2489,9 +2503,16 @@ async function main() {
     await clickDialogButton('完成（2）');
     check('两个动作进了编辑器', has('动作与目标（2）'), text().slice(0, 200));
 
-    await typeInto('杠铃深蹲 目标组', '3');
-    await typeInto('杠铃深蹲 目标次', '8');
-    await typeInto('杠铃深蹲 目标kg', '60');
+    // 3 组、统一 60kg × 8：加三行，填第一行，再「统一为第 1 组」
+    await clickAria('杠铃深蹲 加一组');
+    await clickAria('杠铃深蹲 加一组');
+    await clickAria('杠铃深蹲 加一组');
+    await typeInto('杠铃深蹲 第1组次数', '8');
+    await typeInto('杠铃深蹲 第1组重量', '60');
+    await clickAria('杠铃深蹲 统一为第 1 组');
+    await clickAria('杠铃卧推 加一组');
+    await typeInto('杠铃卧推 第1组次数', '10');
+    await typeInto('杠铃卧推 第1组重量', '50');
     await click('保存');
     const tplOk = await waitForAsync(async () =>
       (await listWorkoutPlans()).some((p) => p.title === '热身模板'),
@@ -2504,23 +2525,25 @@ async function main() {
     eq('目标组数落库', tpl.items[0]?.targetSets, 3);
     eq('目标次数落库', tpl.items[0]?.targetReps, 8);
     eq('目标重量落库', tpl.items[0]?.targetWeightKg, 60);
-    check('卡片上直接读得出目标', has('3×8 @60kg'), text().slice(0, 240));
+    eq('逐组目标也落库', tpl.items[0]?.targets?.length, 3);
+    check('卡片上直接读得出目标', has('3 组 · 60kg × 8'), text().slice(0, 240));
 
     // ── 编辑：改一个目标，不能把别的字段弄丢 ──
     await click('编辑');
     check('编辑页带回了计划名', headerTitle() === '编辑计划');
     const nameInput = rootEl.querySelector('input[aria-label="计划名称"]') as HTMLInputElement | null;
     eq('计划名预填', nameInput?.value, '热身模板');
-    await typeInto('杠铃卧推 目标kg', '50');
+    await typeInto('杠铃卧推 第1组重量', '55');
     await click('保存');
     const editOk = await waitForAsync(async () => {
       const p = (await listWorkoutPlans()).find((x) => x.title === '热身模板');
-      return p?.items[1]?.targetWeightKg === 50;
+      return p?.items[1]?.targets?.[0]?.weightKg === 55;
     });
     check('改后的目标落库', editOk);
     const edited = (await listWorkoutPlans()).find((p) => p.title === '热身模板')!;
     eq('没改的动作仍在', edited.items.length, 2);
     eq('原动作目标没被顺手清掉', edited.items[0]?.targetSets, 3);
+    eq('逐组行数没被顺手清掉', edited.items[0]?.targets?.length, 3);
     await waitFor(() => headerTitle() === '训练计划');
 
     // ── 准备页加载模板：动作和目标都要带过来 ──
@@ -2534,7 +2557,7 @@ async function main() {
     );
     await click('加载模板：热身模板（2 个动作）');
     check('模板里的动作被加载', has('本次动作（2）'), text().slice(0, 240));
-    check('动作行上带着目标', has('目标 3×8 @60kg'), text().slice(0, 240));
+    check('动作行上带着目标', has('目标 3 组 · 60kg × 8'), text().slice(0, 240));
     await typeInto('训练名称', '腿日 B');
 
     // ── 把当前这套存成模板 ──
@@ -2578,7 +2601,7 @@ async function main() {
     const activeOk = await waitForAsync(async () => (await getActiveSession()) !== undefined);
     check('按计划开始建出了训练', activeOk);
     const active = (await getActiveSession())!;
-    check('落在记录页', await waitFor(() => has('＋ 添加一组')));
+    check('落在记录页', await waitFor(() => has('＋ 添加计划外一组')));
 
     const startedPlan = await getWorkoutPlan(due.id);
     eq('单次计划开始一次后标记完成', startedPlan?.status, 'done');
@@ -2589,15 +2612,38 @@ async function main() {
       `${wes[0]?.targetSets}×${wes[0]?.targetReps}@${wes[0]?.targetWeightKg}`,
       '2×5@100',
     );
-    check('记录页显示目标和进度', has('目标 2×5 @100kg') && has('达标 0/2 组'), text().slice(0, 300));
+    check(
+      '记录页按计划逐组显示要求',
+      has('按计划 2 组') && has('计划容量 1,000 kg') && has('100kg × 5'),
+      text().slice(0, 300),
+    );
 
     const we = wes[0]!;
-    await addSet({ workoutExerciseId: we.id, sessionId: active.id, exerciseId: squat.id, weightKg: 100, reps: 5 });
-    check('做满一组后进度 +1', await waitFor(() => has('达标 1/2 组')));
-    await addSet({ workoutExerciseId: we.id, sessionId: active.id, exerciseId: squat.id, weightKg: 100, reps: 5 });
+    await addSet({
+      workoutExerciseId: we.id,
+      sessionId: active.id,
+      exerciseId: squat.id,
+      weightKg: 100,
+      reps: 5,
+      planRow: 0,
+      qualityMet: true,
+    });
+    check(
+      '做完一组后这一行显示实际值与达标',
+      await waitFor(() => has('✓ 达标') && has('目标 100kg × 5')),
+      text().slice(0, 300),
+    );
+    await addSet({
+      workoutExerciseId: we.id,
+      sessionId: active.id,
+      exerciseId: squat.id,
+      weightKg: 100,
+      reps: 5,
+      planRow: 1,
+    });
     check(
       '做满目标组数后标出已达标',
-      await waitFor(() => has('✓ 已达标 · 目标 2×5 @100kg · 达标 2/2 组')),
+      await waitFor(() => has('✓ 已达标 · 按计划 2 组')),
       text().slice(0, 300),
     );
 
@@ -2615,6 +2661,30 @@ async function main() {
       has('1/1 个动作达标') && has('计划容量 1,000 kg · 实际 1,000 kg'),
       text().slice(0, 400),
     );
+    check(
+      '计划卡逐组给出实际与质量',
+      has('2/2 组达标') && has('实际 100kg × 5') && has('质量✓'),
+      text().slice(0, 400),
+    );
+    // 练完才发现的旧名字（自动沿用了计划名）在这里就能改
+    await clickTitleRename();
+    await typeInto('训练名称', '腿日改名');
+    await click('保存');
+    check(
+      '历史详情能改训练名',
+      await waitFor(() => headerTitle().startsWith('腿日改名')),
+      `实际落在「${headerTitle()}」`,
+    );
+    eq('改名落库', (await getSession(active.id))?.title, '腿日改名');
+
+    check('训练详情能跳回原计划', has('查看原计划'));
+    await click('查看原计划');
+    check(
+      '跳回计划明细能看到每组要求',
+      await waitFor(() => has('动作与要求（1）') && has('第1组')),
+      text().slice(0, 300),
+    );
+    await click('‹');
     await click('‹');
 
     // 收尾：这次训练和这套计划都不留给后面的用例
@@ -4350,7 +4420,7 @@ async function main() {
       cardText().includes('可复用模板') && cardText().includes('正式训练'),
       cardText(),
     );
-    check('卡上逐动作列出目标', cardText().includes('3×8 @100kg'), cardText());
+    check('卡上逐动作列出目标', cardText().includes('3 组 · 100kg × 8'), cardText());
     check('卡上带了备注', cardText().includes('最后一组留 1 次余力'), cardText());
     eq(
       '弹卡之后、点确认之前，计划库一行都没多',

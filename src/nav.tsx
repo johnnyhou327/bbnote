@@ -20,6 +20,8 @@ export type Route =
   // 计划库与计划编辑。planId 省略 = 新建；template 决定新建时的默认形态
   | { name: 'plans' }
   | { name: 'plan-edit'; planId?: ID; template?: boolean }
+  // 只读的计划明细。完成后计划库只剩这一处能回看当时每组的要求
+  | { name: 'plan-detail'; planId: ID }
   | { name: 'settings' }
   | { name: 'avatar' }
   | { name: 'theme' }

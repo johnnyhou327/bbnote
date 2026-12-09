@@ -19,6 +19,7 @@ import {
   MUSCLE_GROUPS,
   MUSCLE_GROUP_LABEL,
   SINGLE_COMPONENT_KEY,
+  type AIWriteProposal,
   type BodyMetric,
   type DateStr,
   type DerivedAgg,
@@ -32,6 +33,7 @@ import {
   type MuscleGroup,
   type PlanItem,
   type PlanRole,
+  type PlanSetTarget,
   type WorkoutPlan,
 } from '../db/types';
 import {
@@ -75,6 +77,12 @@ import {
   upsertMeasure,
 } from '../db/repo';
 import { computeRecord, roundTo, weightTrend } from './calc';
+import {
+  isBlankTargetRow,
+  normalizeTargetRow,
+  planTargetsOfItem,
+  planTargetsText,
+} from './planTargets';
 import { addDays, ageOn, formatTime, fromDateStr, toDateStr, todayStr } from './date';
 import { CALIPER_METHOD, CALIPER_SITES, SEX_LABEL, caliperBodyFat, resolveCaliper } from './bodyFat';
 import { computeDerived, describeDerived } from './derivedMetrics';
@@ -120,6 +128,13 @@ export interface ToolCallResult {
    * 「不要重试同一个写」知道这不是失败，而是用户不想这么做。
    */
   denied?: boolean;
+  /** 成功建/改计划后指向那份计划，界面可以跳过去看 */
+  planId?: ID;
+  /**
+   * 被拒绝的写提议快照。确认卡一关，卡上的内容就没了；留一份在这里，
+   * 用户事后在对话里还能点开看当时提议了什么。
+   */
+  proposal?: AIWriteProposal;
 }
 
 // ─────────────────────────────────────────────────────────
@@ -302,7 +317,22 @@ const PLAN_ITEMS_PARAM = {
     type: 'object',
     properties: {
       exercise: { type: 'string', description: '动作名或动作 id' },
-      targetSets: { type: 'number', description: '目标组数，1–20。只数非热身组' },
+      sets: {
+        type: 'array',
+        description:
+          '逐组目标：每组重量/次数/时间不同时用这个。给了 sets 就以它为准，targetSets 由行数派生。每个元素是一组；空对象 {} 表示「只要求完成这一组」。',
+        items: {
+          type: 'object',
+          properties: {
+            reps: { type: 'number', description: '这一组的目标次数，1–100' },
+            weightKg: { type: 'number', description: '这一组的目标重量（kg），0–1000' },
+            durationSec: { type: 'number', description: '这一组的目标时长（秒），1–3600' },
+            rir: { type: 'number', description: '这一组的目标 RIR，0–10' },
+            note: { type: 'string', description: '这一组的质量要求，例如「底部停顿 3 秒」' },
+          },
+        },
+      },
+      targetSets: { type: 'number', description: '目标组数，1–20。只数非热身组；给了 sets 时忽略' },
       targetReps: { type: 'number', description: '每组最低次数，1–100' },
       targetWeightKg: { type: 'number', description: '每组最低重量（kg），0–1000' },
       targetRir: { type: 'number', description: '目标余力 RIR，0–10，只作参考不参与达标判定' },
@@ -1462,6 +1492,8 @@ async function toolGetTrainingPlans(args: Args): Promise<ToolOutcome> {
           exerciseId: it.exerciseId,
           // 用动作库的当前名字；动作改名后计划里的快照可能已经旧了
           exercise: nameOf.get(it.exerciseId) ?? it.exerciseName,
+          // 逐组目标；旧计划为 null，模型可以退回下面的标量
+          sets: it.targets ?? null,
           targetSets: it.targetSets ?? null,
           targetReps: it.targetReps ?? null,
           targetWeightKg: it.targetWeightKg ?? null,
@@ -3386,8 +3418,18 @@ const PLAN_TARGET_SPECS = [
   ['targetWeightKg', 0, 1000, '目标重量'],
   ['targetRir', 0, 10, '目标 RIR'],
 ] as const;
-const PLAN_ITEM_FIELDS = ['exercise', 'targetSets', 'targetReps', 'targetWeightKg', 'targetRir', 'note'];
+const PLAN_ITEM_FIELDS = [
+  'exercise',
+  'sets',
+  'targetSets',
+  'targetReps',
+  'targetWeightKg',
+  'targetRir',
+  'note',
+];
 const MAX_PLAN_ITEMS = 30;
+/** 一个动作最多逐组列多少行。再多的计划更像训练记录，不像计划 */
+const MAX_PLAN_SET_ROWS = 20;
 
 interface PlanCandidate {
   id: ID;
@@ -3399,19 +3441,67 @@ type ParsedPlanItems =
   | { ok: true; items: PlanItem[]; ignored: string[] }
   | { ok: false; error: string; candidates?: ExerciseCandidate[] };
 
-/** 计划条目 → 确认卡/工具结果上的一行摘要 */
+/** 计划条目 → 确认卡/工具结果上的一行摘要。逐组目标连同每组的质量要求一起说清楚 */
 function planItemTargetText(item: PlanItem): string {
-  const parts: string[] = [];
-  if (item.targetSets != null && item.targetReps != null) {
-    parts.push(`${item.targetSets}×${item.targetReps}`);
-  } else if (item.targetSets != null) {
-    parts.push(`${item.targetSets} 组`);
-  } else if (item.targetReps != null) {
-    parts.push(`${item.targetReps} 次`);
+  const targets = planTargetsOfItem(item);
+  if (!targets) return '只加载动作，不设目标';
+  const parts = [planTargetsText(targets)];
+  // planTargetsText 只讲数值；行内的质量要求（如「底部停顿 3 秒」）跟在后面，
+  // 否则确认卡上看不出这组除了数字还有什么要求
+  const notes = targets
+    .map((t, i) => (t.note ? `第${i + 1}组「${t.note}」` : ''))
+    .filter(Boolean);
+  if (notes.length > 0) parts.push(notes.join('、'));
+  if (item.note) parts.push(item.note);
+  return parts.join(' · ');
+}
+
+/** 解析模型给的逐组目标。全空的行丢掉；任何一格越界都整条拒绝，不悄悄改数 */
+function parsePlanSetTargets(
+  raw: unknown,
+  itemIndex: number,
+): { rows: PlanSetTarget[] } | { error: string } {
+  if (!Array.isArray(raw)) return { error: `第 ${itemIndex + 1} 个动作的 sets 要是一个数组` };
+  if (raw.length > MAX_PLAN_SET_ROWS) {
+    return {
+      error: `第 ${itemIndex + 1} 个动作的 sets 最多 ${MAX_PLAN_SET_ROWS} 行，收到 ${raw.length} 行`,
+    };
   }
-  if (item.targetWeightKg != null) parts.push(`@${item.targetWeightKg}kg`);
-  if (item.targetRir != null) parts.push(`RIR ${item.targetRir}`);
-  return parts.join(' ') || '只加载动作，不设目标';
+  const rows: PlanSetTarget[] = [];
+  for (let j = 0; j < raw.length; j += 1) {
+    const entry = raw[j];
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { error: `第 ${itemIndex + 1} 个动作第 ${j + 1} 组不是对象` };
+    }
+    const a = entry as Args;
+    const row: PlanSetTarget = {};
+    for (const [key, lo, hi, what] of [
+      ['reps', 1, 100, '次数'],
+      ['weightKg', 0, 1000, '重量'],
+      ['durationSec', 1, 3600, '时长'],
+      ['rir', 0, 10, 'RIR'],
+    ] as const) {
+      const v = readNumber(a, key);
+      if (v === 'bad') {
+        return { error: `第 ${itemIndex + 1} 个动作第 ${j + 1} 组的 ${key} 要是数字` };
+      }
+      if (v === null) continue;
+      const err = rangeError(v, lo, hi, `第 ${itemIndex + 1} 个动作第 ${j + 1} 组的${what}`);
+      if (err !== null) return { error: err };
+      row[key] = v;
+    }
+    const note = readString(a, 'note');
+    if (note !== null) {
+      if (note.length > 100) {
+        return { error: `第 ${itemIndex + 1} 个动作第 ${j + 1} 组的 note 最多 100 个字` };
+      }
+      row.note = note;
+    }
+    // 空行本来是有效的「只要求完成这一组」，但模型把每个元素都留空说明它
+    // 其实没想好要什么；退回标量路径更不容易误读
+    if (!isBlankTargetRow(row)) rows.push(normalizeTargetRow(row));
+  }
+  return { rows };
 }
 
 /**
@@ -3454,15 +3544,29 @@ async function parsePlanItems(raw: unknown): Promise<ParsedPlanItems> {
     seen.add(m.exercise.id);
 
     const item: PlanItem = { exerciseId: m.exercise.id, exerciseName: m.exercise.name };
-    for (const [key, lo, hi, what] of PLAN_TARGET_SPECS) {
-      const v = readNumber(a, key);
-      if (v === 'bad') {
-        return { ok: false, error: `第 ${i + 1} 个动作的 ${key} 要是数字` };
+
+    // sets 优先：给了逐组目标就不再读单值标量，否则两套数打架
+    let targets: PlanSetTarget[] | null = null;
+    if (a['sets'] !== undefined && a['sets'] !== null) {
+      const parsedSets = parsePlanSetTargets(a['sets'], i);
+      if ('error' in parsedSets) return { ok: false, error: parsedSets.error };
+      if (parsedSets.rows.length > 0) targets = parsedSets.rows;
+    }
+
+    if (targets) {
+      item.targets = targets;
+      item.targetSets = targets.length;
+    } else {
+      for (const [key, lo, hi, what] of PLAN_TARGET_SPECS) {
+        const v = readNumber(a, key);
+        if (v === 'bad') {
+          return { ok: false, error: `第 ${i + 1} 个动作的 ${key} 要是数字` };
+        }
+        if (v === null) continue;
+        const err = rangeError(v, lo, hi, `第 ${i + 1} 个动作的${what}`);
+        if (err !== null) return { ok: false, error: err };
+        item[key] = v;
       }
-      if (v === null) continue;
-      const err = rangeError(v, lo, hi, `第 ${i + 1} 个动作的${what}`);
-      if (err !== null) return { ok: false, error: err };
-      item[key] = v;
     }
     const note = readString(a, 'note');
     if (note !== null) item.note = note;

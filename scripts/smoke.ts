@@ -234,6 +234,16 @@ import {
   type MuscleLoadWindow,
 } from '../src/lib/calc';
 import {
+  deriveTargetScalars,
+  planRowsProgress,
+  planRowsSummary,
+  planSetActualText,
+  planSetTargetText,
+  planTargetsOfExercise,
+  planTargetsOfItem,
+  planTargetsText,
+} from '../src/lib/planTargets';
+import {
   goalMatchesFilter,
   goalTrendPoints,
   goalWindow,
@@ -2439,7 +2449,12 @@ async function main() {
 
   console.log('\n▸ 训练计划：达标、快照与模板');
   let planSetSeq = 0;
-  const mkPlanSet = (weightKg: number, reps: number, isWarmup = false): SetEntry => {
+  const mkPlanSet = (
+    weightKg: number,
+    reps: number,
+    isWarmup = false,
+    extra: Partial<SetEntry> = {},
+  ): SetEntry => {
     planSetSeq += 1;
     return {
       id: `plan-set-${planSetSeq}`,
@@ -2453,6 +2468,7 @@ async function main() {
       completedAt: 1_000 * planSetSeq,
       createdAt: 1_000 * planSetSeq,
       updatedAt: 1_000 * planSetSeq,
+      ...extra,
     };
   };
 
@@ -2493,6 +2509,186 @@ async function main() {
   eq('只有一个动作达标', planSum.achievedExercises, 1);
   eq('整场实际容量包含无目标动作', planSum.volume, 60 * 8 * 3 + 60 * 8 + 100 * 5);
 
+  console.log('\n▸ 逐组计划目标：读取、对照与总结');
+  const itemTargets = planTargetsOfItem({
+    targets: [
+      { reps: 5, weightKg: 100 },
+      { reps: 5, weightKg: 100 },
+      { reps: 8, weightKg: 95 },
+    ],
+  });
+  eq('条目优先用逐组 targets', itemTargets?.length, 3);
+  eq('组数由行数派生', deriveTargetScalars(itemTargets ?? []).targetSets, 3);
+  eq(
+    '各行重量不一致时不派生单值重量',
+    deriveTargetScalars(itemTargets ?? []).targetWeightKg,
+    undefined,
+  );
+  eq(
+    '各行相同才派生单值',
+    deriveTargetScalars([
+      { reps: 5, weightKg: 100 },
+      { reps: 5, weightKg: 100 },
+    ]).targetWeightKg,
+    100,
+  );
+  eq('旧标量铺成 N 行', planTargetsOfItem({ targetSets: 2, targetReps: 10, targetWeightKg: 40 })?.length, 2);
+  eq('只有次数没有组数不铺行', planTargetsOfItem({ targetReps: 8 }), null);
+  eq('完全没有目标返回 null', planTargetsOfItem({}), null);
+  eq(
+    '动作优先用 targetPlan 快照',
+    planTargetsOfExercise({ targetPlan: [{ reps: 5 }, {}, {}], targetSets: 3 })?.length,
+    3,
+  );
+
+  eq(
+    '统一目标缩成一行',
+    planTargetsText([
+      { reps: 5, weightKg: 100 },
+      { reps: 5, weightKg: 100 },
+    ]),
+    '2 组 · 100kg × 5',
+  );
+  eq(
+    '不同目标逐组列出',
+    planTargetsText([
+      { reps: 5, weightKg: 100 },
+      { reps: 8, weightKg: 95 },
+    ]),
+    '2 组：100kg × 5、95kg × 8',
+  );
+  eq('自重组显示次数', planSetActualText({ weightKg: 0, reps: 8 }), '8 次');
+
+  const rowsProg = planRowsProgress(
+    [
+      { reps: 5, weightKg: 100 },
+      { reps: 5, weightKg: 95 },
+      { reps: 8, weightKg: 90 },
+    ],
+    [
+      mkPlanSet(100, 5, false, { planRow: 0, qualityMet: true, note: '停顿约 2 秒' }),
+      mkPlanSet(90, 5, false, { planRow: 1 }),
+      // 计划外一组、热身一组：都不占计划行
+      mkPlanSet(60, 10, false, { planRow: null }),
+      mkPlanSet(40, 10, true, { planRow: null }),
+    ],
+    { metricType: 'weight_reps' },
+  );
+  eq('按 planRow 对上第 1 行', rowsProg.rows[0]?.set?.weightKg, 100);
+  eq('第 1 行数值达标', rowsProg.rows[0]?.met, true);
+  eq('第 2 行重量不够不达标', rowsProg.rows[1]?.met, false);
+  eq('第 3 行没做', rowsProg.rows[2]?.done, false);
+  eq('计划外组单独列出', rowsProg.extraSets.length, 1);
+  eq('计划外组不顶替计划行', rowsProg.extraSets[0]?.weightKg, 60);
+  eq('质量开关单独统计', rowsProg.rows[0]?.quality, true);
+  check('有没做到的组就不算整项达标', !rowsProg.achieved);
+
+  const outOfRange = planRowsProgress(
+    [{ reps: 5 }],
+    [mkPlanSet(60, 5, false, { planRow: 4 })],
+  );
+  eq('行号越界的组不丢，算计划外', outOfRange.extraSets.length, 1);
+
+  const legacyProg = planRowsProgress(
+    [
+      { reps: 8, weightKg: 60 },
+      { reps: 8, weightKg: 60 },
+    ],
+    [mkPlanSet(60, 8), mkPlanSet(60, 8)],
+  );
+  check('老数据按顺序补到计划行', legacyProg.rows.every((r) => r.done));
+  eq('老数据没有多余的计划外组', legacyProg.extraSets.length, 0);
+
+  const timeProg = planRowsProgress(
+    [{ weightKg: 50, durationSec: 30 }],
+    [mkPlanSet(50, 0, false, { durationSec: 30 })],
+    { metricType: 'weight_time' },
+  );
+  eq('计时动作按时长判定', timeProg.rows[0]?.met, true);
+
+  const rowSum = planRowsSummary([
+    {
+      targets: [{ reps: 5, weightKg: 100 }, { reps: 5, weightKg: 100 }],
+      sets: [
+        mkPlanSet(100, 5, false, { planRow: 0, qualityMet: true }),
+        mkPlanSet(95, 5, false, { planRow: 1, qualityMet: false }),
+      ],
+    },
+    { targets: null, sets: [mkPlanSet(60, 10)] },
+  ]);
+  eq('总结里只有一个动作带目标', rowSum.targetExercises, 1);
+  eq('计划总行数', rowSum.targetRows, 2);
+  eq('数值达标行数', rowSum.metRows, 1);
+  eq('质量达标行数', rowSum.qualityRows, 1);
+  eq('质量记录过的行数', rowSum.qualityCheckedRows, 2);
+  eq('总结容量包含无目标动作', rowSum.volume, 100 * 5 + 95 * 5 + 60 * 10);
+
+  // 逐组目标落库后：标量由行派生，空行保留为「只要求做几组」
+  const perSetPlan = await createWorkoutPlan({
+    title: '逐组计划',
+    role: 'session',
+    status: 'planned',
+    items: [
+      {
+        exerciseId: squat.id,
+        exerciseName: squat.name,
+        targets: [
+          { reps: 5, weightKg: 100 },
+          { reps: 5, weightKg: 100, note: '底部停顿 3 秒' },
+          { reps: 8, weightKg: 95 },
+        ],
+      },
+    ],
+  });
+  const perSetItem = (await getWorkoutPlan(perSetPlan.id))?.items[0];
+  eq('逐组目标落库', perSetItem?.targets?.length, 3);
+  eq('逐组计划派生组数', perSetItem?.targetSets, 3);
+  eq('重量不一致不派生单值', perSetItem?.targetWeightKg, undefined);
+  eq('行内质量要求保留', perSetItem?.targets?.[1]?.note, '底部停顿 3 秒');
+
+  const blankRowPlan = await createWorkoutPlan({
+    title: '空行计划',
+    role: 'session',
+    status: 'planned',
+    items: [
+      { exerciseId: squat.id, exerciseName: squat.name, targets: [{}, {}, {}] },
+    ],
+  });
+  eq(
+    '全空行代表只要求做三组',
+    (await getWorkoutPlan(blankRowPlan.id))?.items[0]?.targetSets,
+    3,
+  );
+
+  // 组的三个新字段：落库、再改回来；备份导出要带着它们
+  const fieldStart = await startSessionWithEntries(
+    [{ exerciseId: squat.id, targetPlan: [{ reps: 5 }, {}, {}] }],
+    '字段往返测试',
+  );
+  if (!fieldStart) throw new Error('字段往返测试没能开始训练');
+  const fieldWe = (await listWorkoutExercises(fieldStart.session.id))[0];
+  if (!fieldWe) throw new Error('字段往返测试没有动作块');
+  const savedSet = await addSet({
+    workoutExerciseId: fieldWe.id,
+    sessionId: fieldStart.session.id,
+    exerciseId: squat.id,
+    weightKg: 100,
+    reps: 5,
+    isWarmup: false,
+    planRow: 1,
+    qualityMet: true,
+    note: '停顿约 2 秒',
+  });
+  const rereadSet = await db.sets.get(savedSet.id);
+  eq('planRow 落库', rereadSet?.planRow, 1);
+  eq('质量开关落库', rereadSet?.qualityMet, true);
+  eq('本组备注落库', rereadSet?.note, '停顿约 2 秒');
+  await updateSet(savedSet.id, { qualityMet: false, note: undefined });
+  const rereadSet2 = await db.sets.get(savedSet.id);
+  eq('质量开关可以改回来', rereadSet2?.qualityMet, false);
+  eq('备注可以清空', rereadSet2?.note, undefined);
+  await discardSession(fieldStart.session.id);
+
   const warmupPlan = await createWorkoutPlan({
     title: '热身流程',
     role: 'warmup',
@@ -2519,6 +2715,8 @@ async function main() {
   eq('目标组数快照到了训练动作上', squatWe?.targetSets, 2);
   eq('目标次数快照到了训练动作上', squatWe?.targetReps, 10);
   eq('目标重量快照到了训练动作上', squatWe?.targetWeightKg, 40);
+  eq('旧计划也快照出逐组目标', squatWe?.targetPlan?.length, 2);
+  eq('逐组快照带着目标次数', squatWe?.targetPlan?.[0]?.reps, 10);
   eq('没有目标的动作保持空', pullupWe?.targetSets, undefined);
   eq('训练头记下了来自哪份计划', fromTemplate?.session.planId, warmupPlan.id);
   eq('模板开始后仍然是模板', (await getWorkoutPlan(warmupPlan.id))?.status, 'template');
@@ -2604,7 +2802,10 @@ async function main() {
   eq('AI 建计划要弹确认卡', aiCreate.kind, 'confirm');
   if (aiCreate.kind === 'confirm') {
     check('确认卡列出计划名', aiCreate.intent.rows.some((r) => r.value === 'AI 推的计划'));
-    check('确认卡列出目标次数', aiCreate.intent.rows.some((r) => r.value.includes('4×6')));
+    check(
+      '确认卡列出目标次数',
+      aiCreate.intent.rows.some((r) => r.value.includes('4 组 · 80kg × 6')),
+    );
     eq('确认之前计划数不变', (await listWorkoutPlans(true)).length, plansBefore);
   }
   if (aiCreate.kind !== 'confirm') throw new Error('AI 建计划没有生成确认卡');
@@ -2619,6 +2820,50 @@ async function main() {
   const readPlans = await runTool('list_training_plans', {});
   check('读工具能查到 AI 计划', readPlans.json.includes('AI 推的计划'));
   check('读工具带出目标组数', readPlans.json.includes('"targetSets":4'));
+  check('旧计划的逐组目标返回 null', readPlans.json.includes('"sets":null'));
+
+  // AI 逐组目标：确认卡逐组展示，确认后落成 targets
+  const aiPerSet = await prepareWrite('create_training_plan', {
+    title: 'AI 逐组计划',
+    items: [
+      {
+        exercise: squat.name,
+        sets: [
+          { reps: 5, weightKg: 100 },
+          { reps: 5, weightKg: 100, note: '底部停顿 3 秒' },
+          { reps: 8, weightKg: 95 },
+        ],
+      },
+    ],
+  });
+  eq('逐组 sets 也弹确认卡', aiPerSet.kind, 'confirm');
+  if (aiPerSet.kind === 'confirm') {
+    check(
+      '确认卡逐组列出重量次数',
+      aiPerSet.intent.rows.some((r) => r.value.includes('3 组：100kg × 5、100kg × 5、95kg × 8')),
+      JSON.stringify(aiPerSet.intent.rows),
+    );
+    check(
+      '确认卡带出每组的质量要求',
+      aiPerSet.intent.rows.some((r) => r.value.includes('第2组「底部停顿 3 秒」')),
+    );
+    await aiPerSet.intent.apply();
+  }
+  const aiPerSetPlan = (await listWorkoutPlans(true)).find((p) => p.title === 'AI 逐组计划');
+  eq('AI 逐组计划落成 targets', aiPerSetPlan?.items[0]?.targets?.length, 3);
+  eq('AI 逐组计划派生组数', aiPerSetPlan?.items[0]?.targetSets, 3);
+  eq('逐组计划不派生单值重量', aiPerSetPlan?.items[0]?.targetWeightKg, undefined);
+  const readPerSet = await runTool('list_training_plans', {});
+  check('读工具返回逐组 sets', readPerSet.json.includes('"sets":[{'));
+
+  const aiBadSet = await prepareWrite('create_training_plan', {
+    title: '坏逐组计划',
+    items: [{ exercise: squat.name, sets: [{ reps: 999 }] }],
+  });
+  eq('逐组次数越界不弹卡', aiBadSet.kind, 'plain');
+  if (aiBadSet.kind === 'plain') {
+    check('逐组越界给模型一句错', aiBadSet.result.json.includes('次数'));
+  }
 
   const aiUpdate = await prepareWrite('update_training_plan', {
     plan: 'AI 推的计划',
@@ -2655,6 +2900,19 @@ async function main() {
 
   const planBackup = await exportBackup();
   check('备份包含训练计划', planBackup.data.workoutPlans.some((p) => p.title === 'AI 推的计划'));
+  check(
+    '备份保留计划的逐组目标',
+    planBackup.data.workoutPlans.find((p) => p.title === 'AI 逐组计划')?.items[0]?.targets
+      ?.length === 3,
+  );
+  check(
+    '备份保留训练动作上的逐组快照',
+    planBackup.data.workoutExercises.some((w) => (w.targetPlan?.length ?? 0) > 0),
+  );
+  check(
+    '备份保留组的计划行与质量字段',
+    planBackup.data.sets.some((s) => s.planRow === 1 && s.qualityMet === false),
+  );
   const legacyImport = await importBackup({
     ...planBackup,
     schemaVersion: 4,

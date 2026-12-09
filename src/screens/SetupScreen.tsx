@@ -11,16 +11,20 @@ import {
 } from '../db/types';
 import { useExercises, useLastSessionTemplate, useWorkoutPlans } from '../hooks/useData';
 import { humanDay } from '../lib/date';
+import { planTargetsOfItem, planTargetsText } from '../lib/planTargets';
 import { useNav } from '../nav';
 
-/** 从计划/模板带过来的目标准；动作本身单独存在 pickedIds 里 */
+/** 从计划/模板带过来的目标；动作本身单独存在 pickedIds 里 */
 type ItemTarget = Pick<
   PlanItem,
-  'targetSets' | 'targetReps' | 'targetWeightKg' | 'targetRir' | 'note'
+  'targets' | 'targetSets' | 'targetReps' | 'targetWeightKg' | 'targetRir' | 'note'
 >;
 
 function targetOf(item: PlanItem): ItemTarget {
+  // 旧计划只有单值目标，这里统一铺成逐组行 —— 开始训练时才能带上 targetPlan
+  const targets = planTargetsOfItem(item);
   return {
+    ...(targets ? { targets } : {}),
     ...(item.targetSets != null ? { targetSets: item.targetSets } : {}),
     ...(item.targetReps != null ? { targetReps: item.targetReps } : {}),
     ...(item.targetWeightKg != null ? { targetWeightKg: item.targetWeightKg } : {}),
@@ -30,12 +34,8 @@ function targetOf(item: PlanItem): ItemTarget {
 }
 
 function targetLabel(target: ItemTarget): string {
-  const parts: string[] = [];
-  if (target.targetSets != null || target.targetReps != null) {
-    parts.push(`${target.targetSets ?? '?'}×${target.targetReps ?? '?'}`);
-  }
-  if (target.targetWeightKg != null) parts.push(`@${target.targetWeightKg}kg`);
-  return parts.join(' ');
+  if (!target.targets || target.targets.length === 0) return '';
+  return planTargetsText(target.targets);
 }
 
 /**
@@ -129,7 +129,18 @@ export function SetupScreen() {
     if (busy || aliveIds.length === 0) return;
     setBusy(true);
     const result = await startSessionWithEntries(
-      aliveIds.map((exerciseId) => ({ exerciseId, ...(targets[exerciseId] ?? {}) })),
+      aliveIds.map((exerciseId) => {
+        const t = targets[exerciseId];
+        return {
+          exerciseId,
+          ...(t?.targets ? { targetPlan: t.targets } : {}),
+          ...(t?.targetSets != null ? { targetSets: t.targetSets } : {}),
+          ...(t?.targetReps != null ? { targetReps: t.targetReps } : {}),
+          ...(t?.targetWeightKg != null ? { targetWeightKg: t.targetWeightKg } : {}),
+          ...(t?.targetRir != null ? { targetRir: t.targetRir } : {}),
+          ...(t?.note ? { planNote: t.note } : {}),
+        };
+      }),
       title.trim() || undefined,
     );
     if (!result) {

@@ -104,22 +104,50 @@ export interface WorkoutExercise extends BaseEntity {
   targetReps?: number | null;
   targetWeightKg?: number | null;
   targetRir?: number | null;
-  /** 计划里为这个动作写的备注 */
+  /** 计划里为这个动作写的备注（动作级质量要求，例如「底部停顿 3 秒」） */
   planNote?: string;
+  /**
+   * 开始训练那一刻的**逐组目标快照**。有它时界面按行展示、
+   * 按行对照实际；旧的单值 target* 仍保留，供不认逐组的旧逻辑（AI 读工具、
+   * 老备份）使用。没有它 = 1.17.0 之前开始的训练，界面会用 target* 合成行。
+   */
+  targetPlan?: PlanSetTarget[] | null;
+}
+
+/**
+ * 一组的目标。
+ *
+ * - 空对象 `{}` = 只要求完成这一组，不检查数值（用来表达「3 组、不限次数」）
+ * - 有的字段才会比较：没写次数就不管次数，没写重量就不管重量
+ */
+export interface PlanSetTarget {
+  reps?: number | null;
+  weightKg?: number | null;
+  durationSec?: number | null;
+  rir?: number | null;
+  /** 这一组的质量要求，例如「底部停顿 3 秒」 */
+  note?: string;
 }
 
 /**
  * 计划里的一个动作条目。它存在于计划上，开始训练时才快照到
- * `WorkoutExercise.target*`。
+ * `WorkoutExercise.target*` / `targetPlan`。
  */
 export interface PlanItem {
   exerciseId: ID;
   /** 计划创建时的动作名快照 —— 动作改名/归档后计划里仍显示得出来 */
   exerciseName: string;
+  /**
+   * 逐组目标。有它时 `targetSets` 等标量由它派生（见 repo 的 normalizePlanItem），
+   * 但旧字段仍然写，兼容不认 targets 的读法。
+   */
+  targets?: PlanSetTarget[];
+  /** 旧版单值目标。没有 targets 时是唯一来源；有 targets 时是派生摘要 */
   targetSets?: number | null;
   targetReps?: number | null;
   targetWeightKg?: number | null;
   targetRir?: number | null;
+  /** 动作级质量要求 / 备注 */
   note?: string;
 }
 
@@ -175,6 +203,18 @@ export interface SetEntry extends BaseEntity {
   /** 热身组不计入容量统计，也不参与 PR 判定 */
   isWarmup: boolean;
   isFailure?: boolean;
+  /**
+   * 对应计划里的第几行（0 起）。
+   *
+   * 三态是有意的：数字 = 计划行；`null` = 明确知道它是计划外（新写入的组都会写
+   * `null`）；`undefined` = 1.17.0 之前的老数据，既不知道也不属于任何行，
+   * 对照旧计划时按非热身组的先后顺序逐位匹配。
+   */
+  planRow?: number | null;
+  /** 用户判断这一组有没有达到质量要求。null/undefined = 没记录 */
+  qualityMet?: boolean | null;
+  /** 本组自己的备注，例如「停顿约 2 秒」 */
+  note?: string;
   completedAt: Millis;
 }
 
@@ -413,6 +453,25 @@ export interface AIToolCallRecord {
   status: 'ok' | 'error' | 'denied';
   /** 结果开头的单行摘要，失败时是错误原因 */
   resultPreview?: string;
+  /** 成功建/改训练计划后记下的计划 id，界面可以直接跳过去看 */
+  planId?: ID;
+  /**
+   * 被用户拒绝的写提议快照。`denied` 的那一行光写「已取消」看不出
+   * 用户到底拒绝了什么 —— 事后能点开看当时准备写的内容。
+   */
+  proposal?: AIWriteProposal;
+}
+
+/** 一条确认卡的内容快照。字段与 `aiTools.ts` 的 WriteIntent 对应，但独立定义，
+ * 避免 db/types 反向依赖工具层 */
+export interface AIWriteProposal {
+  /** 卡的标题，如「新建训练计划」 */
+  title: string;
+  /** 一行说明，如「新建计划「腿日 A」（5 个动作）」 */
+  label: string;
+  rows: { label: string; value: string; from?: string }[];
+  /** 卡上的补充说明（例如被忽略的字段） */
+  note?: string;
 }
 
 /**

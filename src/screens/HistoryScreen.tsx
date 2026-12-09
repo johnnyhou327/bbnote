@@ -17,13 +17,16 @@ import {
   type Exercise,
   type ID,
   type MuscleGroup,
+  type PlanSetTarget,
   type SetEntry,
+  type WorkoutExercise,
 } from '../db/types';
 import { BodyFigure } from '../components/BodyFigure';
 import { CalendarMonth, type DayMark } from '../components/CalendarMonth';
 import { Segmented } from '../components/Segmented';
 import { BarChart } from '../components/charts/BarChart';
 import { ConfirmSheet, Empty, Header, Stat, StatRow } from '../components/ui';
+import { SessionTitleSheet } from '../components/SessionTitleSheet';
 import { SetEditor, draftFromSet, parseDraft } from '../components/SetEditor';
 import {
   useBodyMetrics,
@@ -44,11 +47,16 @@ import {
   bySetOrder,
   forgottenSessionGap,
   lastActivityAt,
-  planProgress,
-  planSessionSummary,
   setVolume,
   workingSets,
 } from '../lib/calc';
+import {
+  planRowsProgress,
+  planRowsSummary,
+  planSetActualText,
+  planSetTargetText,
+  planTargetsOfExercise,
+} from '../lib/planTargets';
 
 /**
  * 历史 = 「我练了多少」。两个视图回答两个不同的问题：
@@ -467,7 +475,13 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
   // 序号要拿同一天的全部兄弟会话才数得出来，所以整份都取回来
   const allSessions = useSessions();
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [editing, setEditing] = useState<SetEntry | null>(null);
+  // 编辑一组时把动作和它对上的计划行一起带上：没有它们，历史里就没法补质量开关
+  const [editing, setEditing] = useState<{
+    set: SetEntry;
+    we: WorkoutExercise;
+    target: PlanSetTarget | null;
+  } | null>(null);
+  const [titleEditing, setTitleEditing] = useState(false);
   const [fixingEnd, setFixingEnd] = useState(false);
   const metrics = useBodyMetrics() ?? [];
 
@@ -520,19 +534,28 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
 
   // 计划达标：动作上的目标是从开始训练那一刻快照下来的，
   // 之后计划被改/删都不影响这里
-  const targetRows = (data?.wes ?? []).map((we) => {
+  const planExercises = (data?.wes ?? []).map((we) => {
     const weSets = sets.filter((s) => s.workoutExerciseId === we.id);
-    const target = {
-      targetSets: we.targetSets,
-      targetReps: we.targetReps,
-      targetWeightKg: we.targetWeightKg,
-      targetRir: we.targetRir,
-    };
-    return { we, sets: weSets, target, progress: planProgress(target, weSets, bodyweightOf) };
+    const targets = planTargetsOfExercise(we);
+    const metricType = exerciseById.get(we.exerciseId)?.metricType;
+    const progress = targets
+      ? planRowsProgress(targets, weSets, {
+          ...(metricType !== undefined ? { metricType } : {}),
+          bodyweight: bodyweightOf,
+        })
+      : null;
+    return { we, sets: weSets, targets, metricType, progress };
   });
-  const withTarget = targetRows.filter((r) => r.progress.hasTarget);
-  const planTotal = planSessionSummary(
-    targetRows.map((r) => ({ target: r.target, sets: r.sets, bodyweight: bodyweightOf })),
+  const withTarget = planExercises.filter(
+    (r): r is typeof r & { progress: NonNullable<typeof r.progress> } => r.progress !== null,
+  );
+  const planTotal = planRowsSummary(
+    planExercises.map((r) => ({
+      targets: r.targets,
+      sets: r.sets,
+      ...(r.metricType !== undefined ? { metricType: r.metricType } : {}),
+      bodyweight: bodyweightOf,
+    })),
   );
 
   return (
@@ -548,6 +571,7 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
               ? `${humanDay(session.startedAt)} · ${formatTime(at)} 开始 · ${formatDuration(durationMs)}`
               : humanDay(session.startedAt)
         }
+        onTitleTap={() => setTitleEditing(true)}
         onBack={() => nav.back()}
       />
 
@@ -581,45 +605,184 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
         {withTarget.length > 0 && (
           <div className="card" style={{ marginTop: 12 }}>
             <div className="card__head">
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div className="card__title">计划达标</div>
                 <div className="card__hint" style={{ marginTop: 3 }}>
                   {planTotal.achievedExercises}/{planTotal.targetExercises} 个动作达标
                   {planTotal.targetVolume != null
                     ? ` · 计划容量 ${Math.round(planTotal.targetVolume).toLocaleString('zh-CN')} kg · 实际 ${Math.round(planTotal.volume).toLocaleString('zh-CN')} kg`
                     : ''}
+                  {planTotal.targetRows > 0
+                    ? ` · ${planTotal.metRows}/${planTotal.targetRows} 组达标`
+                    : ''}
+                  {planTotal.qualityCheckedRows > 0
+                    ? ` · 质量 ${planTotal.qualityRows}/${planTotal.qualityCheckedRows} 组`
+                    : ''}
                 </div>
               </div>
+              {session.planId && (
+                <button
+                  className="btn btn--ghost"
+                  style={{ flexShrink: 0, minHeight: 32, fontSize: 13 }}
+                  onClick={() => nav.push({ name: 'plan-detail', planId: session.planId as ID })}
+                >
+                  查看原计划 ›
+                </button>
+              )}
             </div>
-            {withTarget.map(({ we, progress }) => (
-              <div
-                key={we.id}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  padding: '7px 0',
-                  borderTop: '1px solid var(--border)',
-                  fontSize: 14.5,
-                }}
-              >
-                <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {we.exerciseNameSnapshot}
-                </span>
-                <span
+
+            {withTarget.map(({ we, sets: weSets, metricType, progress }) => {
+              // 热身组不占计划行，和「计划外」的组一起放在动作末尾
+              const otherSets = [
+                ...weSets.filter((s) => s.isWarmup),
+                ...progress.extraSets,
+              ].sort(bySetOrder);
+              return (
+                <div
+                  key={we.id}
                   style={{
-                    flexShrink: 0,
-                    color: progress.achieved ? 'var(--green)' : 'var(--text-faint)',
-                    fontWeight: 600,
+                    borderTop: '1px solid var(--border)',
+                    paddingTop: 10,
+                    marginTop: 10,
                   }}
                 >
-                  {progress.achieved ? '已达标' : '未达标'} ·{' '}
-                  {we.targetSets != null
-                    ? `${progress.doneSets}/${we.targetSets} 组`
-                    : `已做 ${progress.doneSets} 组`}
-                </span>
-              </div>
-            ))}
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      fontSize: 14.5,
+                    }}
+                  >
+                    <span
+                      style={{
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        fontWeight: 650,
+                      }}
+                    >
+                      {we.exerciseNameSnapshot}
+                    </span>
+                    <span
+                      style={{
+                        flexShrink: 0,
+                        color: progress.achieved ? 'var(--green)' : 'var(--text-faint)',
+                        fontWeight: 600,
+                        fontSize: 13,
+                      }}
+                    >
+                      {progress.achieved
+                        ? '已达标'
+                        : `${progress.rows.filter((r) => r.done).length}/${progress.rows.length} 组`}
+                    </span>
+                  </div>
+
+                  {we.planNote && (
+                    <div className="card__hint" style={{ color: 'var(--gold)', marginTop: 2 }}>
+                      {we.planNote}
+                    </div>
+                  )}
+
+                  <div style={{ marginTop: 4 }}>
+                    {progress.rows.map((row) => (
+                      <button
+                        key={row.index}
+                        className="row row--tap"
+                        style={{
+                          width: '100%',
+                          textAlign: 'left',
+                          paddingLeft: 0,
+                          paddingRight: 0,
+                        }}
+                        onClick={() => {
+                          if (row.set) setEditing({ set: row.set, we, target: row.target });
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 46,
+                            flexShrink: 0,
+                            fontSize: 12.5,
+                            color: 'var(--text-faint)',
+                          }}
+                        >
+                          第{row.index + 1}组
+                        </span>
+                        <div className="row__main">
+                          <div style={{ fontSize: 14.5 }}>
+                            {planSetTargetText(row.target, metricType) || '完成这一组'}
+                            {row.target.note && (
+                              <span style={{ color: 'var(--gold)' }}> · {row.target.note}</span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              marginTop: 2,
+                              color: 'var(--text-faint)',
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            {row.set ? (
+                              <>
+                                实际 {planSetActualText(row.set, metricType)}
+                                {row.met === true && (
+                                  <span style={{ color: 'var(--green)' }}> · ✓达标</span>
+                                )}
+                                {row.met === false && (
+                                  <span style={{ color: 'var(--red)' }}> · 未达标</span>
+                                )}
+                                {row.quality === true && (
+                                  <span style={{ color: 'var(--green)' }}> · 质量✓</span>
+                                )}
+                                {row.quality === false && (
+                                  <span style={{ color: 'var(--red)' }}> · 质量✗</span>
+                                )}
+                                {row.quality === null && row.target.note && ' · 质量未记录'}
+                                {row.set.note ? ` · ${row.set.note}` : ''}
+                              </>
+                            ) : (
+                              '未记录'
+                            )}
+                          </div>
+                        </div>
+                        {row.set && <span className="row__chevron">›</span>}
+                      </button>
+                    ))}
+
+                    {otherSets.map((s) => (
+                      <button
+                        key={s.id}
+                        className="row row--tap"
+                        style={{
+                          width: '100%',
+                          textAlign: 'left',
+                          paddingLeft: 0,
+                          paddingRight: 0,
+                        }}
+                        onClick={() => setEditing({ set: s, we, target: null })}
+                      >
+                        <span style={{ width: 46, flexShrink: 0 }} />
+                        <div className="row__main">
+                          <div style={{ fontSize: 14.5 }}>
+                            {planSetActualText(s, metricType)}
+                            {s.isWarmup && (
+                              <span className="badge" style={{ marginLeft: 6 }}>
+                                热身
+                              </span>
+                            )}
+                          </div>
+                          <div className="row__sub">计划外</div>
+                        </div>
+                        <span className="row__chevron">›</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -646,8 +809,7 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
           </div>
         )}
 
-        {(data?.wes ?? []).map((we) => {
-          const weSets = sets.filter((s) => s.workoutExerciseId === we.id);
+        {planExercises.map(({ we, sets: weSets, progress }) => {
           const maxWeight = Math.max(0, ...weSets.filter((s) => !s.isWarmup).map((s) => s.weightKg));
           return (
             <div className="card" key={we.id} style={{ marginTop: 12 }}>
@@ -655,25 +817,33 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
                 <div className="card__title">{we.exerciseNameSnapshot}</div>
                 {maxWeight > 0 && <span className="badge">最重 {maxWeight}kg</span>}
               </div>
-              {weSets.map((s, i) => (
-                <button
-                  key={s.id}
-                  className="row row--tap"
-                  style={{ width: '100%', textAlign: 'left', paddingLeft: 0, paddingRight: 0 }}
-                  onClick={() => setEditing(s)}
-                >
-                  <span style={{ width: 22, fontSize: 13.5, color: 'var(--text-faint)' }}>{i + 1}</span>
-                  <div className="row__main">
-                    <div className="num" style={{ fontSize: 16, fontWeight: 600 }}>
-                      {s.weightKg > 0 ? `${s.weightKg}kg × ${s.reps}` : `${s.reps} 次`}
-                      {s.durationSec ? ` · ${s.durationSec}秒` : ''}
+              {progress ? (
+                // 计划行连同计划外的组都已经列在上面的「计划达标」里，这里不再重复；
+                // 点那一行照样能改，这张卡只剩「移除这个动作」这个入口
+                <div className="card__hint">
+                  每一组都在上面的「计划达标」里，点那一行就能修改或补质量记录。
+                </div>
+              ) : (
+                weSets.map((s, i) => (
+                  <button
+                    key={s.id}
+                    className="row row--tap"
+                    style={{ width: '100%', textAlign: 'left', paddingLeft: 0, paddingRight: 0 }}
+                    onClick={() => setEditing({ set: s, we, target: null })}
+                  >
+                    <span style={{ width: 22, fontSize: 13.5, color: 'var(--text-faint)' }}>{i + 1}</span>
+                    <div className="row__main">
+                      <div className="num" style={{ fontSize: 16, fontWeight: 600 }}>
+                        {s.weightKg > 0 ? `${s.weightKg}kg × ${s.reps}` : `${s.reps} 次`}
+                        {s.durationSec ? ` · ${s.durationSec}秒` : ''}
+                      </div>
                     </div>
-                  </div>
-                  {s.isWarmup && <span className="badge">热身</span>}
-                  {s.rir !== null && s.rir !== undefined && <span className="badge">RIR {s.rir}</span>}
-                  <span className="row__chevron">›</span>
-                </button>
-              ))}
+                    {s.isWarmup && <span className="badge">热身</span>}
+                    {s.rir !== null && s.rir !== undefined && <span className="badge">RIR {s.rir}</span>}
+                    <span className="row__chevron">›</span>
+                  </button>
+                ))
+              )}
               {/* 这是这张卡上唯一会删数据的按钮，得让人看出来它可点、且是危险动作。
                   之前用 --text-faint 的灰字，看着跟禁用状态没区别 */}
               <button
@@ -714,14 +884,24 @@ export function SessionDetailScreen({ sessionId }: { sessionId: ID }) {
       {editing && (
         <SetEditor
           // 理由同记录页：草稿只在挂载时取一次，换一组靠 key 重挂载
-          key={editing.id}
-          metricType={exerciseById.get(editing.exerciseId)?.metricType ?? 'weight_reps'}
-          equipment={exerciseById.get(editing.exerciseId)?.equipment ?? 'barbell'}
-          draft={draftFromSet(editing)}
+          key={editing.set.id}
+          metricType={exerciseById.get(editing.set.exerciseId)?.metricType ?? 'weight_reps'}
+          equipment={exerciseById.get(editing.set.exerciseId)?.equipment ?? 'barbell'}
+          draft={draftFromSet(editing.set)}
           title="修改这一组"
-          onSave={(d) => void updateSet(editing.id, parseDraft(d))}
-          onDelete={() => void deleteSet(editing.id)}
+          // 计划行带上目标，历史里也能补「质量达标」和本组备注
+          planTarget={editing.target ?? undefined}
+          onSave={(d) => void updateSet(editing.set.id, parseDraft(d))}
+          onDelete={() => void deleteSet(editing.set.id)}
           onClose={() => setEditing(null)}
+        />
+      )}
+
+      {titleEditing && (
+        <SessionTitleSheet
+          sessionId={sessionId}
+          title={session.title ?? ''}
+          onClose={() => setTitleEditing(false)}
         />
       )}
 
