@@ -923,8 +923,9 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
       {attachOpen && (
         <Sheet title="添加附件" onClose={() => setAttachOpen(false)}>
           <div style={{ fontSize: 13.5, color: 'var(--text-dim)', lineHeight: 1.7 }}>
-            附件和输入框里的文字会作为**同一条消息**发出：选完只是放进输入栏上方的
-            预览，点了「发送」才会真的发出去，不会在你打字之前先让助手开始看。
+            附件和输入框里的文字会作为
+            <strong>同一条消息</strong>
+            发出：选完只是放进输入栏上方的预览，点了「发送」才会真的发出去，不会在你打字之前先让助手开始看。
           </div>
 
           <button
