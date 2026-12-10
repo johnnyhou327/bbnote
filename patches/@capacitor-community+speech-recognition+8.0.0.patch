@@ -1,0 +1,23 @@
+diff --git a/node_modules/@capacitor-community/speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognition.swift b/node_modules/@capacitor-community/speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognition.swift
+index ee3eb02..1e6b7f2 100644
+--- a/node_modules/@capacitor-community/speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognition.swift
++++ b/node_modules/@capacitor-community/speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognition.swift
+@@ -91,6 +91,18 @@ public class SpeechRecognition: CAPPlugin, CAPBridgedPlugin {
+ 
+             self.recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
+             self.recognitionRequest?.shouldReportPartialResults = partialResults
++            // 听写场景：让系统按说话节奏断句，并在最终结果里补标点。
++            // addsPunctuation 是 iOS 16 起才有的；旧系统保持原行为。
++            self.recognitionRequest?.taskHint = .dictation
++            if #available(iOS 16.0, *) {
++                self.recognitionRequest?.addsPunctuation = call.getBool("addsPunctuation") ?? false
++            }
++            // 动作名、肌群名这类固定说法交给系统当上下文，减少「肩袖肌群」
++            // 被听成「尖秀集群」这类同音错误。
++            let contextualStrings: [String] = call.getArray("contextualStrings", String.self) ?? []
++            if !contextualStrings.isEmpty {
++                self.recognitionRequest?.contextualStrings = contextualStrings
++            }
+ 
+             let inputNode: AVAudioInputNode = self.audioEngine!.inputNode
+             let format: AVAudioFormat = inputNode.outputFormat(forBus: 0)

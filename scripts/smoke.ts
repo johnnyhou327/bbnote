@@ -168,6 +168,7 @@ import {
 } from '../src/lib/threadSummary';
 import {
   SPEECH_LANGUAGE,
+  buildSpeechContext,
   composeSpeechText,
   isSpeechSupported,
   setSpeechBackend,
@@ -6435,6 +6436,16 @@ async function main() {
   eq('第一次 partial 接在草稿后面', partial1, '前缀：我最近');
   eq('第二次 partial 用完整句替换', partial2, '前缀：我最近三个月进步了吗');
   check('结果里没有把两次识别叠起来', !partial2.includes('我最近我最近'));
+
+  const speechContext = buildSpeechContext(['杠铃深蹲', '  ', '杠铃深蹲']);
+  check('词表带上领域术语', speechContext.includes('肩袖肌群'));
+  check('词表带上用户动作名', speechContext.includes('杠铃深蹲'));
+  eq(
+    '词表去重',
+    speechContext.filter((x) => x === '杠铃深蹲').length,
+    1,
+  );
+  check('词表不含空字符串', speechContext.every((x) => x.trim().length >= 2));
 
   check(
     '权限被拒翻译成去设置里打开',

@@ -18,6 +18,113 @@ export const SPEECH_LANGUAGE = 'zh-CN';
 
 export type SpeechPermission = 'granted' | 'denied' | 'prompt' | string;
 
+/**
+ * 系统听写不认识健身和康复里的专业词，会把「肩袖肌群」听成「尖秀集群」、
+ * 「骨盆前倾」听成「股迁移」。这些词喂给 SFSpeechRecognizer 的
+ * contextualStrings，相当于给它一份本次对话的常用词表。
+ * 用户自己的动作名会由 hook 追加进来。
+ */
+export const SPEECH_CONTEXT_TERMS: readonly string[] = [
+  '肩袖肌群',
+  '肩袖',
+  '肩胛骨',
+  '肩胛骨稳定性',
+  '肩关节稳定性',
+  '关节稳定性',
+  '核心稳定性',
+  '骨盆前倾',
+  '骨盆后倾',
+  '骨盆',
+  '股四头肌',
+  '腘绳肌',
+  '臀大肌',
+  '臀中肌',
+  '臀小肌',
+  '髂腰肌',
+  '竖脊肌',
+  '斜方肌',
+  '三角肌',
+  '胸大肌',
+  '背阔肌',
+  '肱二头肌',
+  '肱三头肌',
+  '前锯肌',
+  '内收肌',
+  '小腿三头肌',
+  '腹直肌',
+  '腹横肌',
+  '腹斜肌',
+  '肩峰下撞击',
+  '肱骨前移',
+  '圆肩',
+  '驼背',
+  '腰椎',
+  '颈椎',
+  '胸椎',
+  '骶髂关节',
+  '髋关节',
+  '膝关节',
+  '踝关节',
+  '肩关节',
+  '肘关节',
+  '腕关节',
+  '肌腱',
+  '韧带',
+  '滑囊',
+  '足弓',
+  '踝背屈',
+  '髋屈',
+  '髋伸',
+  '外旋',
+  '内旋',
+  '外展',
+  '内收',
+  '屈曲',
+  '伸展',
+  '离心',
+  '向心',
+  '等长',
+  '顶峰收缩',
+  '底部停顿',
+  '渐进超负荷',
+  '训练容量',
+  '训练强度',
+  '组间休息',
+  '力竭',
+  'RIR',
+  '动作模式',
+  '关节对位',
+  '脊柱中立',
+  '腹压',
+  '瓦式呼吸',
+  '代偿',
+  '募集',
+  '活动度',
+  '灵活性',
+];
+
+/** 系统对上下文词表长度没有硬性文档，给个上限避免无限增长 */
+const MAX_CONTEXT_TERMS = 200;
+
+/**
+ * 合并用户动作名和固定词表，去重、去空、限长。
+ * 动作名排前面：用户自己起的名字比通用词更需要被完整保留。
+ */
+export function buildSpeechContext(
+  exerciseNames: readonly string[] = [],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [...exerciseNames, ...SPEECH_CONTEXT_TERMS]) {
+    const term = raw.trim();
+    if (term.length < 2 || seen.has(term)) continue;
+    seen.add(term);
+    out.push(term);
+    if (out.length >= MAX_CONTEXT_TERMS) break;
+  }
+  return out;
+}
+
 export interface SpeechBackend {
   available(): Promise<{ available: boolean }>;
   checkPermissions(): Promise<{ speechRecognition: SpeechPermission }>;
@@ -26,6 +133,10 @@ export interface SpeechBackend {
     language: string;
     maxResults: number;
     partialResults: boolean;
+    /** iOS 16+：让系统按语义补标点和断句 */
+    addsPunctuation?: boolean;
+    /** 领域词表，减少同音错字 */
+    contextualStrings?: string[];
   }): Promise<void>;
   stop(): Promise<void>;
   onPartial(listener: (matches: string[]) => void): void;
@@ -62,12 +173,16 @@ export async function getSpeechBackend(): Promise<SpeechBackend | null> {
     checkPermissions: () => SpeechRecognition.checkPermissions(),
     requestPermissions: () => SpeechRecognition.requestPermissions(),
     start: async (options) => {
-      await SpeechRecognition.start({
+      // 多出来的两个字段由 patches/ 里给原生插件的补丁读取
+      const startOptions = {
         language: options.language,
         maxResults: options.maxResults,
         partialResults: options.partialResults,
         popup: false,
-      });
+        addsPunctuation: options.addsPunctuation ?? true,
+        contextualStrings: options.contextualStrings ?? [],
+      };
+      await SpeechRecognition.start(startOptions);
     },
     stop: () => SpeechRecognition.stop(),
     onPartial: (listener) => {

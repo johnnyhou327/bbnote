@@ -7,8 +7,10 @@
  * 这样 jsdom 里也能把整条交互跑一遍。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { listExercises } from '../db/repo';
 import {
   SPEECH_LANGUAGE,
+  buildSpeechContext,
   composeSpeechText,
   getSpeechBackend,
   isSpeechSupported,
@@ -20,6 +22,9 @@ interface Session {
   backend: SpeechBackend;
   /** 开始录音那一刻输入框里的文字。每次 partial 都替换掉上一次的识别结果 */
   base: string;
+  /** 用户已经按了停止。等系统吐出最终结果（通常带标点）再清理 */
+  stopping: boolean;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface SpeechInput {
@@ -44,17 +49,39 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
   const sessionRef = useRef<Session | null>(null);
   const startingRef = useRef(false);
 
-  const stop = useCallback(() => {
-    const session = sessionRef.current;
+  /**
+   * 真正结束这次识别：清掉兜底计时器，并移除插件监听。
+   *
+   * 用户点停止时不能立刻走这里 —— 系统还会再给一条最终结果，而最终结果
+   * 才是带标点、准确率最高的那一条。先留着监听等它，超时再兜底清理。
+   */
+  const finishSession = useCallback((session: Session) => {
+    if (sessionRef.current !== session) return;
+    if (session.cleanupTimer !== null) {
+      clearTimeout(session.cleanupTimer);
+      session.cleanupTimer = null;
+    }
     sessionRef.current = null;
     setListening(false);
-    if (session !== null) {
-      void session.backend.stop().catch(() => {});
-      void session.backend.removeListeners().catch(() => {});
-    }
+    void session.backend.removeListeners().catch(() => {});
   }, []);
 
+  const stop = useCallback(() => {
+    const session = sessionRef.current;
+    if (session === null || session.stopping) return;
+    session.stopping = true;
+    setListening(false);
+    void session.backend.stop().catch(() => {});
+    // 系统通常在几百毫秒内给出 isFinal 的结果；给它一个窗口，
+    // 别把最后这条带标点的文本连同监听一起丢掉
+    session.cleanupTimer = setTimeout(() => finishSession(session), 1200);
+  }, [finishSession]);
+
   const start = useCallback(async (baseText: string) => {
+    // 上一次刚点停止、还在等最终结果时，又点了一次麦克风：
+    // 直接结束旧的，开始新的，不让用户等那 1.2 秒
+    const previous = sessionRef.current;
+    if (previous !== null && previous.stopping) finishSession(previous);
     if (startingRef.current || sessionRef.current !== null) return;
     startingRef.current = true;
     setBusy(true);
@@ -84,7 +111,20 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
         return;
       }
 
-      const session: Session = { backend, base: baseText };
+      // 动作库里已有的名字（含用户自建动作）也当上下文词表：提到「罗马尼亚硬拉」
+      // 时系统不用猜这是哪几个字。查库失败不影响语音本身。
+      const exerciseNames = await listExercises(true)
+        .then((list) =>
+          list.flatMap((e) => [e.name, e.nameEn ?? '']).filter(Boolean),
+        )
+        .catch(() => []);
+
+      const session: Session = {
+        backend,
+        base: baseText,
+        stopping: false,
+        cleanupTimer: null,
+      };
 
       backend.onPartial((matches) => {
         if (sessionRef.current !== session) return;
@@ -97,11 +137,12 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
       backend.onState((status) => {
         if (sessionRef.current !== session) return;
         if (status === 'stopped') {
+          // 用户主动停止时会先收到这条，但最终结果可能还在路上 ——
+          // 交给 stop() 里的计时器收尾，别在这里把监听拆掉
+          if (session.stopping) return;
           // 系统自己结束了（说完了 / 超时 / 出错）。保持识别出来的文字，
           // 麦克风按钮回到可按状态，用户想补一句再点一次即可
-          sessionRef.current = null;
-          setListening(false);
-          void backend.removeListeners().catch(() => {});
+          finishSession(session);
         }
       });
 
@@ -110,6 +151,8 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
         language: SPEECH_LANGUAGE,
         maxResults: 1,
         partialResults: true,
+        addsPunctuation: true,
+        contextualStrings: buildSpeechContext(exerciseNames),
       });
       // 启动途中用户可能已经又点了一下（stop 把 session 清掉了）
       if (sessionRef.current !== session) return;
@@ -120,6 +163,7 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
       setListening(false);
       setError(speechErrorMessage(err));
       if (session !== null) {
+        if (session.cleanupTimer !== null) clearTimeout(session.cleanupTimer);
         void session.backend.stop().catch(() => {});
         void session.backend.removeListeners().catch(() => {});
       }
@@ -131,7 +175,8 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
 
   const toggle = useCallback(
     (baseText: string) => {
-      if (sessionRef.current !== null) {
+      // 上一次刚停、还在等最终结果时再点，应该是「重新开始」而不是再停一次
+      if (sessionRef.current !== null && !sessionRef.current.stopping) {
         stop();
         return;
       }
@@ -147,6 +192,7 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
       const session = sessionRef.current;
       sessionRef.current = null;
       if (session !== null) {
+        if (session.cleanupTimer !== null) clearTimeout(session.cleanupTimer);
         void session.backend.stop().catch(() => {});
         void session.backend.removeListeners().catch(() => {});
       }

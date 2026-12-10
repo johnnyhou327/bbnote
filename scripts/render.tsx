@@ -3133,7 +3133,13 @@ async function main() {
     let speechState: ((status: string) => void) | null = null;
     let speechStartError: string | null = null;
     const speechCalls = {
-      starts: [] as { language: string; maxResults: number; partialResults: boolean }[],
+      starts: [] as {
+        language: string;
+        maxResults: number;
+        partialResults: boolean;
+        addsPunctuation?: boolean;
+        contextualStrings?: string[];
+      }[],
       stops: 0,
       removed: 0,
     };
@@ -3341,6 +3347,13 @@ async function main() {
     eq('识别语言是中文', speechCalls.starts[0]?.language, 'zh-CN');
     eq('只要一条结果', speechCalls.starts[0]?.maxResults, 1);
     eq('要中间结果才能边说边看', speechCalls.starts[0]?.partialResults, true);
+    eq('要求系统补标点和断句', speechCalls.starts[0]?.addsPunctuation, true);
+    check(
+      '把肌群词和动作名喂给识别器',
+      (speechCalls.starts[0]?.contextualStrings ?? []).includes('肩袖肌群') &&
+        (speechCalls.starts[0]?.contextualStrings ?? []).includes('杠铃深蹲'),
+      JSON.stringify(speechCalls.starts[0]?.contextualStrings?.slice(0, 8)),
+    );
     await settle();
     check(
       '识别中按钮变成停止',
@@ -3366,6 +3379,12 @@ async function main() {
     eq('再点一下会让系统停止', speechCalls.stops, 1);
     check('停止后识别出来的文字还在', boxNow() === '补充：我最近三个月进步了吗');
     check('按钮变回麦克风', rootEl.querySelector('button[aria-label="语音输入"]') !== null);
+    // 系统把最终结果（带标点、准确率更高）放在停止之后才吐出来，不能提前拆监听
+    await act(async () => {
+      speechPartial?.(['我最近三个月进步了吗？']);
+    });
+    await settle();
+    eq('停止后仍接收最终结果', boxNow(), '补充：我最近三个月进步了吗？');
 
     // 失败路径：系统把权限拒了，界面得给一句能照着做的话
     speechStartError = 'Permission denied';
@@ -3373,6 +3392,26 @@ async function main() {
     const speechErrOk = await waitFor(() => has('没有语音识别或麦克风的权限'));
     check('语音权限被拒时说清去哪儿开', speechErrOk, text().slice(-160));
     speechStartError = null;
+    await typeIntoTextarea('输入消息', '');
+
+    // ── 输入框高度跟着内容长（微信/飞书那样），超过上限改为框内滚动 ──
+    const composer = rootEl.querySelector(
+      'textarea[aria-label="输入消息"]',
+    ) as HTMLTextAreaElement;
+    // jsdom 不做布局，scrollHeight 恒为 0。这里手动喂一个高度，验证界面的计算
+    let fakeScrollHeight = 0;
+    Object.defineProperty(composer, 'scrollHeight', {
+      configurable: true,
+      get: () => fakeScrollHeight,
+    });
+    fakeScrollHeight = 300;
+    await typeIntoTextarea('输入消息', '很长的输入\n'.repeat(20));
+    eq('长文本把输入框撑到上限', composer.style.height, '132px');
+    eq('超过上限后在框内滚动', composer.style.overflowY, 'auto');
+    fakeScrollHeight = 52;
+    await typeIntoTextarea('输入消息', '短');
+    eq('删掉长文本后高度缩回去', composer.style.height, '52px');
+    eq('没有溢出时不显示滚动条', composer.style.overflowY, 'hidden');
     await typeIntoTextarea('输入消息', '');
 
     // 没有语音能力的环境（网页版、模拟器或旧系统）不显示这颗按钮

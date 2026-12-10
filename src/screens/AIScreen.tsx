@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ConfirmSheet, Empty, Header, Sheet } from '../components/ui';
 import { AppIcon } from '../components/icons';
 import {
@@ -74,6 +74,12 @@ const SUGGESTIONS = [
 
 /** 粘在底部时算「用户还在看最新内容」的距离阈值 */
 const STICK_PX = 80;
+
+/**
+ * 输入框最多长到约 5 行，再长就在框里滚动。和 .chat__textarea 的
+ * max-height 保持一致：JS 按这个值截断，CSS 兜底。
+ */
+const COMPOSER_MAX_HEIGHT = 132;
 
 /** 落库的记录与内存里的活动行只差一个 'running'；计划和提议链接两边都要能点 */
 type ToolLineItem = Pick<AIToolActivity, 'name' | 'label' | 'status' | 'planId' | 'proposal'>;
@@ -512,9 +518,29 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
   const fileRef = useRef<HTMLInputElement>(null);
   const imageRef = useRef<HTMLInputElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   /** 用户往回翻的时候别把他拽回底部 */
   const stickRef = useRef(true);
+
+  /**
+   * 输入框跟着内容长高（微信/飞书那样），超过上限改为框内滚动。
+   * 先把高度归零再读 scrollHeight：缩短文字时当前高度会把 scrollHeight
+   * 撑住，不归零就永远缩不回去。
+   */
+  useLayoutEffect(() => {
+    const el = composerRef.current;
+    if (el === null) return;
+    // 测试环境（jsdom）里 scrollHeight 恒为 0；保持 CSS 的 min-height
+    if (el.scrollHeight <= 0) return;
+    el.style.height = 'auto';
+    const content = el.scrollHeight;
+    el.style.height = `${Math.min(content, COMPOSER_MAX_HEIGHT)}px`;
+    el.style.overflowY = content > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden';
+    // 输入框变高会挤掉消息列表的可视高度；贴在底部时要继续贴着
+    const list = listRef.current;
+    if (list !== null && stickRef.current) list.scrollTop = list.scrollHeight;
+  }, [draft]);
 
   useEffect(() => {
     const el = listRef.current;
@@ -914,6 +940,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           </button>
         )}
         <textarea
+          ref={composerRef}
           className="input chat__textarea"
           value={draft}
           aria-label="输入消息"
