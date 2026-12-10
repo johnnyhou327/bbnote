@@ -4077,6 +4077,64 @@ async function main() {
     const anthAnswerOk = await waitFor(() => has('你现在有 1 个目标'));
     check('Anthropic 那边的最终答案也上屏了', anthAnswerOk, text().slice(-160));
 
+    // ── 工具轮次用尽：不再判失败，最后要一个基于已有结果的回答 ──
+    const capCalls: { url: string; headers: Record<string, string>; body: any }[] = [];
+    let capHit = 0;
+    const CAP_ANSWER = '根据已经查到的目标，你现在有一个：增重到 73kg。';
+    stubFetch(async (url, init) => {
+      capCalls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      capHit += 1;
+      if (capHit < 5) {
+        // 前四次都只会调工具，模拟一个在库里绕圈、迟迟不肯收口的模型
+        return sseRes([
+          frame({ type: 'message_start', message: { id: `msg_cap_${capHit}`, role: 'assistant' } }),
+          frame({
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: `toolu_cap_${capHit}`,
+              name: 'get_goals',
+              input: {},
+            },
+          }),
+          frame({ type: 'content_block_stop', index: 0 }),
+          frame({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+          frame({ type: 'message_stop' }),
+        ]);
+      }
+      return sseRes([
+        frame({
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: CAP_ANSWER },
+        }),
+        frame({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }),
+        frame({ type: 'message_stop' }),
+      ]);
+    });
+
+    await typeIntoTextarea('输入消息', '把所有目标再查一遍');
+    await click('发送');
+    const capOk = await waitForAsync(async () => capCalls.length === 5);
+    check('工具轮次用尽时正好发满 5 次请求', capOk, `实际 ${capCalls.length} 次`);
+    check(
+      '前四次都带着工具表',
+      capCalls.slice(0, 4).every((c) => (c.body.tools as unknown[] | undefined)?.length === 25),
+    );
+    eq('最后一次不再提供工具', capCalls[4]?.body.tools, undefined);
+    check(
+      '最后一次要求模型用已有结果收口',
+      String(capCalls[4]?.body.system ?? '').includes('工具预算已用完'),
+    );
+    const capAnswerOk = await waitFor(() => has('根据已经查到的目标'));
+    check('轮次用尽后仍给出回答', capAnswerOk, text().slice(-160));
+    check('不再是「查询次数太多」', !has('查询次数太多'));
+    check('告诉用户这次是基于已查到的内容', has('工具查询轮次已用完'));
+    const capReply = (await listAIMessages(thread2.id)).at(-1);
+    eq('这一轮回复正常落库', capReply?.finish, 'ok');
+    check('落库的是最终回答', (capReply?.content ?? '').includes('增重到 73kg'));
+
     await clickAria('返回');
     check('返回后回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
   });

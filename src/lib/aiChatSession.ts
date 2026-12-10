@@ -64,14 +64,23 @@ const IDLE_TIMEOUT_MS = 30_000;
 const FLUSH_MS = 50;
 
 /**
- * 一轮会话里最多执行几轮工具。
+ * 一轮会话里最多发几次模型请求。
  *
  * 5 是「先用 append_to_session 试一次 → 被拒（那天有两次，得给 which）→ 改用 which
  * 再来一次」这条真实路径的长度：搜索动作、查那天有哪几次训练、第一次追加被拒、
- * 带着 which 重试成功，正好四轮有调用，第五轮留给模型说话。卡在 4 上的话，
- * 第 4 轮有调用就直接判「查询次数太多」把整轮掐掉，用户看到的是「问了几次没答上来」。
+ * 带着 which 重试成功，正好四轮有调用，第五轮留给模型说话。
+ *
+ * 最后一轮**不再带工具定义**，改为要求模型拿已经查到的内容收口。
+ * 直接判失败的话，用户等了几轮只看到「查询次数太多」，什么答案都没有。
  */
 const MAX_TOOL_ROUNDS = 5;
+
+/**
+ * 预算用完时追加在 system 末尾的一句。没有工具可调之后，模型只能
+ * 依据前面几轮的结果回答；查不到的部分要如实说查不到，不能再编一个数字。
+ */
+const TOOL_BUDGET_NOTE =
+  '[工具预算已用完] 这次请求不再提供任何工具。不要再声称要去查询，直接根据上面已经拿到的工具结果回答用户；确实没查到的部分，就明确说没有查到。';
 
 /** 落库的预览长度。和 repo 里 `capToolCalls` 的上限同一口径，这里先截一道省内存 */
 const PREVIEW_CHARS = 200;
@@ -543,13 +552,22 @@ export class AIChatSession {
         /** 这一轮吐的可见文本。它要么是最终回答，要么是「我查一下」这类过渡话 */
         let roundText = '';
 
+        /**
+         * 最后一轮不再发工具定义，并明确要求模型收口。预算用完之后
+         * 与其报错让用户白等，不如让它拿已经查到的数据给出一个回答。
+         */
+        const lastRound = round === MAX_TOOL_ROUNDS - 1;
+        if (lastRound) {
+          this.setState({ notice: '工具查询轮次已用完，下面是基于已查到内容的回答' });
+        }
+
         // 文本跨轮**累加**进 partialText（不在轮次间清零）：用户看到的是一条
         // 连贯的回答，落库也仍然只在最后写一次
         for await (const ev of streamRequest(
           cfg,
-          buildSystemPrompt(),
+          lastRound ? `${buildSystemPrompt()}\n\n${TOOL_BUDGET_NOTE}` : buildSystemPrompt(),
           turns,
-          AI_TOOLS,
+          lastRound ? undefined : AI_TOOLS,
           ctrl.signal,
         )) {
           this.armIdle();
@@ -565,13 +583,9 @@ export class AIChatSession {
 
         // 停止键在流中间按下：这一轮的工具不再执行，但已经吐出来的文本照常落库
         if (ctrl.signal.aborted) break;
-        // 没有工具调用 = 这就是最终回答
-        if (calls.length === 0) break;
-
-        if (round === MAX_TOOL_ROUNDS - 1) {
-          failure = '查询次数太多，已停止';
-          break;
-        }
+        // 没有工具调用 = 这就是最终回答。
+        // 最后一轮手里没有工具，哪怕服务端硬塞 tool_calls 也不执行，直接收口
+        if (lastRound || calls.length === 0) break;
 
         /**
          * 带 tool_calls 的轮次**只在这段内存里存在**。
