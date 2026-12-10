@@ -6375,6 +6375,40 @@ async function main() {
   );
 
   // ─────────────────────────────────────────────────────────
+  // 屏幕旋转
+  //
+  // iOS 旋转时会按屏幕宽度自动放大文字；转回竖屏后字号可能不还原，
+  // 顶栏被撑大，返回键落到状态栏下面点不到。这里钉三件事：字号不跟着
+  // 旋转变、页面不能缩放、iPhone 只允许竖屏。删掉任何一条，真机上就可能复发。
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 屏幕旋转');
+
+  const viewportMeta =
+    readFileSync('index.html', 'utf8').match(
+      /<meta\s+name="viewport"\s+content="([^"]+)"/,
+    )?.[1] ?? '';
+  check('viewport 带 maximum-scale=1', viewportMeta.includes('maximum-scale=1'), viewportMeta);
+  check('viewport 关闭用户缩放', viewportMeta.includes('user-scalable=no'), viewportMeta);
+
+  const rotationCss = readFileSync('src/styles/global.css', 'utf8');
+  check(
+    '关掉 iOS 旋转后自动放大字号',
+    /-webkit-text-size-adjust:\s*100%/.test(rotationCss) &&
+      /(^|\n)\s*text-size-adjust:\s*100%/.test(rotationCss),
+  );
+
+  const iphoneOrientations =
+    plistText.match(
+      /<key>UISupportedInterfaceOrientations<\/key>\s*<array>([\s\S]*?)<\/array>/,
+    )?.[1] ?? '';
+  check(
+    'iPhone 只支持竖屏',
+    iphoneOrientations.includes('UIInterfaceOrientationPortrait') &&
+      !iphoneOrientations.includes('Landscape'),
+    iphoneOrientations.trim(),
+  );
+
+  // ─────────────────────────────────────────────────────────
   // 语音输入
   //
   // 插件本身只能在真机上跑，这里测的是我们自己的那层壳：能力探测、

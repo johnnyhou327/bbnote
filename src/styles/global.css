@@ -262,6 +262,11 @@ body {
   background: var(--bg);
   color: var(--text);
   overscroll-behavior-y: none;
+  /* iOS/WebKit 会在横屏时自动放大文字，转回竖屏后还可能把放大后的字号留下。
+     整套界面是按固定字号设计的，字一大顶栏就会把返回键顶出可点区域。
+     100% 只关掉「跟着屏幕方向自动放大」，用户自己的系统字号不受影响 */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 body {

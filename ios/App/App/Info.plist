@@ -71,11 +71,11 @@
 	<array>
 		<string>armv7</string>
 	</array>
+	<!-- iPhone 锁定竖屏：这套界面只有竖屏布局，旋转后 iOS 会放大字号，
+	     顶栏落到状态栏下面，返回键点不到。iPad 保留旋转 -->
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
-		<string>UIInterfaceOrientationLandscapeLeft</string>
-		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UISupportedInterfaceOrientations~ipad</key>
 	<array>
