@@ -3319,9 +3319,16 @@ async function main() {
     const beforeRetry = afterErr.length;
 
     stubFetch(async () => {
+      // 当前启用的是 Anthropic 配置，帧格式也得按 Anthropic 来
+      const athSse =
+        `data: ${JSON.stringify({
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: '好的' },
+        })}\n\n` + `data: ${JSON.stringify({ type: 'message_stop' })}\n\n`;
       const stream = new ReadableStream<Uint8Array>({
         start(c) {
-          c.enqueue(enc.encode(`${sse('好的')}data: [DONE]\n\n`));
+          c.enqueue(enc.encode(athSse));
           c.close();
         },
       });
@@ -3332,6 +3339,7 @@ async function main() {
       async () => (await listAIMessages(thread.id)).at(-1)?.finish === 'ok',
     );
     check('重试成功后留下的是正常回复', retryOk);
+    eq('重试的回复内容正常落库', (await listAIMessages(thread.id)).at(-1)?.content, '好的');
     // 重试是「删掉失败的那条再重来」，所以总数不变而不是多一条
     eq('失败的那条被替换掉了，条数不变', (await listAIMessages(thread.id)).length, beforeRetry);
 
@@ -4080,11 +4088,12 @@ async function main() {
     // ── 工具轮次用尽：不再判失败，最后要一个基于已有结果的回答 ──
     const capCalls: { url: string; headers: Record<string, string>; body: any }[] = [];
     let capHit = 0;
+    const CAP_ROUNDS = 12;
     const CAP_ANSWER = '根据已经查到的目标，你现在有一个：增重到 73kg。';
     stubFetch(async (url, init) => {
       capCalls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
       capHit += 1;
-      if (capHit < 5) {
+      if (capHit < CAP_ROUNDS) {
         // 前四次都只会调工具，模拟一个在库里绕圈、迟迟不肯收口的模型
         return sseRes([
           frame({ type: 'message_start', message: { id: `msg_cap_${capHit}`, role: 'assistant' } }),
@@ -4116,16 +4125,22 @@ async function main() {
 
     await typeIntoTextarea('输入消息', '把所有目标再查一遍');
     await click('发送');
-    const capOk = await waitForAsync(async () => capCalls.length === 5);
-    check('工具轮次用尽时正好发满 5 次请求', capOk, `实际 ${capCalls.length} 次`);
+    const capOk = await waitForAsync(async () => capCalls.length === CAP_ROUNDS);
     check(
-      '前四次都带着工具表',
-      capCalls.slice(0, 4).every((c) => (c.body.tools as unknown[] | undefined)?.length === 25),
+      `工具轮次用尽时正好发满 ${CAP_ROUNDS} 次请求`,
+      capOk,
+      `实际 ${capCalls.length} 次`,
     );
-    eq('最后一次不再提供工具', capCalls[4]?.body.tools, undefined);
+    check(
+      `前 ${CAP_ROUNDS - 1} 次都带着工具表`,
+      capCalls
+        .slice(0, CAP_ROUNDS - 1)
+        .every((c) => (c.body.tools as unknown[] | undefined)?.length === 25),
+    );
+    eq('最后一次不再提供工具', capCalls[CAP_ROUNDS - 1]?.body.tools, undefined);
     check(
       '最后一次要求模型用已有结果收口',
-      String(capCalls[4]?.body.system ?? '').includes('工具预算已用完'),
+      String(capCalls[CAP_ROUNDS - 1]?.body.system ?? '').includes('工具预算已用完'),
     );
     const capAnswerOk = await waitFor(() => has('根据已经查到的目标'));
     check('轮次用尽后仍给出回答', capAnswerOk, text().slice(-160));
@@ -4134,6 +4149,162 @@ async function main() {
     const capReply = (await listAIMessages(thread2.id)).at(-1);
     eq('这一轮回复正常落库', capReply?.finish, 'ok');
     check('落库的是最终回答', (capReply?.content ?? '').includes('增重到 73kg'));
+
+    // ── DSML 泄漏：模型把工具调用当正文吐出来时，客户端也要能执行 ──
+    // 用户真机上遇到的形态：全角双竖线、三个 invoke、参数 string="true"、
+    // 空参数的 invoke。标记还必须被藏起来，不能糊到气泡里
+    await setActiveProvider(prov2.id);
+    await settle();
+    const DSML_ANSWER = '按查询结果：10-13 硬拉 8 组，目前有 1 个目标。';
+    const DSML_MARKUP =
+      '<｜｜DSML｜｜ calls>\n' +
+      '<｜｜DSML｜｜ invoke name="get_workouts">\n' +
+      '<｜｜DSML｜｜ parameter name="from" string="true">2026-10-13</｜｜DSML｜｜ parameter>\n' +
+      '<｜｜DSML｜｜ parameter name="to" string="true">2026-10-13</｜｜DSML｜｜ parameter>\n' +
+      '<｜｜DSML｜｜ parameter name="exercise" string="true">硬拉</｜｜DSML｜｜ parameter>\n' +
+      '</｜｜DSML｜｜ invoke>\n' +
+      '<｜｜DSML｜｜ invoke name="get_goals">\n\n</｜｜DSML｜｜ invoke>\n' +
+      '</｜｜DSML｜｜ calls>';
+    const dsmlCalls: { body: any }[] = [];
+    let dsmlHit = 0;
+    stubFetch(async (_url, init) => {
+      dsmlCalls.push({ body: JSON.parse(init.body) });
+      dsmlHit += 1;
+      if (dsmlHit === 1) {
+        const chunks: string[] = [];
+        // 故意按 11 个字符切帧，把标签和参数都从中间切开
+        for (let i = 0; i < DSML_MARKUP.length; i += 11) {
+          chunks.push(txt(DSML_MARKUP.slice(i, i + 11)));
+        }
+        return sseRes([...chunks, 'data: [DONE]\n\n']);
+      }
+      return sseRes([txt(DSML_ANSWER), 'data: [DONE]\n\n']);
+    });
+
+    await typeIntoTextarea('输入消息', '帮我看看我今天该练什么');
+    await click('发送');
+    const dsmlOk = await waitForAsync(async () => dsmlCalls.length === 2);
+    check('DSML 工具调用后发出了带结果的第二轮请求', dsmlOk, `实际 ${dsmlCalls.length} 次`);
+    const dsmlWire = (
+      dsmlCalls[1]?.body.messages as {
+        role: string;
+        tool_calls?: { id: string; function: { name: string; arguments: string } }[];
+      }[]
+    ).find((m) => m.role === 'assistant' && (m.tool_calls?.length ?? 0) > 0);
+    eq('两个 invoke 都变成了 tool_calls', dsmlWire?.tool_calls?.length, 2);
+    eq(
+      '调用名按出现顺序',
+      (dsmlWire?.tool_calls ?? []).map((c) => c.function.name).join(','),
+      'get_workouts,get_goals',
+    );
+    eq(
+      'string="true" 的参数原样变成字符串',
+      JSON.parse(dsmlWire?.tool_calls?.[0]?.function.arguments ?? '{}').exercise,
+      '硬拉',
+    );
+    const dsmlToolMsg = (
+      dsmlCalls[1]?.body.messages as { role: string; tool_call_id?: string; content?: string }[]
+    ).find((m) => m.role === 'tool' && m.tool_call_id === dsmlWire?.tool_calls?.[0]?.id);
+    check('硬拉的结果回到了模型手里', dsmlToolMsg?.content?.includes('100') === true);
+    const dsmlGoalMsg = (
+      dsmlCalls[1]?.body.messages as { role: string; tool_call_id?: string; content?: string }[]
+    ).find((m) => m.role === 'tool' && m.tool_call_id === dsmlWire?.tool_calls?.[1]?.id);
+    check('无参 get_goals 也拿到了目标', dsmlGoalMsg?.content?.includes('增重到 73kg') === true);
+    const dsmlAnswerOk = await waitFor(() => has('按查询结果：10-13 硬拉 8 组'));
+    check('DSML 那一轮之后的最终回答上屏', dsmlAnswerOk, text().slice(-200));
+    check('原始 DSML 标记没有上屏', !text().includes('DSML') && !text().includes('｜｜DSML'));
+    check('工具活动里能看到这次查询', has('硬拉 10-13'));
+    const dsmlReply = (await listAIMessages(thread2.id)).at(-1);
+    eq('落库的回复是最终答案', dsmlReply?.content, DSML_ANSWER);
+    eq(
+      '落库的工具记录包含两条',
+      (dsmlReply?.toolCalls ?? []).map((t) => t.name).join(','),
+      'get_workouts,get_goals',
+    );
+
+    // ── 长按气泡：默认复制整条，同时进入可改选状态 ──
+    const copied: string[] = [];
+    Object.defineProperty(dom.window.navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (value: string) => {
+          copied.push(value);
+        },
+      },
+    });
+    const touchEv = (type: string, x: number, y: number, touches: unknown[]) => {
+      const ev = new dom.window.Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'touches', { value: touches });
+      return ev;
+    };
+    const bubbles = [...rootEl.querySelectorAll<HTMLElement>('.chat__bubble')];
+    const answerBubble = bubbles.find((b) => (b.textContent ?? '').includes('按查询结果：10-13'));
+    check('找到了要长按的回答气泡', answerBubble !== undefined);
+    if (answerBubble) {
+      // 太短不算长按
+      answerBubble.dispatchEvent(
+        touchEv('touchstart', 50, 100, [{ identifier: 7, clientX: 50, clientY: 100 }]),
+      );
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 150));
+      });
+      answerBubble.dispatchEvent(touchEv('touchend', 50, 100, []));
+      await act(async () => {});
+      eq('短按不会触发复制', copied.length, 0);
+
+      // 按住约半秒：默认复制整条，同时全选文字
+      answerBubble.dispatchEvent(
+        touchEv('touchstart', 50, 100, [{ identifier: 7, clientX: 50, clientY: 100 }]),
+      );
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 480));
+      });
+      const copyOk = await waitForAsync(async () => copied.length === 1);
+      check('长按后复制了整条气泡文字', copyOk, `实际复制了 ${copied.length} 次`);
+      eq('复制内容是气泡全文', copied[0], DSML_ANSWER);
+      check('给出了复制成功提示', has('已复制整条消息'));
+      check(
+        '气泡进入可拖动改选状态',
+        answerBubble.classList.contains('chat__bubble--selecting'),
+      );
+      await act(async () => {});
+      eq(
+        '选区默认覆盖整条气泡',
+        dom.window.getSelection()?.toString() ?? '',
+        DSML_ANSWER,
+      );
+      answerBubble.dispatchEvent(touchEv('touchend', 50, 100, []));
+      await act(async () => {});
+
+      // 点别处退出改选状态
+      const screenEl = rootEl.querySelector<HTMLElement>('.screen.chat');
+      screenEl?.dispatchEvent(touchEv('touchstart', 5, 5, [{ identifier: 8, clientX: 5, clientY: 5 }]));
+      await act(async () => {});
+      screenEl?.dispatchEvent(touchEv('touchend', 5, 5, []));
+      check(
+        '点别处后退出改选状态',
+        !answerBubble.classList.contains('chat__bubble--selecting'),
+      );
+      eq('选区也跟着清掉', dom.window.getSelection()?.toString() ?? '', '');
+
+      // 手指一滑（滚动）不算长按
+      answerBubble.dispatchEvent(
+        touchEv('touchstart', 50, 100, [{ identifier: 9, clientX: 50, clientY: 100 }]),
+      );
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      answerBubble.dispatchEvent(
+        touchEv('touchmove', 50, 130, [{ identifier: 9, clientX: 50, clientY: 130 }]),
+      );
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 480));
+      });
+      answerBubble.dispatchEvent(touchEv('touchend', 50, 130, []));
+      await act(async () => {});
+      eq('滑动取消长按、不会重复复制', copied.length, 1);
+    }
+    delete (dom.window.navigator as unknown as { clipboard?: unknown }).clipboard;
 
     await clickAria('返回');
     check('返回后回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);

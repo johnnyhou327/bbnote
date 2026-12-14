@@ -1,5 +1,6 @@
 import type { LLMProtocol } from '../db/types';
 import { assertNever } from './assert';
+import { DsmlStreamFilter, type DsmlFilterEvent } from './dsml';
 import { createSSEDecoder, type SSEFrame } from './sse';
 
 /**
@@ -480,6 +481,11 @@ export type StreamEvent =
   | { type: 'tool_start'; name: string }
   | { type: 'tool_call'; call: ChatToolCall }
   | { type: 'notice'; text: string }
+  /**
+   * 服务端还活着，但这一帧没有可见内容（例如推理模型只发 reasoning_content）。
+   * 调用方拿它重置空闲计时器，否则慢模型思考超过 30 秒会被我们自己掐断。
+   */
+  | { type: 'activity' }
   | { type: 'done'; stopReason: string | null };
 
 function postStream(
@@ -548,9 +554,20 @@ export async function* streamRequest(
   }
 
   const state = createToolCallState();
+  // DSML 兜底过滤器：正常文本原样放行，模型漏出来的工具标记收成调用
+  const dsml = new DsmlStreamFilter();
   let stopReason: string | null = null;
   const decode = createSSEDecoder();
   const reader = res.body.getReader();
+
+  const yieldDsml = function* (evs: DsmlFilterEvent[]): Generator<StreamEvent> {
+    for (const e of evs) {
+      if (e.type === 'text') yield { type: 'text', text: e.text };
+      else if (e.type === 'tool_start') yield { type: 'tool_start', name: e.name };
+      else yield { type: 'tool_call', call: e.call };
+    }
+  };
+
   try {
     frames: for (;;) {
       const { done, value } = await reader.read();
@@ -563,6 +580,9 @@ export async function* streamRequest(
         const streamErr = extractStreamError(cfg.protocol, frame);
         if (streamErr) throw new LLMError(streamErr, null);
 
+        // 哪怕这一帧只有 reasoning_content，也说明连接还活着
+        yield { type: 'activity' };
+
         const sr = extractStopReason(cfg.protocol, frame);
         if (sr !== null) stopReason = sr;
 
@@ -573,7 +593,7 @@ export async function* streamRequest(
         }
 
         const delta = extractDelta(cfg.protocol, frame);
-        if (delta !== null) yield { type: 'text', text: delta };
+        if (delta !== null) yield* yieldDsml(dsml.feed(delta));
       }
     }
   } finally {
@@ -582,6 +602,7 @@ export async function* streamRequest(
     void reader.cancel().catch(() => {});
   }
 
+  yield* yieldDsml(dsml.finish());
   for (const call of readToolCalls(state)) yield { type: 'tool_call', call };
   yield { type: 'done', stopReason };
 }

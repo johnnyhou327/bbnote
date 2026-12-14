@@ -57,8 +57,14 @@ import {
  * 网络连接保住，但至少不再是我们自己把它杀掉。
  */
 
-/** 空闲超时。从 fetch 之前就开始计时，顺带覆盖「地址填错、请求挂着不返回」 */
-const IDLE_TIMEOUT_MS = 30_000;
+/**
+ * 空闲超时。从 fetch 之前就开始计时，顺带覆盖「地址填错、请求挂着不返回」。
+ * 推理模型出第一个可见字之前可能先思考很久 —— streamRequest 每收到一帧
+ * （包括只有 reasoning_content 的帧）都会发 activity 事件重置这个计时，
+ * 所以这里只需要兜住真正断掉、什么都不发的连接。
+ */
+const IDLE_TIMEOUT_SECONDS = 60;
+const IDLE_TIMEOUT_MS = IDLE_TIMEOUT_SECONDS * 1000;
 
 /** 流式文本刷界面的节流间隔。快模型每秒上百个 delta，不节流就是重渲染风暴 */
 const FLUSH_MS = 50;
@@ -66,14 +72,12 @@ const FLUSH_MS = 50;
 /**
  * 一轮会话里最多发几次模型请求。
  *
- * 5 是「先用 append_to_session 试一次 → 被拒（那天有两次，得给 which）→ 改用 which
- * 再来一次」这条真实路径的长度：搜索动作、查那天有哪几次训练、第一次追加被拒、
- * 带着 which 重试成功，正好四轮有调用，第五轮留给模型说话。
- *
- * 最后一轮**不再带工具定义**，改为要求模型拿已经查到的内容收口。
- * 直接判失败的话，用户等了几轮只看到「查询次数太多」，什么答案都没有。
+ * 一次跨多工具的任务（查训练/统计/计划/动作 → 拟计划 → 用户确认写入 → 复核）
+ * 很容易超过 5 轮；工具调用多几次没关系，别让正常任务撞到上限。
+ * 最后一轮**不再带工具定义**，改为要求模型拿已经查到的内容收口 ——
+ * 即使真撞到上限，也是基于已有数据给出回答，而不是报错让用户白等。
  */
-const MAX_TOOL_ROUNDS = 5;
+const MAX_TOOL_ROUNDS = 12;
 
 /**
  * 预算用完时追加在 system 末尾的一句。没有工具可调之后，模型只能
@@ -640,7 +644,7 @@ export class AIChatSession {
       if (this.reason === null && ctrl.signal.aborted) this.reason = 'user';
       const why = abortReason();
       if (why === 'timeout') {
-        failure = '超时了：30 秒没有新内容';
+        failure = `超时了：${IDLE_TIMEOUT_SECONDS} 秒没有新内容`;
       } else if (why === 'user') {
         failure = '已停止';
       } else {
@@ -674,10 +678,18 @@ export class AIChatSession {
      */
     if (failure === null && ctrl.signal.aborted) {
       if (this.reason === null) this.reason = 'user';
-      failure = abortReason() === 'timeout' ? '超时了：30 秒没有新内容' : '已停止';
+      failure =
+        abortReason() === 'timeout'
+          ? `超时了：${IDLE_TIMEOUT_SECONDS} 秒没有新内容`
+          : '已停止';
     }
 
     const text = this.partialText;
+    // 模型一个字都没吐、也没成功调工具：落库成「成功」只会留下一条空气泡，
+    // 用户看起来就是无响应。标成错误，至少能点「重试」
+    if (failure === null && text.trim() === '') {
+      failure = '模型没有返回内容';
+    }
     const finish: AIMessageFinish =
       failure === null ? 'ok' : abortReason() === 'user' ? 'stopped' : 'error';
 

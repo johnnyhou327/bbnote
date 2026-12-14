@@ -41,6 +41,7 @@ import {
 import { maybeExtractMemories, usePendingMemories } from '../lib/memoryCandidates';
 import { maybeSummarizeThread } from '../lib/threadSummary';
 import { whenThreadIdle } from '../lib/aiChatSession';
+import { copyText } from '../lib/clipboard';
 import { fileToChatImage } from '../lib/imageInput';
 import { humanDay } from '../lib/date';
 import {
@@ -80,6 +81,13 @@ const STICK_PX = 80;
  * max-height 保持一致：JS 按这个值截断，CSS 兜底。
  */
 const COMPOSER_MAX_HEIGHT = 132;
+
+/** 长按气泡多久算「按住了」，和长按排序保持同一手感 */
+const LONG_PRESS_MS = 420;
+/** 长按之前手指移动超过这个距离算滚动，取消本次长按 */
+const MOVE_CANCEL_PX = 8;
+/** 复制提示停留时间 */
+const COPY_TOAST_MS = 2200;
 
 /** 落库的记录与内存里的活动行只差一个 'running'；计划和提议链接两边都要能点 */
 type ToolLineItem = Pick<AIToolActivity, 'name' | 'label' | 'status' | 'planId' | 'proposal'>;
@@ -504,6 +512,16 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [ctxOpen, setCtxOpen] = useState(false);
   const [ctx, setCtx] = useState<string | null>(null);
+  /**
+   * 被选中的气泡（长按复制后默认全选）。进入这个状态后气泡才恢复原生
+   * 文本选择，用户可以拖两端手柄改选其中一段再系统拷贝；点别处自动退出。
+   */
+  const [selectingKey, setSelectingKey] = useState<string | null>(null);
+  /** 同一个气泡再次长按也要重新全选（key 没变时 effect 不会重跑） */
+  const [selectionTick, setSelectionTick] = useState(0);
+  const selectingKeyRef = useRef<string | null>(null);
+  selectingKeyRef.current = selectingKey;
+  const [copyToast, setCopyToast] = useState<string | null>(null);
 
   // 语音识别出来的文字直接替换草稿；用户自己打字时 stop()，避免两边抢输入框
   const speech = useSpeechInput(setDraft);
@@ -549,6 +567,210 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     // window.scrollTo 在真机上什么也不会发生
     el.scrollTop = el.scrollHeight;
   }, [chat.messages, chat.partial]);
+
+  useEffect(() => {
+    if (copyToast === null) return;
+    const id = window.setTimeout(() => setCopyToast(null), COPY_TOAST_MS);
+    return () => window.clearTimeout(id);
+  }, [copyToast]);
+
+  /** 选中状态变化后，把对应气泡的全部文字设为选区（拖手柄即可改选） */
+  useEffect(() => {
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    if (sel === null) return;
+    if (selectingKey === null) {
+      sel.removeAllRanges();
+      return;
+    }
+    const list = listRef.current;
+    if (list === null) return;
+    const bubble = [...list.querySelectorAll<HTMLElement>('[data-copy-key]')].find(
+      (n) => n.dataset.copyKey === selectingKey,
+    );
+    if (!bubble) return;
+    sel.removeAllRanges();
+    sel.selectAllChildren(bubble);
+  }, [selectingKey, selectionTick]);
+
+  /**
+   * 气泡长按复制：与微信一致，长按气泡默认复制整条文字；同时全选气泡内文字，
+   * 进入可选择状态，用户可再拖动选区手柄截取其中一段。
+   *
+   * 默认气泡上 `user-select: none`，屏蔽 iOS 自带的慢速长按选词，保证我们的
+   * 长按计时器（420ms）先触发；进入 selecting 状态后才打开原生选择。
+   */
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+
+    let timer: number | null = null;
+    let armed: {
+      key: string;
+      startX: number;
+      startY: number;
+      touchId: number | null;
+      pointerType: 'touch' | 'mouse';
+    } | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const bubbleAt = (target: EventTarget | null): HTMLElement | null => {
+      const node = (target as Element | null)?.closest?.<HTMLElement>('[data-copy-key]');
+      if (!node || !el.contains(node)) return null;
+      return node;
+    };
+
+    const findBubble = (key: string): HTMLElement | null =>
+      [...el.querySelectorAll<HTMLElement>('[data-copy-key]')].find(
+        (n) => n.dataset.copyKey === key,
+      ) ?? null;
+
+    const clearSelectionIfOutside = (node: HTMLElement | null) => {
+      const cur = selectingKeyRef.current;
+      if (cur === null) return;
+      if (node !== null && node.dataset.copyKey === cur) return;
+      setSelectingKey(null);
+    };
+
+    const trigger = (key: string) => {
+      const node = findBubble(key);
+      if (!node) return;
+      const text = node.textContent ?? '';
+      if (text.trim() === '') return;
+      setSelectingKey(key);
+      setSelectionTick((n) => n + 1);
+      void copyText(text).then((ok) => {
+        setCopyToast(ok ? '已复制整条消息 · 拖动选框可改选部分' : '复制失败，请重试');
+      });
+    };
+
+    const arm = (state: NonNullable<typeof armed>) => {
+      clearTimer();
+      armed = state;
+      timer = window.setTimeout(() => {
+        timer = null;
+        const current = armed;
+        armed = null;
+        if (!current) return;
+        trigger(current.key);
+        try {
+          navigator.vibrate?.(10);
+        } catch {
+          /* 不支持震动就算了 */
+        }
+      }, LONG_PRESS_MS);
+    };
+
+    const touchById = (list: TouchList, id: number | null): Touch | null => {
+      if (id === null) return null;
+      for (let i = 0; i < list.length; i += 1) {
+        const t = list[i];
+        if (t && t.identifier === id) return t;
+      }
+      return null;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      const node = bubbleAt(e.target);
+      clearSelectionIfOutside(node);
+      if (armed || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      const key = node?.dataset.copyKey ?? '';
+      if (!touch || key === '') return;
+      arm({
+        key,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        touchId: touch.identifier,
+        pointerType: 'touch',
+      });
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const current = armed;
+      if (!current || current.pointerType !== 'touch') return;
+      const touch = touchById(e.touches, current.touchId) ?? e.touches[0];
+      if (!touch) return;
+      if (
+        Math.abs(touch.clientX - current.startX) > MOVE_CANCEL_PX ||
+        Math.abs(touch.clientY - current.startY) > MOVE_CANCEL_PX
+      ) {
+        clearTimer();
+        armed = null;
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const current = armed;
+      if (!current || current.pointerType !== 'touch') return;
+      if (touchById(e.touches, current.touchId)) return;
+      clearTimer();
+      armed = null;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse' || e.button !== 0) return;
+      const node = bubbleAt(e.target);
+      clearSelectionIfOutside(node);
+      if (armed) return;
+      const key = node?.dataset.copyKey ?? '';
+      if (key === '') return;
+      arm({
+        key,
+        startX: e.clientX,
+        startY: e.clientY,
+        touchId: null,
+        pointerType: 'mouse',
+      });
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return;
+      const current = armed;
+      if (!current || current.pointerType !== 'mouse') return;
+      if (
+        Math.abs(e.clientX - current.startX) > MOVE_CANCEL_PX ||
+        Math.abs(e.clientY - current.startY) > MOVE_CANCEL_PX
+      ) {
+        clearTimer();
+        armed = null;
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return;
+      if (!armed || armed.pointerType !== 'mouse') return;
+      clearTimer();
+      armed = null;
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('touchend', onTouchEnd);
+    el.addEventListener('touchcancel', onTouchEnd);
+    el.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+
+    return () => {
+      clearTimer();
+      armed = null;
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+      el.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, []);
 
   // 重试等不经过 submit 的发送入口也要把麦克风关掉，否则识别结果会继续
   // 改刚被清空的输入框
@@ -791,7 +1013,16 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
                 height={img.height}
               />
             ))}
-            {m.content !== '' && <div className="chat__bubble">{m.content}</div>}
+            {m.content !== '' && (
+              <div
+                className={`chat__bubble${
+                  selectingKey === `msg:${m.id}` ? ' chat__bubble--selecting' : ''
+                }`}
+                data-copy-key={`msg:${m.id}`}
+              >
+                {m.content}
+              </div>
+            )}
             {/* 重开 app 后活动行从消息自己身上读回来 —— 那段工具返回没落库，
                 所以这里只能显示「查了什么」，不能显示「查到了什么」 */}
             {m.role === 'assistant' && <ToolLines items={m.toolCalls ?? []} />}
@@ -822,7 +1053,12 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
                 <div className="chat__bubble chat__bubble--muted">正在思考…</div>
               ) : null
             ) : (
-              <div className="chat__bubble">
+              <div
+                className={`chat__bubble${
+                  selectingKey === 'stream' ? ' chat__bubble--selecting' : ''
+                }`}
+                data-copy-key="stream"
+              >
                 {chat.partial}
                 <span className="chat__caret" />
               </div>
@@ -858,6 +1094,12 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
       {/* 降级提示。不落库，所以只在刚发生的那一轮显示 —— 下次提问会重新得出同样的结论 */}
       {chat.notice !== null && <div className="chat__hint">{chat.notice}</div>}
+
+      {copyToast !== null && (
+        <div className="chat__copy-toast" role="status" aria-live="polite">
+          {copyToast}
+        </div>
+      )}
 
       {orphan && active !== undefined && (
         <div className="chat__hint">
@@ -952,6 +1194,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
             if (speech.listening) speech.stop();
             setDraft(e.target.value);
           }}
+          onFocus={() => setSelectingKey(null)}
         />
         {chat.streaming ? (
           <button

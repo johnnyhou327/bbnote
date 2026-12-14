@@ -877,6 +877,36 @@ select {
      既不引依赖，也不给自己开一个 XSS 面 */
   white-space: pre-wrap;
   word-break: break-word;
+  /* 长按由自己的计时器接管（默认复制整条）。关掉原生选词，
+     免得 iOS 的慢速长按在计时器之前抢走手势 */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* 长按复制后进入的状态：打开原生选择，用户可以拖手柄改选其中一段 */
+.chat__bubble--selecting {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.chat__copy-toast {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(var(--safe-bottom) + 76px);
+  z-index: 200;
+  max-width: 90vw;
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.5;
+  text-align: center;
+  box-shadow: 0 8px 28px var(--scrim);
 }
 
 .chat__msg--user .chat__bubble {

@@ -197,11 +197,14 @@ import {
   normalizeBaseUrl,
   readErrorBody,
   readToolCalls,
+  streamRequest,
   type ChatTurn,
   type LLMConfig,
+  type StreamEvent,
   type ToolDef,
   type WireTurn,
 } from '../src/lib/llm';
+import { DsmlStreamFilter, type DsmlFilterEvent } from '../src/lib/dsml';
 import { createSSEDecoder, type SSEFrame } from '../src/lib/sse';
 import {
   SECONDARY_MUSCLE_WEIGHT,
@@ -3632,6 +3635,178 @@ async function main() {
     null,
   );
   eq('坏帧读不出 stop_reason 也不抛错', extractStopReason('openai', fr('{oops')), null);
+
+  console.log('\n▸ AI 助手：DSML 工具调用兜底');
+  const feedDsml = (chunks: string[]): DsmlFilterEvent[] => {
+    const f = new DsmlStreamFilter();
+    const out: DsmlFilterEvent[] = [];
+    for (const c of chunks) out.push(...f.feed(c));
+    out.push(...f.finish());
+    return out;
+  };
+  const toolsOf = (evs: DsmlFilterEvent[]) =>
+    evs.flatMap((e) => (e.type === 'tool_call' ? [e.call] : []));
+  const textOf = (evs: DsmlFilterEvent[]) =>
+    evs.flatMap((e) => (e.type === 'text' ? [e.text] : [])).join('');
+
+  // 用户真机上的原样输出：全角双竖线、三个 invoke、空参数的 invoke
+  const userDsml =
+    '<｜｜DSML｜｜ calls>\n' +
+    '<｜｜DSML｜｜ invoke name="get_training_stats">\n' +
+    '<｜｜DSML｜｜ parameter name="from" string="true">2026-12-08</｜｜DSML｜｜ parameter>\n' +
+    '<｜｜DSML｜｜ parameter name="to" string="true">2026-12-14</｜｜DSML｜｜ parameter>\n' +
+    '</｜｜DSML｜｜ invoke>\n' +
+    '<｜｜DSML｜｜ invoke name="get_workouts">\n' +
+    '<｜｜DSML｜｜ parameter name="from" string="true">2026-12-11</｜｜DSML｜｜ parameter>\n' +
+    '<｜｜DSML｜｜ parameter name="to" string="true">2026-12-14</｜｜DSML｜｜ parameter>\n' +
+    '</｜｜DSML｜｜ invoke>\n' +
+    '<｜｜DSML｜｜ invoke name="list_training_plans">\n\n</｜｜DSML｜｜ invoke>\n' +
+    '</｜｜DSML｜｜ calls>';
+  const whole = feedDsml([userDsml]);
+  const wholeCalls = toolsOf(whole);
+  eq('整段 DSML 不产生任何可见文本', textOf(whole), '');
+  eq('三个 invoke 全部解析出来', wholeCalls.length, 3);
+  eq(
+    '调用名按出现顺序',
+    wholeCalls.map((c) => c.name).join(','),
+    'get_training_stats,get_workouts,list_training_plans',
+  );
+  eq(
+    'get_training_stats 的日期参数是字符串',
+    JSON.stringify(wholeCalls[0]?.input),
+    '{"from":"2026-12-08","to":"2026-12-14"}',
+  );
+  eq(
+    'get_workouts 的日期参数',
+    JSON.stringify(wholeCalls[1]?.input),
+    '{"from":"2026-12-11","to":"2026-12-14"}',
+  );
+  eq('无参 invoke 的 input 是空对象', JSON.stringify(wholeCalls[2]?.input), '{}');
+  eq('无参 invoke 的 arguments 是 {}', wholeCalls[2]?.arguments, '{}');
+  eq(
+    'tool_start 在调用完成之前就报出名字',
+    whole
+      .filter((e) => e.type === 'tool_start')
+      .map((e) => (e.type === 'tool_start' ? e.name : ''))
+      .join(','),
+    'get_training_stats,get_workouts,list_training_plans',
+  );
+  const ids = wholeCalls.map((c) => c.id);
+  eq('每个调用的 id 都不为空且互不相同', new Set(ids).size, 3);
+  check('调用 id 带 dsml 前缀', ids.every((id) => id.startsWith('dsml_')));
+
+  // 同一段文字被切成单个字符逐帧送进来（流式最常见的真实形态）
+  const charByChar = feedDsml([...userDsml]);
+  eq('逐字符喂入也能解析出三个调用', toolsOf(charByChar).length, 3);
+  eq(
+    '逐字符喂入的参数完全一致',
+    JSON.stringify(toolsOf(charByChar).map((c) => c.input)),
+    JSON.stringify(wholeCalls.map((c) => c.input)),
+  );
+  eq('逐字符喂入不会漏出标记', textOf(charByChar), '');
+
+  // 正文前后有正常文字：放行文字、吞掉标记
+  const mixed =
+    '先查一下。\n<||DSML|| tool_calls>\n<||DSML|| invoke name="get_goals">\n</||DSML|| invoke>\n</||DSML|| tool_calls>\n然后给结论。';
+  const mixedEvs = feedDsml([...mixed]);
+  eq('正常文字照常输出', textOf(mixedEvs), '先查一下。\n然后给结论。');
+  eq('ASCII 双竖线也能解析', toolsOf(mixedEvs)[0]?.name, 'get_goals');
+
+  // 单根全角竖线 + string="false" 的 JSON 参数
+  const typed =
+    '<｜DSML｜invoke name="create_goal">' +
+    '<｜DSML｜parameter name="target" string="false">{"weight":73}</｜DSML｜parameter>' +
+    '<｜DSML｜parameter name="days" string="false">30</｜DSML｜parameter>' +
+    '<｜DSML｜parameter name="enabled" string="false">true</｜DSML｜parameter>' +
+    '<｜DSML｜parameter name="note" string="true">保留 3 天</｜DSML｜parameter>' +
+    '</｜DSML｜invoke>';
+  const typedCall = toolsOf(feedDsml([...typed]))[0];
+  eq(
+    'string="false" 按 JSON 解析，string="true" 保持字符串',
+    JSON.stringify(typedCall?.input),
+    '{"target":{"weight":73},"days":30,"enabled":true,"note":"保留 3 天"}',
+  );
+
+  // 缺 wrapper、缺 parameter 闭合标签、裸 invoke/parameter 都兜住
+  const malformed =
+    '<｜DSML｜invoke name="get_workouts">' +
+    '<｜DSML｜parameter name="from" string="true">2026-10-13' +
+    '</｜DSML｜invoke>\n' +
+    '<｜DSML｜invoke name="get_goals"></｜DSML｜invoke>';
+  const malformedCalls = toolsOf(feedDsml([...malformed]));
+  eq('缺闭合标签的 parameter 仍能取出值', malformedCalls[0]?.input?.['from'], '2026-10-13');
+  eq('缺少 wrapper 不影响多个调用', malformedCalls.length, 2);
+  eq('两个调用之间的换行不变成正文', textOf(feedDsml([...malformed])), '');
+  const bare = toolsOf(
+    feedDsml(['<invoke name="get_goals"><parameter name="x" string="true">y</parameter></invoke>']),
+  );
+  eq('没有 DSML 前缀的裸 invoke 也能解析', bare[0]?.name, 'get_goals');
+  eq('裸 parameter 也取出值', bare[0]?.input?.['x'], 'y');
+
+  // 流被截断在半个标记上、普通小于号
+  const cutEvs = feedDsml(['正常文字<｜DSM']);
+  eq('截断的半个标记被丢掉', textOf(cutEvs), '正常文字');
+  eq('普通文本里的小于号原样保留', textOf(feedDsml(['a < b and <div>'])), 'a < b and <div>');
+
+  // 走完整 streamRequest：reasoning_content 帧发 activity，DSML 文本被转成工具调用
+  const oaiCfg: LLMConfig = {
+    protocol: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-smoke-dsml',
+    model: 'dsml-model',
+    maxTokens: 0,
+  };
+  const realFetchDsml = globalThis.fetch;
+  const encDsml = new TextEncoder();
+  const sseFrame = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
+  const ssePayload = [
+    sseFrame({ choices: [{ delta: { reasoning_content: '先想想' } }] }),
+    sseFrame({ choices: [{ delta: { content: '<｜DSML｜invoke name="get_goals">' } }] }),
+    sseFrame({ choices: [{ delta: { content: '</｜DSML｜invoke>' } }] }),
+    'data: [DONE]\n\n',
+  ].join('');
+  globalThis.fetch = (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(encDsml.encode(ssePayload));
+          c.close();
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    )) as typeof fetch;
+  try {
+    const streamEvs: StreamEvent[] = [];
+    for await (const ev of streamRequest(
+      oaiCfg,
+      '',
+      [{ role: 'user', content: 'hi' }],
+      undefined,
+      new AbortController().signal,
+    )) {
+      streamEvs.push(ev);
+    }
+    check(
+      '只有 reasoning_content 的帧也会发 activity 重置空闲计时',
+      streamEvs.some((e) => e.type === 'activity'),
+    );
+    eq(
+      'DSML 文本转成了 tool_call 事件',
+      streamEvs
+        .flatMap((e) => (e.type === 'tool_call' ? [e.call.name] : []))
+        .join(','),
+      'get_goals',
+    );
+    eq(
+      '流式路径上也没有把 DSML 标记当正文输出',
+      streamEvs
+        .flatMap((e) => (e.type === 'text' ? [e.text] : []))
+        .join(''),
+      '',
+    );
+  } finally {
+    globalThis.fetch = realFetchDsml;
+  }
 
 
   console.log('\n▸ AI 助手：错误文案');
