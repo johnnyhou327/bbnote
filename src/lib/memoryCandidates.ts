@@ -8,13 +8,24 @@
  * 丢的也只是几条候选，不会丢已确认的记忆。
  */
 import { useSyncExternalStore } from 'react';
-import { getActiveProvider, listAIMemories } from '../db/repo';
+import {
+  getActiveProvider,
+  ignoreMemoryContents,
+  listAIMemories,
+  listIgnoredMemoryContents,
+} from '../db/repo';
 import type { AIMessage, ID } from '../db/types';
 import { cfgOf } from './llm';
 import { extractMemories, type PendingMemory } from './memoryExtract';
 
 let pending: PendingMemory[] = [];
 const listeners = new Set<() => void>();
+// 用户忽略过的内容。内存里留一份，方便同步挡住后台刚提炼完、正要进队列的旧候选
+let ignoredKeys = new Set<string>();
+
+function contentKey(content: string): string {
+  return content.replace(/\s+/g, ' ').trim().toLowerCase();
+}
 
 function emit(): void {
   for (const listener of listeners) listener();
@@ -37,12 +48,12 @@ export function getPendingMemories(): PendingMemory[] {
   return pending;
 }
 
-/** 往队列里加候选。同样的内容只留一条，后到的会话不覆盖已有的来源 */
+/** 往队列里加候选。同样或已被忽略的内容不再进队列 */
 export function addPendingMemories(items: PendingMemory[]): void {
-  const known = new Set(pending.map((m) => m.content.toLowerCase()));
+  const known = new Set(pending.map((m) => contentKey(m.content)));
   const fresh = items.filter((m) => {
-    const key = m.content.toLowerCase();
-    if (known.has(key)) return false;
+    const key = contentKey(m.content);
+    if (ignoredKeys.has(key) || known.has(key)) return false;
     known.add(key);
     return true;
   });
@@ -53,11 +64,25 @@ export function addPendingMemories(items: PendingMemory[]): void {
 
 /** 处理完（写入或忽略）的候选从队列里去掉 */
 export function removePendingMemories(contents: string[]): void {
-  const drop = new Set(contents.map((c) => c.toLowerCase()));
-  const next = pending.filter((m) => !drop.has(m.content.toLowerCase()));
+  const drop = new Set(contents.map(contentKey));
+  const next = pending.filter((m) => !drop.has(contentKey(m.content)));
   if (next.length === pending.length) return;
   pending = next;
   emit();
+}
+
+/**
+ * 用户点「全部忽略」，或者写入时没勾选某几条：把这些候选永久记成已忽略，
+ * 并从当前提醒队列里拿走。以后提炼和进队列都会跳过它们。
+ */
+export async function ignorePendingMemories(contents: string[]): Promise<void> {
+  const cleaned = contents
+    .map((content) => content.replace(/\s+/g, ' ').trim())
+    .filter((content) => content !== '');
+  if (cleaned.length === 0) return;
+  await ignoreMemoryContents(cleaned);
+  for (const content of cleaned) ignoredKeys.add(contentKey(content));
+  removePendingMemories(cleaned);
 }
 
 export function clearPendingMemories(): void {
@@ -79,6 +104,7 @@ export function resetMemoryExtraction(): void {
   pending = [];
   watermark.clear();
   inFlight.clear();
+  ignoredKeys = new Set();
   emit();
 }
 
@@ -125,12 +151,18 @@ export function maybeExtractMemories(input: {
     try {
       const provider = await getActiveProvider();
       if (!provider) return;
-      const existing = await listAIMemories();
+      const [existing, ignored] = await Promise.all([
+        listAIMemories(),
+        listIgnoredMemoryContents(),
+      ]);
+      // 提炼期间可能刚有新一轮忽略，合并进来再挡一次
+      for (const content of ignored) ignoredKeys.add(contentKey(content));
       const candidates = await extractMemories(
         cfgOf(provider),
         usable,
         existing,
         ctrl.signal,
+        ignored,
       );
       watermark.set(input.threadId, maxSeq);
       addPendingMemories(

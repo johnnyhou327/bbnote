@@ -116,6 +116,7 @@ const {
   deleteSession,
   listAIMessages,
   listAIMemories,
+  listIgnoredMemoryContents,
   listAIThreads,
   setActiveProvider,
   getActiveProvider,
@@ -3726,27 +3727,68 @@ async function main() {
         threadId: 'extract-thread',
         threadTitle: '膝盖与替代动作',
       },
+      {
+        content: '不喜欢早起训练',
+        category: 'preference',
+        threadId: 'extract-thread',
+        threadTitle: '膝盖与替代动作',
+      },
     ]);
     await settle();
 
-    check('会话列表出现待确认横幅', has('有 2 条记忆等你确认'));
-    await click('有 2 条记忆等你确认');
+    check('会话列表出现待确认横幅', has('有 3 条记忆等你确认'));
+    await click('有 3 条记忆等你确认');
     check('进入长期记忆页', headerTitle() === '长期记忆', `实际「${headerTitle()}」`);
     check('候选内容上屏', has('左膝做过前交叉韧带手术，深蹲不宜超过自重'));
-    check('候选默认全选', has('写入选中的 2 条'));
+    check('候选默认全选', has('写入选中的 3 条'));
 
     await click('左膝做过前交叉韧带手术');
-    check('取消勾选后按钮数字跟着变', has('写入选中的 1 条'));
+    check('取消勾选后按钮数字跟着变', has('写入选中的 2 条'));
     await click('左膝做过前交叉韧带手术');
-    check('重新勾上又能写两条', has('写入选中的 2 条'));
+    check('重新勾上又能写三条', has('写入选中的 3 条'));
 
+    await click('不喜欢早起训练');
+    check('没勾选的条数不计入写入', has('写入选中的 2 条'));
     await click('写入选中的 2 条');
     const wroteCandidates = await waitForAsync(async () => (await listAIMemories()).length === 2);
     check('点了按钮才写进库里', wroteCandidates);
+    check('没勾选的那条没写进库', !(await listAIMemories()).some((m) => m.content === '不喜欢早起训练'));
     check('写完之后候选区消失', !has('写入选中的'));
     check('候选队列清空了', getPendingMemories().length === 0);
+    check(
+      '没勾选的候选被记成忽略',
+      (await listIgnoredMemoryContents()).includes('不喜欢早起训练'),
+    );
+    addPendingMemories([
+      {
+        content: '不喜欢早起训练',
+        category: 'preference',
+        threadId: 'extract-thread',
+        threadTitle: '膝盖与替代动作',
+      },
+    ]);
+    check('忽略过的候选不会再回到提醒队列', getPendingMemories().length === 0);
     check('已保存列表里能看到刚写的那条', has('习惯早上六点训练'));
     check('条目上标了类别', has('身体') && has('偏好'));
+
+    // —— 全部忽略也要记住，不能下次再提醒 ——
+    addPendingMemories([
+      {
+        content: '习惯晚上十一点睡',
+        category: 'other',
+        threadId: 'extract-thread',
+        threadTitle: '作息',
+      },
+    ]);
+    await settle();
+    check('新候选重新出现在候选区', has('习惯晚上十一点睡'));
+    await clickExactButton('全部忽略');
+    const ignoredAllOk = await waitForAsync(async () =>
+      getPendingMemories().length === 0 &&
+      (await listIgnoredMemoryContents()).includes('习惯晚上十一点睡'),
+    );
+    check('全部忽略会持久记下并清空队列', ignoredAllOk);
+    check('全部忽略后候选区消失', !has('写入选中的'));
 
     // —— 手动添加 ——
     await clickExactButton('添加');

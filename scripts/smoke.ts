@@ -58,11 +58,13 @@ import {
   getMeasureType,
   getSession,
   getSettings,
+  ignoreMemoryContents,
   getTrackedRecords,
   getTrainingStats,
   getWorkoutPlan,
   importBackup,
   listAIMemories,
+  listIgnoredMemoryContents,
   listAIMessages,
   listAIProviders,
   listAIThreads,
@@ -164,6 +166,7 @@ import {
   addPendingMemories,
   clearPendingMemories,
   getPendingMemories,
+  ignorePendingMemories,
   maybeExtractMemories,
   resetMemoryExtraction,
 } from '../src/lib/memoryCandidates';
@@ -3134,6 +3137,108 @@ async function main() {
     await new Promise((r) => setTimeout(r, 80));
     eq('库里已经有的不再当候选', getPendingMemories().length, 0);
 
+    // 用户忽略过的候选：落库记录，重启后再次提炼也不会再提醒同一条
+    await updateSettings({ ignoredMemoryContents: [] });
+    await ignoreMemoryContents([' 不喜欢早起训练 ']);
+    eq(
+      '忽略内容写进设置',
+      (await listIgnoredMemoryContents()).join('|'),
+      '不喜欢早起训练',
+    );
+    await ignoreMemoryContents(['不喜欢早起训练', '不喜欢早起训练']);
+    eq('重复忽略不会多存一条', (await listIgnoredMemoryContents()).length, 1);
+    resetMemoryExtraction();
+    clearPendingMemories();
+    const callsBeforeIgnored = extractCalls;
+    let ignoredRequestText = '';
+    const fetchBeforeIgnored = globalThis.fetch;
+    globalThis.fetch = (async (_url, init) => {
+      extractCalls += 1;
+      ignoredRequestText = typeof init?.body === 'string' ? init.body : '';
+      const enc = new TextEncoder();
+      const payload = `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              content: JSON.stringify([
+                { content: '不喜欢早起训练', category: 'preference' },
+                { content: '每周固定练三次', category: 'training' },
+              ]),
+            },
+          },
+        ],
+      })}\n\ndata: [DONE]\n\n`;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode(payload));
+            c.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    }) as typeof fetch;
+    try {
+      maybeExtractMemories({
+        threadId: memThread.id,
+        threadTitle: '膝盖与替代动作',
+        messages: memMessages,
+        consented: true,
+      });
+      for (let i = 0; i < 100 && extractCalls === callsBeforeIgnored; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      eq('忽略过的候选不再进队列', getPendingMemories().length, 1);
+      eq('只留下没被忽略的新候选', getPendingMemories()[0]?.content, '每周固定练三次');
+      check(
+        '提炼输入带上了已忽略条目',
+        ignoredRequestText.includes('不喜欢早起训练') &&
+          ignoredRequestText.includes('已经忽略'),
+      );
+
+      resetMemoryExtraction();
+      clearPendingMemories();
+      addPendingMemories([
+        {
+          content: '会被忽略的候选',
+          category: 'other',
+          threadId: 'ignore-thread',
+          threadTitle: '忽略测试',
+        },
+        {
+          content: '会保留的候选',
+          category: 'other',
+          threadId: 'ignore-thread',
+          threadTitle: '忽略测试',
+        },
+      ]);
+      await ignorePendingMemories(['会被忽略的候选']);
+      eq(
+        '忽略后从队列里移走',
+        getPendingMemories()
+          .map((m) => m.content)
+          .join('|'),
+        '会保留的候选',
+      );
+      eq(
+        '忽略写进设置',
+        (await listIgnoredMemoryContents()).includes('会被忽略的候选'),
+        true,
+      );
+      addPendingMemories([
+        {
+          content: '会被忽略的候选',
+          category: 'other',
+          threadId: 'ignore-thread',
+          threadTitle: '忽略测试',
+        },
+      ]);
+      eq('同一候选不会再进队列', getPendingMemories().length, 1);
+    } finally {
+      globalThis.fetch = fetchBeforeIgnored;
+    }
+
     // 没同意联网，或者只有一问没有一答，都不该发请求
     const callsNow = extractCalls;
     resetMemoryExtraction();
@@ -3155,6 +3260,7 @@ async function main() {
     globalThis.fetch = realFetch;
     resetMemoryExtraction();
     clearPendingMemories();
+    await updateSettings({ ignoredMemoryContents: [] });
   }
 
   // ─────────────────────────────────────────────────────────
@@ -4413,6 +4519,18 @@ async function main() {
     extInput.indexOf('左膝做过手术') < extInput.indexOf('这次的对话'),
   );
   check('对话带上了用户原话', extInput.includes('用户：我不喜欢练腿'));
+  const extInputIgnored = formatExtractionInput(
+    [
+      { ...m0!, role: 'user', content: '我习惯晚上十一点睡', seq: 1 },
+      { ...m0!, role: 'assistant', content: '好的，记住了', seq: 2 },
+    ],
+    [kneeMemory],
+    ['不喜欢早起训练'],
+  );
+  check(
+    '提炼输入里列了用户忽略过的内容',
+    extInputIgnored.includes('已经忽略') && extInputIgnored.includes('不喜欢早起训练'),
+  );
 
   const histTurns = buildTurns([
     { ...m0!, content: '你好' },

@@ -2633,6 +2633,41 @@ export async function deleteAIMemory(id: ID): Promise<void> {
   await db.aiMemories.update(id, { deletedAt: t, updatedAt: t });
 }
 
+/** 忽略候选记忆的上限。只用来屏蔽重复提醒，保留最近的就够了 */
+const MAX_IGNORED_MEMORY_CONTENTS = 120;
+
+/** 用户明确忽略过的记忆内容（按最近忽略的顺序保留） */
+export async function listIgnoredMemoryContents(): Promise<string[]> {
+  const settings = await getSettings();
+  return settings.ignoredMemoryContents ?? [];
+}
+
+/**
+ * 记下用户忽略的候选记忆。内容按空白折叠、忽略大小写去重；
+ * 设置页和备份都不展示它，它只用于让自动提炼别再重复提醒同一条。
+ */
+export async function ignoreMemoryContents(contents: string[]): Promise<void> {
+  const settings = await getSettings();
+  const current = settings.ignoredMemoryContents ?? [];
+  const seen = new Set<string>();
+  const next: string[] = [];
+  for (const raw of [...current, ...contents]) {
+    const content = raw.replace(/\s+/g, ' ').trim();
+    const key = content.toLowerCase();
+    if (content === '' || seen.has(key)) continue;
+    seen.add(key);
+    next.push(content);
+  }
+  const trimmed = next.slice(-MAX_IGNORED_MEMORY_CONTENTS);
+  if (
+    trimmed.length === current.length &&
+    trimmed.every((content, i) => content === current[i])
+  ) {
+    return;
+  }
+  await updateSettings({ ignoredMemoryContents: trimmed });
+}
+
 /**
  * 把选中的多条记忆替换成一条合并后的记忆。
  *

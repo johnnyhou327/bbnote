@@ -30,7 +30,11 @@ import {
 } from '../db/types';
 import { useAIMemories, useSettings } from '../hooks/useData';
 import { cfgOf } from '../lib/llm';
-import { removePendingMemories, usePendingMemories } from '../lib/memoryCandidates';
+import {
+  ignorePendingMemories,
+  removePendingMemories,
+  usePendingMemories,
+} from '../lib/memoryCandidates';
 import { mergeMemories } from '../lib/memoryExtract';
 import { useNav } from '../nav';
 
@@ -57,7 +61,8 @@ export function MemoriesScreen() {
 
   const [editor, setEditor] = useState<Editor | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<AIMemory | null>(null);
-  const [ignored, setIgnored] = useState<Set<string>>(new Set());
+  // 当前候选里还没勾选的（点写入或忽略才落成永久忽略）
+  const [unchecked, setUnchecked] = useState<Set<string>>(new Set());
   const [writing, setWriting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -85,11 +90,11 @@ export function MemoriesScreen() {
   }, []);
 
   const list = memories ?? [];
-  const selected = pending.filter((p) => !ignored.has(p.content));
+  const selected = pending.filter((p) => !unchecked.has(p.content));
   const mergeSourceIds = list.filter((m) => mergeSelected.has(m.id)).map((m) => m.id);
 
   const toggle = (content: string) => {
-    setIgnored((prev) => {
+    setUnchecked((prev) => {
       const next = new Set(prev);
       if (next.has(content)) next.delete(content);
       else next.add(content);
@@ -101,8 +106,14 @@ export function MemoriesScreen() {
     if (selected.length === 0 || writing) return;
     setWriting(true);
     setError(null);
+    const skipped = pending.filter((candidate) => unchecked.has(candidate.content));
+    const chosen = selected.map((c) => c.content);
     void (async () => {
       try {
+        // 没勾选的等于用户点了忽略：记下来，别再反复提醒。
+        if (skipped.length > 0) {
+          await ignorePendingMemories(skipped.map((c) => c.content));
+        }
         for (const candidate of selected) {
           await createAIMemory({
             content: candidate.content,
@@ -110,8 +121,8 @@ export function MemoriesScreen() {
             sourceThreadId: candidate.threadId,
           });
         }
-        removePendingMemories(selected.map((c) => c.content));
-        setIgnored(new Set());
+        removePendingMemories(chosen);
+        setUnchecked(new Set());
       } catch (err) {
         setError(err instanceof Error && err.message ? err.message : '写入失败了，再试一次。');
       } finally {
@@ -121,8 +132,16 @@ export function MemoriesScreen() {
   };
 
   const ignoreAll = () => {
-    removePendingMemories(pending.map((p) => p.content));
-    setIgnored(new Set());
+    if (pending.length === 0) return;
+    setError(null);
+    void (async () => {
+      try {
+        await ignorePendingMemories(pending.map((p) => p.content));
+        setUnchecked(new Set());
+      } catch (err) {
+        setError(err instanceof Error && err.message ? err.message : '忽略失败了，再试一次。');
+      }
+    })();
   };
 
   const openAdd = () => {
@@ -306,11 +325,11 @@ export function MemoriesScreen() {
             <div style={{ padding: '14px 16px 10px' }}>
               <div className="row__title">刚刚的对话里提炼出 {pending.length} 条</div>
               <div className="row__sub" style={{ marginTop: 4 }}>
-                勾选要记住的，点下面的按钮才会写入。没选的一条都不会存。
+                勾选要记住的，点下面的按钮才会写入。没选的会记为忽略，以后不再提醒。
               </div>
             </div>
             {pending.map((candidate) => {
-              const checked = !ignored.has(candidate.content);
+              const checked = !unchecked.has(candidate.content);
               return (
                 <button
                   key={candidate.content}

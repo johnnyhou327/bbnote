@@ -634,6 +634,12 @@ export interface AppSettings {
    * - `ID`        —— 用户指定了某个指标
    */
   caliperTypeId?: ID | null;
+  /**
+   * 用户忽略过（或在候选确认时没勾选）的记忆内容。以后自动提炼不再把
+   * 这些内容当新候选反复提醒。和设置里其他字段一样只存在本机、不进备份；
+   * 大小写/空白不同视为同一条，最多保留最近 120 条。
+   */
+  ignoredMemoryContents?: string[];
   createdAt: Millis;
   updatedAt: Millis;
 }

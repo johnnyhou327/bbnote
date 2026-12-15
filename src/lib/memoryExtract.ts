@@ -48,13 +48,34 @@ const SYSTEM = [
   '只输出 JSON 数组，不要代码块、不要解释。格式：[{"content":"…","category":"health"}]',
 ].join('\n');
 
-/** 把「已有记忆 + 最近对话」拼成一段给模型看的正文 */
-export function formatExtractionInput(messages: AIMessage[], existing: AIMemory[]): string {
+/** 忽略列表给模型看的条数上限，避免长列表挤占提炼正文 */
+export const MAX_IGNORED_MEMORY_PROMPT = 40;
+
+/**
+ * 把「已有记忆 + 用户忽略过的 + 最近对话」拼成一段给模型看的正文。
+ * 忽略过的也列出来，是因为只靠事后按字面过滤挡不住模型换个说法再提一次。
+ */
+export function formatExtractionInput(
+  messages: AIMessage[],
+  existing: AIMemory[],
+  ignored: string[] = [],
+): string {
   const lines: string[] = [];
 
   if (existing.length > 0) {
     lines.push('【已经记住的（不要重复提议）】');
     for (const memory of existing.slice(0, 40)) lines.push(`- ${memory.content}`);
+    lines.push('');
+  }
+
+  const ignoredList = ignored
+    .map((content) => content.replace(/\s+/g, ' ').trim())
+    .filter((content) => content !== '');
+  if (ignoredList.length > 0) {
+    lines.push('【用户已经忽略的（不要再提议，也不要换个说法重复）】');
+    for (const content of ignoredList.slice(-MAX_IGNORED_MEMORY_PROMPT)) {
+      lines.push(`- ${content}`);
+    }
     lines.push('');
   }
 
@@ -124,20 +145,26 @@ export async function extractMemories(
   messages: AIMessage[],
   existing: AIMemory[],
   signal: AbortSignal,
+  ignored: string[] = [],
 ): Promise<MemoryCandidate[]> {
   let text = '';
   for await (const event of streamRequest(
     cfg,
     SYSTEM,
-    [{ role: 'user', content: formatExtractionInput(messages, existing) }],
+    [{ role: 'user', content: formatExtractionInput(messages, existing, ignored) }],
     undefined,
     signal,
   )) {
     if (event.type === 'text') text += event.text;
   }
 
-  const known = new Set(existing.map((m) => m.content.trim().toLowerCase()));
-  return parseMemoryCandidates(text).filter((c) => !known.has(c.content.toLowerCase()));
+  const known = new Set([
+    ...existing.map((m) => m.content.replace(/\s+/g, ' ').trim().toLowerCase()),
+    ...ignored.map((content) => content.replace(/\s+/g, ' ').trim().toLowerCase()),
+  ]);
+  return parseMemoryCandidates(text).filter(
+    (c) => !known.has(c.content.replace(/\s+/g, ' ').trim().toLowerCase()),
+  );
 }
 
 /**
