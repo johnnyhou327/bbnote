@@ -2629,6 +2629,17 @@ async function main() {
     const active = (await getActiveSession())!;
     check('落在记录页', await waitFor(() => has('＋ 添加计划外一组')));
 
+    // 首页「按计划开始」是从根标签页直接进记录页：按返回必须能回主界面，
+    // 否则训练中想进动作库加动作都没有入口
+    await clickAria('返回');
+    check(
+      '按计划开始后按返回能回主界面',
+      await waitFor(() => headerTitle() === '训练' && has('继续训练') && has('动作库')),
+      `实际落在「${headerTitle()}」：${text().slice(0, 160)}`,
+    );
+    await click('继续训练');
+    check('从主界面能继续回到这次训练', await waitFor(() => has('＋ 添加计划外一组')));
+
     const startedPlan = await getWorkoutPlan(due.id);
     eq('单次计划开始一次后标记完成', startedPlan?.status, 'done');
     eq('计划记下了用它的那次训练', startedPlan?.usedSessionId, active.id);

@@ -84,12 +84,21 @@ export function NavProvider({ children }: { children: ReactNode }) {
     window.history.pushState({ bbnote: ++pushedRef.current }, '');
   }, []);
 
-  const replace = useCallback((r: Route) => {
-    // replaceState 不增加历史条目数，所以 pushedRef 与栈深的对应关系不受影响。
-    // 栈深为 1 时没有上一层可替换，直接换成该路由（否则会得到空栈）
-    setStack((s) => (s.length > 1 ? [...s.slice(0, -1), r] : [r]));
-    window.history.replaceState({ bbnote: pushedRef.current }, '');
-  }, []);
+  const replace = useCallback(
+    (r: Route) => {
+      // 栈里只有根标签页时没有上一层可替换。若直接把根换掉，新页面就成了
+      // 没有退路的孤层：页头返回键弹不动，用户只能杀进程重进才能回主界面
+      // （比如首页「按计划开始」后没法回首页进动作库）。保留标签页，按压栈处理
+      if (stack.length <= 1) {
+        push(r);
+        return;
+      }
+      // replaceState 不增加历史条目数，所以 pushedRef 与栈深的对应关系不受影响
+      setStack((s) => (s.length > 1 ? [...s.slice(0, -1), r] : [r]));
+      window.history.replaceState({ bbnote: pushedRef.current }, '');
+    },
+    [stack, push],
+  );
 
   const back = useCallback(() => {
     // 弹栈只由 popstate 一处负责。
