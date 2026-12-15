@@ -85,6 +85,7 @@ import {
   getGoalPeriodStats,
   getSetsInRange,
   markGoalAchievements,
+  mergeAIMemories,
   setGoalReview,
   setGoalStatus,
   snoozeGoalExpiry,
@@ -154,7 +155,10 @@ import {
 import {
   MAX_MEMORY_CANDIDATES,
   formatExtractionInput,
+  formatMergeInput,
+  mergeMemories,
   parseMemoryCandidates,
+  parseMergedMemory,
 } from '../src/lib/memoryExtract';
 import {
   addPendingMemories,
@@ -193,6 +197,7 @@ import {
   LLMError,
   applyToolCallDelta,
   buildRequest,
+  cfgOf,
   createToolCallState,
   describeLLMError,
   extractDelta,
@@ -3151,6 +3156,119 @@ async function main() {
     resetMemoryExtraction();
     clearPendingMemories();
   }
+
+  // ─────────────────────────────────────────────────────────
+  // 长期记忆：合并（解析、请求、落库为一个事务）
+  // ─────────────────────────────────────────────────────────
+  console.log('\n▸ 长期记忆：合并');
+  const mergeParsed = parseMergedMemory(
+    '好的：\n```json\n' +
+      JSON.stringify({ content: '  左膝术后避免深蹲，改用腿举  ', category: 'health' }) +
+      '\n```',
+  );
+  eq('能从包了代码块的回复里解析出合并结果', mergeParsed?.content, '左膝术后避免深蹲，改用腿举');
+  eq('保留模型给出的合法分类', mergeParsed?.category, 'health');
+  eq(
+    '不认识的分类落到其他',
+    parseMergedMemory('{"content":"只喜欢早上训练","category":"乱写"}')?.category,
+    'other',
+  );
+  eq('内容为空判失败', parseMergedMemory('{"content":"   ","category":"other"}'), null);
+  eq('内容超长判失败', parseMergedMemory(JSON.stringify({ content: 'x'.repeat(200), category: 'other' })), null);
+  eq('不是 JSON 对象判失败', parseMergedMemory('[]'), null);
+  eq('没有 JSON 判失败', parseMergedMemory('我合并好了'), null);
+
+  const mergeSource = [
+    { ...kneeMemory, id: 'm1', content: '左膝做过手术', category: 'health' as const },
+    { ...kneeMemory, id: 'm2', content: '深蹲不宜超过自重', category: 'health' as const },
+    { ...kneeMemory, id: 'm3', content: '习惯早上训练', category: 'preference' as const },
+  ];
+  const mergeInput = formatMergeInput(mergeSource);
+  check('合并输入列出了每条记忆', mergeInput.includes('1. 左膝做过手术') && mergeInput.includes('3. 习惯早上训练'));
+
+  const realFetchMerge = globalThis.fetch;
+  let mergeCalls = 0;
+  let mergeRequestBody = '';
+  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+    mergeCalls += 1;
+    mergeRequestBody = typeof init?.body === 'string' ? init.body : '';
+    const enc = new TextEncoder();
+    const payload =
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: '```json\n{"content":"左膝术后避免自重深蹲，习惯早上训练","category":"health"}\n```' } }],
+      })}\n\ndata: [DONE]\n\n`;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(enc.encode(payload));
+          c.close();
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    );
+  }) as typeof fetch;
+  try {
+    const ctrl = new AbortController();
+    const mergedResult = await mergeMemories(cfgOf(p2), mergeSource, ctrl.signal);
+    eq('合并请求发出去了', mergeCalls, 1);
+    eq('合并结果从模型文本解析得到', mergedResult?.content, '左膝术后避免自重深蹲，习惯早上训练');
+    eq('合并请求带上了每条原始记忆', JSON.parse(mergeRequestBody).messages[1].content.includes('深蹲不宜超过自重'), true);
+    check(
+      '合并请求不带模型配置与 API Key',
+      !mergeRequestBody.includes('sk-') && !mergeRequestBody.includes('apiKey'),
+    );
+  } finally {
+    globalThis.fetch = realFetchMerge;
+  }
+
+  const mergeA = await createAIMemory({ content: '合并测试甲：左膝有旧伤', category: 'health' });
+  const mergeB = await createAIMemory({ content: '合并测试乙：避免高次数深蹲', category: 'health' });
+  const mergeC = await createAIMemory({ content: '合并测试丙：只做自重训练', category: 'training' });
+  await mergeAIMemories({
+    ids: [mergeA.id, mergeB.id],
+    content: '合并结果：左膝有旧伤，避免高次数深蹲',
+    category: 'health',
+  });
+  const afterMerge = await listAIMemories();
+  check(
+    '合并后旧条目不再出现在列表里',
+    !afterMerge.some((m) => m.id === mergeA.id || m.id === mergeB.id),
+  );
+  check(
+    '合并后的新记忆出现在列表里',
+    afterMerge.some((m) => m.content === '合并结果：左膝有旧伤，避免高次数深蹲'),
+  );
+  check(
+    '旧条目是软删除而不是硬抹掉',
+    Boolean((await db.aiMemories.get(mergeA.id))?.deletedAt) &&
+      Boolean((await db.aiMemories.get(mergeB.id))?.deletedAt),
+  );
+  check(
+    '没选中的条目原样保留',
+    afterMerge.some((m) => m.id === mergeC.id),
+  );
+  const mergedSameTx = await mergeAIMemories({
+    ids: [mergeC.id, mergeA.id],
+    content: '不该成功',
+    category: 'other',
+  }).then(
+    () => null,
+    (err: unknown) => err,
+  );
+  check('选中的活记忆不足两条时拒绝合并', mergedSameTx instanceof Error);
+  check(
+    '拒绝时旧记忆没有被误删',
+    (await db.aiMemories.get(mergeC.id))?.deletedAt == null,
+  );
+  const mergeTooLong = await mergeAIMemories({
+    ids: [mergeC.id, mergeA.id],
+    content: 'x'.repeat(200),
+    category: 'other',
+  }).then(
+    () => false,
+    () => true,
+  );
+  check('合并内容超长会被拒绝', mergeTooLong);
 
   // ─────────────────────────────────────────────────────────
   // 长会话压缩：只压原文窗口之外的部分，增量更新

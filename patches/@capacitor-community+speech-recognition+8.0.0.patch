@@ -1,23 +1,190 @@
 diff --git a/node_modules/@capacitor-community/speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognition.swift b/node_modules/@capacitor-community/speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognition.swift
-index ee3eb02..1e6b7f2 100644
+index ee3eb02..9a4998b 100644
 --- a/node_modules/@capacitor-community/speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognition.swift
 +++ b/node_modules/@capacitor-community/speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognition.swift
-@@ -91,6 +91,18 @@ public class SpeechRecognition: CAPPlugin, CAPBridgedPlugin {
+@@ -30,6 +30,13 @@ public class SpeechRecognition: CAPPlugin, CAPBridgedPlugin {
+     private var audioEngine: AVAudioEngine?
+     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+     private var recognitionTask: SFSpeechRecognitionTask?
++    // 长文本：系统的单段识别任务有上限，自己给出 isFinal 后需要在同一个
++    // AVAudioEngine 上无缝续一段。这些是重开任务时要沿用的参数。
++    private var isStopping = false
++    private var recognitionMaxResults = 5
++    private var recognitionPartialResults = false
++    private var recognitionAddsPunctuation = false
++    private var recognitionContextualStrings: [String] = []
  
-             self.recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
-             self.recognitionRequest?.shouldReportPartialResults = partialResults
+     @objc func available(_ call: CAPPluginCall) {
+         guard let recognizer = SFSpeechRecognizer() else {
+@@ -72,6 +79,7 @@ public class SpeechRecognition: CAPPlugin, CAPBridgedPlugin {
+                 self.recognitionTask = nil
+             }
+ 
++            self.isStopping = false
+             self.audioEngine = AVAudioEngine.init()
+             self.speechRecognizer = SFSpeechRecognizer.init(locale: Locale(identifier: language))
+ 
+@@ -89,50 +97,19 @@ public class SpeechRecognition: CAPPlugin, CAPBridgedPlugin {
+ 
+             }
+ 
+-            self.recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
+-            self.recognitionRequest?.shouldReportPartialResults = partialResults
 +            // 听写场景：让系统按说话节奏断句，并在最终结果里补标点。
 +            // addsPunctuation 是 iOS 16 起才有的；旧系统保持原行为。
-+            self.recognitionRequest?.taskHint = .dictation
-+            if #available(iOS 16.0, *) {
-+                self.recognitionRequest?.addsPunctuation = call.getBool("addsPunctuation") ?? false
-+            }
 +            // 动作名、肌群名这类固定说法交给系统当上下文，减少「肩袖肌群」
 +            // 被听成「尖秀集群」这类同音错误。
-+            let contextualStrings: [String] = call.getArray("contextualStrings", String.self) ?? []
-+            if !contextualStrings.isEmpty {
-+                self.recognitionRequest?.contextualStrings = contextualStrings
-+            }
++            self.recognitionMaxResults = maxResults
++            self.recognitionPartialResults = partialResults
++            self.recognitionAddsPunctuation = call.getBool("addsPunctuation") ?? false
++            self.recognitionContextualStrings = call.getArray("contextualStrings", String.self) ?? []
  
              let inputNode: AVAudioInputNode = self.audioEngine!.inputNode
              let format: AVAudioFormat = inputNode.outputFormat(forBus: 0)
+ 
+-            self.recognitionTask = self.speechRecognizer?.recognitionTask(with: self.recognitionRequest!, resultHandler: { (result, error) in
+-                if result != nil {
+-                    let resultArray: NSMutableArray = NSMutableArray()
+-                    var counter: Int = 0
+-
+-                    for transcription: SFTranscription in result!.transcriptions {
+-                        if maxResults > 0 && counter < maxResults {
+-                            resultArray.add(transcription.formattedString)
+-                        }
+-                        counter+=1
+-                    }
+-
+-                    if partialResults {
+-                        self.notifyListeners("partialResults", data: ["matches": resultArray])
+-                    } else {
+-                        call.resolve([
+-                            "matches": resultArray
+-                        ])
+-                    }
+-
+-                    if result!.isFinal {
+-                        self.audioEngine!.stop()
+-                        self.audioEngine?.inputNode.removeTap(onBus: 0)
+-                        self.notifyListeners("listeningState", data: ["status": "stopped"])
+-                        self.recognitionTask = nil
+-                        self.recognitionRequest = nil
+-                    }
+-                }
+-
+-                if error != nil {
+-                    self.audioEngine!.stop()
+-                    self.audioEngine?.inputNode.removeTap(onBus: 0)
+-                    self.recognitionRequest = nil
+-                    self.recognitionTask = nil
+-                    self.notifyListeners("listeningState", data: ["status": "stopped"])
+-                    call.reject(error!.localizedDescription)
+-                }
+-            })
++            self.launchRecognitionTask(prefix: "", call: call)
+ 
+             inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { (buffer: AVAudioPCMBuffer, _: AVAudioTime) in
+                 self.recognitionRequest?.append(buffer)
+@@ -151,7 +128,103 @@ public class SpeechRecognition: CAPPlugin, CAPBridgedPlugin {
+         }
+     }
+ 
++    /**
++     * 建一个识别任务。prefix 是之前已经识别完的小段（原地续听时把文字接起来），
++     * 第一次启动传空串。结果通过 partialResults 给出「整个会话到目前为止」的全文。
++     */
++    private func launchRecognitionTask(prefix: String, call: CAPPluginCall) {
++        guard let recognizer = self.speechRecognizer else { return }
++        let request = SFSpeechAudioBufferRecognitionRequest()
++        request.shouldReportPartialResults = self.recognitionPartialResults
++        request.taskHint = .dictation
++        if #available(iOS 16.0, *) {
++            request.addsPunctuation = self.recognitionAddsPunctuation
++        }
++        if !self.recognitionContextualStrings.isEmpty {
++            request.contextualStrings = self.recognitionContextualStrings
++        }
++        self.recognitionRequest = request
++
++        let maxResults = self.recognitionMaxResults
++        let partialResults = self.recognitionPartialResults
++        self.recognitionTask = recognizer.recognitionTask(with: request, resultHandler: { [weak self] (result, error) in
++            guard let self = self else { return }
++            // 旧任务在新任务建好之后可能还有迟到的回调，不能拿它覆盖新状态
++            if self.recognitionRequest !== request { return }
++
++            if let result = result {
++                let resultArray: NSMutableArray = NSMutableArray()
++                var counter: Int = 0
++                var firstFormatted = ""
++
++                for transcription: SFTranscription in result.transcriptions {
++                    if counter == 0 { firstFormatted = transcription.formattedString }
++                    if maxResults > 0 && counter < maxResults {
++                        resultArray.add(self.joinSpeech(prefix, transcription.formattedString))
++                    }
++                    counter += 1
++                }
++
++                if partialResults {
++                    self.notifyListeners("partialResults", data: ["matches": resultArray])
++                } else {
++                    call.resolve([
++                        "matches": resultArray
++                    ])
++                }
++
++                if result.isFinal {
++                    if self.isStopping || !partialResults {
++                        self.audioEngine?.stop()
++                        self.audioEngine?.inputNode.removeTap(onBus: 0)
++                        self.notifyListeners("listeningState", data: ["status": "stopped"])
++                        self.recognitionTask = nil
++                        self.recognitionRequest = nil
++                    } else {
++                        // 单段到达时长上限或被系统判定说完：不关 audioEngine、不拆 tap，
++                        // 把这段文字当前缀，马上续上下一段。长文本不再在中途被截断。
++                        let nextPrefix = self.joinSpeech(prefix, firstFormatted)
++                        self.launchRecognitionTask(prefix: nextPrefix, call: call)
++                        return
++                    }
++                }
++            }
++
++            if let error = error {
++                if self.recognitionRequest !== request { return }
++                self.audioEngine?.stop()
++                self.audioEngine?.inputNode.removeTap(onBus: 0)
++                self.recognitionRequest = nil
++                self.recognitionTask = nil
++                self.notifyListeners("listeningState", data: ["status": "stopped"])
++                call.reject(error.localizedDescription)
++            }
++        })
++    }
++
++    private func isCjkScalar(_ scalar: UnicodeScalar) -> Bool {
++        let v = scalar.value
++        return (0x3000...0x303F).contains(v) || (0x3400...0x4DBF).contains(v) ||
++            (0x4E00...0x9FFF).contains(v) || (0xF900...0xFAFF).contains(v) ||
++            (0xFF00...0xFFEF).contains(v)
++    }
++
++    private func joinSpeech(_ left: String, _ right: String) -> String {
++        let a = left.trimmingCharacters(in: .whitespacesAndNewlines)
++        let b = right.trimmingCharacters(in: .whitespacesAndNewlines)
++        if b.isEmpty { return a }
++        if a.isEmpty { return b }
++        guard let last = a.unicodeScalars.last, let first = b.unicodeScalars.first else {
++            return a + b
++        }
++        if self.isCjkScalar(last) || self.isCjkScalar(first) {
++            return a + b
++        }
++        return a + " " + b
++    }
++
+     @objc func stop(_ call: CAPPluginCall) {
++        self.isStopping = true
+         DispatchQueue.global(qos: DispatchQoS.QoSClass.default).async {
+             if let engine = self.audioEngine, engine.isRunning {
+                 engine.stop()

@@ -52,6 +52,7 @@ import { normalizeBaseUrl } from '../lib/llm';
 import { APP_VERSION } from '../lib/version';
 import {
   LLM_PROTOCOL_LABEL,
+  MAX_MEMORY_CHARS,
   SCHEMA_VERSION,
   SINGLE_COMPONENT_KEY,
   type AIMemory,
@@ -2630,6 +2631,53 @@ export async function deleteAIMemory(id: ID): Promise<void> {
   if (!existing || existing.deletedAt) return;
   const t = now();
   await db.aiMemories.update(id, { deletedAt: t, updatedAt: t });
+}
+
+/**
+ * 把选中的多条记忆替换成一条合并后的记忆。
+ *
+ * 必须在同一个事务里完成：先软删旧条目、再插入新条目。中途失败（比如旧的
+ * 条目刚好已被删掉）就整体回滚，避免出现「旧的全没了、新的一条也没有」。
+ * 这是用户确认合并预览后唯一会动库的入口。
+ */
+export async function mergeAIMemories(input: {
+  ids: ID[];
+  content: string;
+  category: AIMemoryCategory;
+}): Promise<AIMemory> {
+  const content = input.content.replace(/\s+/g, ' ').trim();
+  if (content === '') throw new Error('记忆内容不能为空');
+  if (content.length > MAX_MEMORY_CHARS) {
+    throw new Error(`一条记忆最多 ${MAX_MEMORY_CHARS} 字`);
+  }
+  const ids = [...new Set(input.ids)];
+  if (ids.length < 2) throw new Error('至少选择两条记忆才能合并');
+
+  return db.transaction('rw', db.aiMemories, async () => {
+    const t = now();
+    const live: AIMemory[] = [];
+    for (const id of ids) {
+      const existing = await db.aiMemories.get(id);
+      if (existing && !existing.deletedAt) live.push(existing);
+    }
+    if (live.length < 2) throw new Error('选中的记忆已经发生变化，请刷新后重试');
+
+    for (const memory of live) {
+      await db.aiMemories.update(memory.id, { deletedAt: t, updatedAt: t });
+    }
+    const merged: AIMemory = {
+      id: newId(),
+      content,
+      category: input.category,
+      // 合并的来源不止一个会话，不再挂在某一个会话上
+      sourceThreadId: null,
+      createdAt: t,
+      updatedAt: t,
+      deletedAt: null,
+    };
+    await db.aiMemories.add(merged);
+    return merged;
+  });
 }
 
 // ─────────────────────────────────────────────────────────

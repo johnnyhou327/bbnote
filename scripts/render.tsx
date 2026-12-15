@@ -3415,6 +3415,78 @@ async function main() {
     speechStartError = null;
     await typeIntoTextarea('输入消息', '');
 
+    // —— 长文本：系统单段识别自己收尾时自动续听，文字累积不截断 ——
+    const startsBeforeLong = speechCalls.starts.length;
+    const stopsBeforeLong = speechCalls.stops;
+    await clickAria('语音输入');
+    const longStartOk = await waitFor(() => speechCalls.starts.length === startsBeforeLong + 1);
+    check('长文本：开始第一段识别', longStartOk);
+    await settle();
+    await act(async () => {
+      speechPartial?.(['第一段话。']);
+    });
+    await settle();
+    eq('长文本：第一段进入输入框', boxNow(), '第一段话。');
+    await act(async () => {
+      speechState?.('stopped');
+    });
+    const restartedOk = await waitFor(() => speechCalls.starts.length === startsBeforeLong + 2);
+    check('系统单段收尾后自动开始下一段', restartedOk);
+    await settle();
+    check(
+      '续听期间按钮仍是停止状态',
+      rootEl.querySelector('button[aria-label="停止语音输入"]') !== null,
+    );
+    eq('续听时已识别的文字保留着', boxNow(), '第一段话。');
+    await act(async () => {
+      speechPartial?.(['第二段话。']);
+    });
+    await settle();
+    eq('第二段接在第一段后面，不是覆盖', boxNow(), '第一段话。第二段话。');
+    await act(async () => {
+      speechState?.('stopped');
+    });
+    const restartedTwiceOk = await waitFor(
+      () => speechCalls.starts.length === startsBeforeLong + 3,
+    );
+    check('可以连续自动续听多段', restartedTwiceOk);
+    await settle();
+    await act(async () => {
+      speechPartial?.(['第三段话']);
+    });
+    await settle();
+    eq('第三段也累积进来', boxNow(), '第一段话。第二段话。第三段话');
+    await clickAria('停止语音输入');
+    eq('长文本结束时仍然只需要用户点一次停止', speechCalls.stops, stopsBeforeLong + 1);
+    await act(async () => {
+      speechPartial?.(['第三段话。']);
+    });
+    await settle();
+    eq('停止后的最终结果仍替换当前这一段', boxNow(), '第一段话。第二段话。第三段话。');
+    check('长文本停止后按钮变回麦克风', rootEl.querySelector('button[aria-label="语音输入"]') !== null);
+
+    // 自动续听如果一直收不到任何文字又反复被停，不能无限重启
+    await typeIntoTextarea('输入消息', '');
+    const startsBeforeEmpty = speechCalls.starts.length;
+    await clickAria('语音输入');
+    await waitFor(() => speechCalls.starts.length === startsBeforeEmpty + 1);
+    await settle();
+    await act(async () => {
+      speechState?.('stopped');
+    });
+    const emptyRestartOk = await waitFor(() => speechCalls.starts.length === startsBeforeEmpty + 2);
+    check('空段也会先尝试续听一次', emptyRestartOk);
+    await settle();
+    await act(async () => {
+      speechState?.('stopped');
+    });
+    await settle();
+    check(
+      '连续两段都没识别出文字就不再无限重启',
+      speechCalls.starts.length === startsBeforeEmpty + 2 &&
+        rootEl.querySelector('button[aria-label="语音输入"]') !== null,
+    );
+
     // ── 输入框高度跟着内容长（微信/飞书那样），超过上限改为框内滚动 ──
     const composer = rootEl.querySelector(
       'textarea[aria-label="输入消息"]',
@@ -3710,9 +3782,95 @@ async function main() {
     check('确认后才软删除', deleted);
     check('列表里没有了', !has('出差时只做自重训练和弹力带'));
 
+    // —— 合并：选多条 → 调模型 → 预览确认前不动库 ——
+    check('有两条以上时可以点合并', [...rootEl.querySelectorAll('button')].some((b) => (b.textContent ?? '').trim() === '合并'));
+    await clickExactButton('合并');
+    check('进入合并选择模式', headerTitle() === '合并记忆', `实际「${headerTitle()}」`);
+    check('合并按钮初始不可用', has('合并选中的 0 条'));
+    await clickRow('左膝做过前交叉韧带手术，深蹲不宜超过自重');
+    check('选中一条后计数变化', has('合并选中的 1 条'));
+    await clickRow('习惯早上六点训练');
+    check('选中两条后可以合并', has('合并选中的 2 条'));
+
+    const mergeCalls: any[] = [];
+    const encMerge = new TextEncoder();
+    stubFetch(async (url, init) => {
+      mergeCalls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(
+            encMerge.encode(
+              // 此时启用中的是前面验证过的 Anthropic 配置，帧格式按 Anthropic 来
+              `data: ${JSON.stringify({
+                type: 'content_block_delta',
+                index: 0,
+                delta: {
+                  type: 'text_delta',
+                  text: '{"content":"左膝做过手术，避免自重深蹲；习惯早上六点训练","category":"health"}',
+                },
+              })}\n\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+            ),
+          );
+          c.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    await clickExactButton('合并选中的 2 条');
+    const mergeDialogOk = await waitFor(() => dialogOpen() && has('确认合并'));
+    check('模型返回后先打开合并确认卡', mergeDialogOk, text().slice(-160));
+    eq('合并请求确实调用了模型', mergeCalls.length, 1);
+    const mergeSent = mergeCalls[0]?.body.messages as { role: string; content: string }[];
+    check(
+      '发送给模型的是选中的两条记忆',
+      mergeSent.some((m) => m.content.includes('左膝做过前交叉韧带手术')) &&
+        mergeSent.some((m) => m.content.includes('习惯早上六点训练')),
+    );
+    check(
+      '合并请求不包含模型配置和 API Key',
+      !JSON.stringify(mergeCalls[0]?.body).includes('sk-') &&
+        !JSON.stringify(mergeCalls[0]?.body).includes('apiKey'),
+    );
+    const mergePreviewBox = rootEl.querySelector(
+      'textarea[aria-label="合并后的记忆"]',
+    ) as HTMLTextAreaElement | null;
+    eq(
+      '确认卡里预填模型提炼出的记忆',
+      mergePreviewBox?.value,
+      '左膝做过手术，避免自重深蹲；习惯早上六点训练',
+    );
+    const beforeConfirm = await listAIMemories();
+    eq('确认之前库里仍然是原来两条', beforeConfirm.length, 2);
+    check(
+      '确认之前没有写入合并后的新记忆',
+      !beforeConfirm.some((m) => m.content.includes('避免自重深蹲')),
+    );
+    await typeIntoTextarea('合并后的记忆', '左膝做过手术，不宜自重深蹲；习惯早上六点训练');
+    await clickExactButton('确认合并');
+    const mergedOk = await waitForAsync(async () => {
+      const now = await listAIMemories();
+      return now.length === 1 && now[0]?.content === '左膝做过手术，不宜自重深蹲；习惯早上六点训练';
+    });
+    check('点确认后两条旧记忆合并为一条', mergedOk);
+    const mergedList = await listAIMemories();
+    eq('合并后的分类沿用预览选择', mergedList[0]?.category, 'health');
+    eq('旧条目是软删除保留的', (await db.aiMemories.get(beforeConfirm[0]!.id))?.deletedAt != null, true);
+    check('列表里显示合并后的记忆', has('左膝做过手术，不宜自重深蹲；习惯早上六点训练'));
+    eq(
+      '列表里只剩合并后的这一条',
+      rootEl.querySelectorAll('.card--flush .row').length,
+      1,
+    );
+    check('列表里不再显示旧条目', !has('左膝做过前交叉韧带手术，深蹲不宜超过自重'));
+    check('合并完成后退出了选择模式', headerTitle() === '长期记忆', `实际「${headerTitle()}」`);
+    restoreFetch();
+
     await clickAria('返回');
     check('回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
-    check('列表里出现长期记忆入口', has('助手记住的 2 条事实'));
+    check('列表里出现长期记忆入口', has('助手记住的 1 条事实'));
   });
 
   console.log('\n▸ 会话压缩');

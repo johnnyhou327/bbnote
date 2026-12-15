@@ -139,3 +139,77 @@ export async function extractMemories(
   const known = new Set(existing.map((m) => m.content.trim().toLowerCase()));
   return parseMemoryCandidates(text).filter((c) => !known.has(c.content.toLowerCase()));
 }
+
+/**
+ * 把几条分散的用户记忆合并成一条精炼记忆。
+ *
+ * 和自动提炼一样只调一次无工具的纯文本请求；调用方拿到结果后先给用户
+ * 预览确认，确认之前旧记忆一条都不会动。
+ */
+const MERGE_SYSTEM = [
+  '你是 bbnote 的记忆整理器。把用户选中的若干条长期记忆合并成一条更精炼的记忆。',
+  '',
+  '要求：保留每条里所有不同的事实与限制，去掉重复；相互矛盾时保留更具体、更近期的说法，或综合成不矛盾的表述；不要添加原文没有的信息，不要推测；主语是用户。',
+  `合并后只有一句话，最多 ${MAX_MEMORY_CHARS} 字。`,
+  `category 只能是 ${AI_MEMORY_CATEGORIES.join(' / ')} 之一，选最贴合的一条。`,
+  '只输出 JSON 对象，不要代码块、不要解释。格式：{"content":"…","category":"health"}',
+].join('\n');
+
+/** 把选中的记忆按编号列给模型看 */
+export function formatMergeInput(memories: AIMemory[]): string {
+  const lines = ['【要合并的记忆】'];
+  for (let i = 0; i < memories.length; i += 1) {
+    const memory = memories[i];
+    if (memory) lines.push(`${i + 1}. ${memory.content}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 解析合并结果。模型同样可能先写一句客套话或包代码块，所以取第一个 `{`
+ * 到最后一个 `}`。内容为空、超长或不是对象一律判为失败，让用户重试，
+ * 不把半截结果塞进库。
+ */
+export function parseMergedMemory(raw: string): MemoryCandidate | null {
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+
+  const record = parsed as Record<string, unknown>;
+  const content =
+    typeof record.content === 'string' ? record.content.replace(/\s+/g, ' ').trim() : '';
+  if (content === '' || content.length > MAX_MEMORY_CHARS) return null;
+
+  const rawCategory = typeof record.category === 'string' ? record.category : '';
+  const category = (AI_MEMORY_CATEGORIES as readonly string[]).includes(rawCategory)
+    ? (rawCategory as AIMemoryCategory)
+    : 'other';
+  return { content, category };
+}
+
+/** 真发一次合并请求。失败/解析不出来返回 null，由界面提示重试 */
+export async function mergeMemories(
+  cfg: LLMConfig,
+  memories: AIMemory[],
+  signal: AbortSignal,
+): Promise<MemoryCandidate | null> {
+  let text = '';
+  for await (const event of streamRequest(
+    cfg,
+    MERGE_SYSTEM,
+    [{ role: 'user', content: formatMergeInput(memories) }],
+    undefined,
+    signal,
+  )) {
+    if (event.type === 'text') text += event.text;
+  }
+  return parseMergedMemory(text);
+}

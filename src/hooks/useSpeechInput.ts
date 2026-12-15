@@ -5,6 +5,10 @@
  * 这个 hook 不碰路由器、不碰聊天，只回答三件事：现在能不能点、是不是正在听、
  * 上一次为什么失败。把「识别文本怎么和已有草稿拼接」交给 lib/speech 的纯函数，
  * 这样 jsdom 里也能把整条交互跑一遍。
+ *
+ * 长文本：系统的语音识别任务有单段时长上限，安静一会儿也可能自己给出最终
+ * 结果并结束。用户没有点停止时，这里把已经识别出的文字并进前缀，自动续听
+ * 下一段 —— 输入框里的全文不断累积，直到用户主动点停止。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listExercises } from '../db/repo';
@@ -18,13 +22,23 @@ import {
   type SpeechBackend,
 } from '../lib/speech';
 
+type SpeechStartOptions = Parameters<SpeechBackend['start']>[0];
+
 interface Session {
   backend: SpeechBackend;
-  /** 开始录音那一刻输入框里的文字。每次 partial 都替换掉上一次的识别结果 */
+  /** 当前这一小段识别开始之前已经确定的文字（含之前自动续听过的段落） */
   base: string;
+  /** 每次（包括自动续听）调用 backend.start 都用同一份参数 */
+  options: SpeechStartOptions;
   /** 用户已经按了停止。等系统吐出最终结果（通常带标点）再清理 */
   stopping: boolean;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
+  /** 当前这一段识别任务到目前为止的全文，用来在系统自动收尾时并入 base */
+  lastSpoken: string;
+  /** 正在自动续听下一段，避免重复触发 start */
+  restarting: boolean;
+  /** 上一次自动续听后还没识别出任何新文字；再被系统停一次就收手，避免死循环 */
+  restartWithoutSpeech: boolean;
 }
 
 export interface SpeechInput {
@@ -66,6 +80,54 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
     void session.backend.removeListeners().catch(() => {});
   }, []);
 
+  /**
+   * 系统在用户没点停止时自己收尾了（一小段达到时长上限、或判断这句话说完了）。
+   * 把这一段已经识别出的文字定下来，再无缝起下一段，直到用户点停止。
+   */
+  const restartSession = useCallback(
+    (session: Session) => {
+      if (sessionRef.current !== session || session.stopping || session.restarting) return;
+
+      // 上一次自动续听后一个字都没收到，又被系统停了：不再无限重试，保留已有文字收尾
+      if (session.restartWithoutSpeech) {
+        finishSession(session);
+        return;
+      }
+
+      if (session.lastSpoken.trim() !== '') {
+        const committed = composeSpeechText(session.base, session.lastSpoken);
+        session.base = committed;
+        session.lastSpoken = '';
+        onTextRef.current(committed);
+      }
+
+      session.restarting = true;
+      session.restartWithoutSpeech = true;
+      void session.backend.start(session.options).then(
+        () => {
+          if (sessionRef.current !== session) {
+            if (session.stopping) void session.backend.stop().catch(() => {});
+            return;
+          }
+          session.restarting = false;
+          if (session.stopping) {
+            // 用户刚好在续听启动途中点了停止，补一脚停止，避免麦克风留在开启状态
+            void session.backend.stop().catch(() => {});
+            return;
+          }
+          setListening(true);
+        },
+        (err) => {
+          if (sessionRef.current !== session) return;
+          session.restarting = false;
+          finishSession(session);
+          if (!session.stopping) setError(speechErrorMessage(err));
+        },
+      );
+    },
+    [finishSession],
+  );
+
   const stop = useCallback(() => {
     const session = sessionRef.current;
     if (session === null || session.stopping) return;
@@ -77,101 +139,122 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
     session.cleanupTimer = setTimeout(() => finishSession(session), 1200);
   }, [finishSession]);
 
-  const start = useCallback(async (baseText: string) => {
-    // 上一次刚点停止、还在等最终结果时，又点了一次麦克风：
-    // 直接结束旧的，开始新的，不让用户等那 1.2 秒
-    const previous = sessionRef.current;
-    if (previous !== null && previous.stopping) finishSession(previous);
-    if (startingRef.current || sessionRef.current !== null) return;
-    startingRef.current = true;
-    setBusy(true);
-    setError(null);
+  const start = useCallback(
+    async (baseText: string) => {
+      // 上一次刚点停止、还在等最终结果时，又点了一次麦克风：
+      // 直接结束旧的，开始新的，不让用户等那 1.2 秒
+      const previous = sessionRef.current;
+      if (previous !== null && previous.stopping) finishSession(previous);
+      if (startingRef.current || sessionRef.current !== null) return;
+      startingRef.current = true;
+      setBusy(true);
+      setError(null);
 
-    try {
-      const backend = await getSpeechBackend();
-      if (backend === null) {
-        setError('这个环境没有语音识别，改用键盘输入吧。');
-        return;
-      }
-
-      const availability = await backend.available().catch(() => ({ available: false }));
-      if (!availability.available) {
-        setError('这台设备暂时用不了语音识别，改用键盘输入吧。');
-        return;
-      }
-
-      // 权限：系统可能已经给过，也可能这次才弹窗。只有 granted 才继续 ——
-      // 在 denied 的情况下硬调 start() 只会拿到一句英文报错
-      let permission = (await backend.checkPermissions()).speechRecognition;
-      if (permission === 'prompt' || permission === 'prompt-with-rationale') {
-        permission = (await backend.requestPermissions()).speechRecognition;
-      }
-      if (permission !== 'granted') {
-        setError('没有语音识别或麦克风的权限。去「设置 › 隐私与安全性」里打开后重试。');
-        return;
-      }
-
-      // 动作库里已有的名字（含用户自建动作）也当上下文词表：提到「罗马尼亚硬拉」
-      // 时系统不用猜这是哪几个字。查库失败不影响语音本身。
-      const exerciseNames = await listExercises(true)
-        .then((list) =>
-          list.flatMap((e) => [e.name, e.nameEn ?? '']).filter(Boolean),
-        )
-        .catch(() => []);
-
-      const session: Session = {
-        backend,
-        base: baseText,
-        stopping: false,
-        cleanupTimer: null,
-      };
-
-      backend.onPartial((matches) => {
-        if (sessionRef.current !== session) return;
-        const spoken = matches[0] ?? '';
-        if (spoken.trim() === '') return;
-        // partialResults 给的是「这句话到目前为止」的全文，直接替换
-        onTextRef.current(composeSpeechText(session.base, spoken));
-      });
-
-      backend.onState((status) => {
-        if (sessionRef.current !== session) return;
-        if (status === 'stopped') {
-          // 用户主动停止时会先收到这条，但最终结果可能还在路上 ——
-          // 交给 stop() 里的计时器收尾，别在这里把监听拆掉
-          if (session.stopping) return;
-          // 系统自己结束了（说完了 / 超时 / 出错）。保持识别出来的文字，
-          // 麦克风按钮回到可按状态，用户想补一句再点一次即可
-          finishSession(session);
+      let created: Session | null = null;
+      try {
+        const backend = await getSpeechBackend();
+        if (backend === null) {
+          setError('这个环境没有语音识别，改用键盘输入吧。');
+          return;
         }
-      });
 
-      sessionRef.current = session;
-      await backend.start({
-        language: SPEECH_LANGUAGE,
-        maxResults: 1,
-        partialResults: true,
-        addsPunctuation: true,
-        contextualStrings: buildSpeechContext(exerciseNames),
-      });
-      // 启动途中用户可能已经又点了一下（stop 把 session 清掉了）
-      if (sessionRef.current !== session) return;
-      setListening(true);
-    } catch (err) {
-      const session = sessionRef.current;
-      sessionRef.current = null;
-      setListening(false);
-      setError(speechErrorMessage(err));
-      if (session !== null) {
-        if (session.cleanupTimer !== null) clearTimeout(session.cleanupTimer);
-        void session.backend.stop().catch(() => {});
-        void session.backend.removeListeners().catch(() => {});
+        const availability = await backend.available().catch(() => ({ available: false }));
+        if (!availability.available) {
+          setError('这台设备暂时用不了语音识别，改用键盘输入吧。');
+          return;
+        }
+
+        // 权限：系统可能已经给过，也可能这次才弹窗。只有 granted 才继续 ——
+        // 在 denied 的情况下硬调 start() 只会拿到一句英文报错
+        let permission = (await backend.checkPermissions()).speechRecognition;
+        if (permission === 'prompt' || permission === 'prompt-with-rationale') {
+          permission = (await backend.requestPermissions()).speechRecognition;
+        }
+        if (permission !== 'granted') {
+          setError('没有语音识别或麦克风的权限。去「设置 › 隐私与安全性」里打开后重试。');
+          return;
+        }
+
+        // 动作库里已有的名字（含用户自建动作）也当上下文词表：提到「罗马尼亚硬拉」
+        // 时系统不用猜这是哪几个字。查库失败不影响语音本身。
+        const exerciseNames = await listExercises(true)
+          .then((list) =>
+            list.flatMap((e) => [e.name, e.nameEn ?? '']).filter(Boolean),
+          )
+          .catch(() => []);
+
+        const options: SpeechStartOptions = {
+          language: SPEECH_LANGUAGE,
+          maxResults: 1,
+          partialResults: true,
+          addsPunctuation: true,
+          contextualStrings: buildSpeechContext(exerciseNames),
+        };
+        const session: Session = {
+          backend,
+          base: baseText,
+          options,
+          stopping: false,
+          cleanupTimer: null,
+          lastSpoken: '',
+          restarting: false,
+          restartWithoutSpeech: false,
+        };
+        created = session;
+
+        backend.onPartial((matches) => {
+          if (sessionRef.current !== session) return;
+          const spoken = matches[0] ?? '';
+          if (spoken.trim() === '') return;
+          session.lastSpoken = spoken;
+          session.restartWithoutSpeech = false;
+          // partialResults 给的是「这一小段到目前为止」的全文，直接替换；
+          // 之前的小段已经并进 session.base
+          onTextRef.current(composeSpeechText(session.base, spoken));
+        });
+
+        backend.onState((status) => {
+          if (sessionRef.current !== session) return;
+          if (status === 'stopped') {
+            // 用户主动停止时会先收到这条，但最终结果可能还在路上 ——
+            // 交给 stop() 里的计时器收尾，别在这里把监听拆掉
+            if (session.stopping) return;
+            // 系统自己结束了（单段超时 / 停顿 / 出错）。用户还停在语音输入状态，
+            // 自动接上下一段，别让长文本在这里被截断
+            restartSession(session);
+          }
+        });
+
+        sessionRef.current = session;
+        await backend.start(options);
+        // 启动途中用户可能已经又点了一下（stop 把 session 清掉了或标成 stopping）
+        if (sessionRef.current !== session) {
+          if (session.stopping) void backend.stop().catch(() => {});
+          return;
+        }
+        if (session.stopping) {
+          // 停止调用可能早于这次 start 真正开始收音，补一脚停止
+          void backend.stop().catch(() => {});
+          return;
+        }
+        setListening(true);
+      } catch (err) {
+        const session = sessionRef.current ?? created;
+        if (sessionRef.current === session) sessionRef.current = null;
+        setListening(false);
+        setError(speechErrorMessage(err));
+        if (session !== null) {
+          if (session.cleanupTimer !== null) clearTimeout(session.cleanupTimer);
+          void session.backend.stop().catch(() => {});
+          void session.backend.removeListeners().catch(() => {});
+        }
+      } finally {
+        startingRef.current = false;
+        setBusy(false);
       }
-    } finally {
-      startingRef.current = false;
-      setBusy(false);
-    }
-  }, []);
+    },
+    [finishSession, restartSession],
+  );
 
   const toggle = useCallback(
     (baseText: string) => {

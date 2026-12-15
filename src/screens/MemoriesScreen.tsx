@@ -9,12 +9,15 @@
  * 写入路径只有两条：这里的手动添加，和候选区的勾选确认。AI 的 save_memory
  * 工具走确认卡，最终也落到同一张表。
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ConfirmSheet, Empty, Header, Sheet } from '../components/ui';
 import {
   createAIMemory,
   deleteAIMemory,
+  getActiveProvider,
+  mergeAIMemories,
   updateAIMemory,
+  updateSettings,
 } from '../db/repo';
 import {
   AI_MEMORY_CATEGORIES,
@@ -22,10 +25,13 @@ import {
   MAX_MEMORY_CHARS,
   type AIMemory,
   type AIMemoryCategory,
+  type AIProvider,
   type ID,
 } from '../db/types';
-import { useAIMemories } from '../hooks/useData';
+import { useAIMemories, useSettings } from '../hooks/useData';
+import { cfgOf } from '../lib/llm';
 import { removePendingMemories, usePendingMemories } from '../lib/memoryCandidates';
+import { mergeMemories } from '../lib/memoryExtract';
 import { useNav } from '../nav';
 
 interface Editor {
@@ -35,12 +41,19 @@ interface Editor {
   category: AIMemoryCategory;
 }
 
+interface MergePreview {
+  content: string;
+  category: AIMemoryCategory;
+  sourceIds: ID[];
+}
+
 const CATEGORY_OPTIONS: AIMemoryCategory[] = [...AI_MEMORY_CATEGORIES];
 
 export function MemoriesScreen() {
   const nav = useNav();
   const memories = useAIMemories();
   const pending = usePendingMemories();
+  const settings = useSettings();
 
   const [editor, setEditor] = useState<Editor | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<AIMemory | null>(null);
@@ -48,7 +61,32 @@ export function MemoriesScreen() {
   const [writing, setWriting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // 合并：先选条目，再让模型提炼，最后在预览里确认才落库
+  const [mergeMode, setMergeMode] = useState(false);
+  const [mergeSelected, setMergeSelected] = useState<Set<ID>>(new Set());
+  const [mergeBusy, setMergeBusy] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const [mergePreview, setMergePreview] = useState<MergePreview | null>(null);
+  const [mergeSaving, setMergeSaving] = useState(false);
+  const [consentLabel, setConsentLabel] = useState<string | null>(null);
+  const consentPendingRef = useRef<{ sources: AIMemory[]; provider: AIProvider } | null>(null);
+  const mergeAbortRef = useRef<AbortController | null>(null);
+  const mergeRunRef = useRef(0);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      mergeRunRef.current += 1;
+      mergeAbortRef.current?.abort();
+      mergeAbortRef.current = null;
+    };
+  }, []);
+
+  const list = memories ?? [];
   const selected = pending.filter((p) => !ignored.has(p.content));
+  const mergeSourceIds = list.filter((m) => mergeSelected.has(m.id)).map((m) => m.id);
 
   const toggle = (content: string) => {
     setIgnored((prev) => {
@@ -115,24 +153,155 @@ export function MemoriesScreen() {
     })();
   };
 
-  const list = memories ?? [];
+  const enterMerge = () => {
+    setError(null);
+    setMergeError(null);
+    setMergeSelected(new Set());
+    setMergeMode(true);
+  };
+
+  const cancelMerge = () => {
+    mergeRunRef.current += 1;
+    mergeAbortRef.current?.abort();
+    mergeAbortRef.current = null;
+    consentPendingRef.current = null;
+    setConsentLabel(null);
+    setMergeBusy(false);
+    setMergeError(null);
+    setMergePreview(null);
+    setMergeMode(false);
+    setMergeSelected(new Set());
+  };
+
+  const toggleMergeSelection = (id: ID) => {
+    setMergeSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const runMerge = async (sources: AIMemory[], provider: AIProvider) => {
+    const requestId = ++mergeRunRef.current;
+    setMergeBusy(true);
+    setMergeError(null);
+    const ctrl = new AbortController();
+    mergeAbortRef.current = ctrl;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, 60_000);
+    try {
+      const result = await mergeMemories(cfgOf(provider), sources, ctrl.signal);
+      if (!aliveRef.current || mergeRunRef.current !== requestId) return;
+      if (result === null) {
+        setMergeError('模型没有返回能用的合并结果，再试一次。');
+        return;
+      }
+      setMergePreview({
+        content: result.content,
+        category: result.category,
+        sourceIds: sources.map((m) => m.id),
+      });
+    } catch (err) {
+      if (!aliveRef.current || mergeRunRef.current !== requestId) return;
+      if (timedOut) {
+        setMergeError('合并请求超时了，再试一次。');
+      } else {
+        setMergeError(
+          err instanceof Error && err.message ? err.message : '合并失败了，再试一次。',
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+      if (mergeAbortRef.current === ctrl) mergeAbortRef.current = null;
+      if (aliveRef.current && mergeRunRef.current === requestId) setMergeBusy(false);
+    }
+  };
+
+  const requestMerge = () => {
+    const sources = list.filter((m) => mergeSelected.has(m.id));
+    if (sources.length < 2 || mergeBusy) return;
+    setMergeError(null);
+    void (async () => {
+      const provider = await getActiveProvider();
+      if (!aliveRef.current) return;
+      if (!provider) {
+        setMergeError('还没有可用的模型配置，先去设置里加一份。');
+        return;
+      }
+      // 第一次联网前先征得同意；确认之前连模型请求都不会发
+      if (settings?.aiConsentedAt == null) {
+        consentPendingRef.current = { sources, provider };
+        setConsentLabel(provider.label);
+        return;
+      }
+      await runMerge(sources, provider);
+    })();
+  };
+
+  const confirmMerge = () => {
+    if (mergePreview === null || mergeSaving) return;
+    const content = mergePreview.content.replace(/\s+/g, ' ').trim();
+    if (content === '' || content.length > MAX_MEMORY_CHARS) return;
+    setMergeSaving(true);
+    setMergeError(null);
+    const requestId = mergeRunRef.current;
+    void (async () => {
+      try {
+        await mergeAIMemories({
+          ids: mergePreview.sourceIds,
+          content,
+          category: mergePreview.category,
+        });
+        if (!aliveRef.current || mergeRunRef.current !== requestId) return;
+        setMergePreview(null);
+        setMergeMode(false);
+        setMergeSelected(new Set());
+        setMergeError(null);
+      } catch (err) {
+        if (!aliveRef.current || mergeRunRef.current !== requestId) return;
+        setMergeError(
+          err instanceof Error && err.message ? err.message : '合并失败了，再试一次。',
+        );
+      } finally {
+        if (aliveRef.current) setMergeSaving(false);
+      }
+    })();
+  };
+
   const nothing = list.length === 0 && pending.length === 0;
 
   return (
     <>
       <Header
-        title="长期记忆"
-        sub="确认过的事实，每次对话都会带上"
-        onBack={nav.back}
+        title={mergeMode ? '合并记忆' : '长期记忆'}
+        sub={mergeMode ? '选择要合并的条目，由助手提炼成一条' : '确认过的事实，每次对话都会带上'}
+        onBack={mergeMode ? cancelMerge : nav.back}
         actions={
-          <button className="btn btn--primary" style={{ minHeight: 36 }} onClick={openAdd}>
-            添加
-          </button>
+          mergeMode ? (
+            <button className="btn" style={{ minHeight: 36 }} onClick={cancelMerge}>
+              取消
+            </button>
+          ) : (
+            <div style={{ display: 'flex', gap: 6 }}>
+              {list.length >= 2 && (
+                <button className="btn" style={{ minHeight: 36 }} onClick={enterMerge}>
+                  合并
+                </button>
+              )}
+              <button className="btn btn--primary" style={{ minHeight: 36 }} onClick={openAdd}>
+                添加
+              </button>
+            </div>
+          )
         }
       />
 
       <div className="screen">
-        {pending.length > 0 && (
+        {!mergeMode && pending.length > 0 && (
           <div className="card" style={{ padding: 0, overflow: 'hidden', marginBottom: 14 }}>
             <div style={{ padding: '14px 16px 10px' }}>
               <div className="row__title">刚刚的对话里提炼出 {pending.length} 条</div>
@@ -189,6 +358,31 @@ export function MemoriesScreen() {
           </div>
         )}
 
+        {mergeMode && (
+          <div className="card" style={{ padding: 14, marginBottom: 14 }}>
+            <div className="row__title">选择要合并的记忆</div>
+            <div className="row__sub" style={{ marginTop: 4, lineHeight: 1.6 }}>
+              已选 {mergeSourceIds.length} 条，至少 2 条。助手会提炼成一条更精炼的记忆，
+              确认前不会改动现有记忆。
+            </div>
+            {mergeError !== null && (
+              <div style={{ marginTop: 8, fontSize: 13, color: 'var(--red)' }}>{mergeError}</div>
+            )}
+            <div className="btn-row" style={{ marginTop: 12 }}>
+              <button className="btn" onClick={cancelMerge}>
+                取消
+              </button>
+              <button
+                className="btn btn--primary btn--block"
+                disabled={mergeSourceIds.length < 2 || mergeBusy}
+                onClick={requestMerge}
+              >
+                {mergeBusy ? '提炼中…' : `合并选中的 ${mergeSourceIds.length} 条`}
+              </button>
+            </div>
+          </div>
+        )}
+
         {memories === undefined ? null : nothing ? (
           <Empty
             icon="notebook"
@@ -197,24 +391,43 @@ export function MemoriesScreen() {
           />
         ) : list.length > 0 ? (
           <div className="card card--flush">
-            {list.map((memory) => (
-              <button
-                className="row row--tap"
-                key={memory.id}
-                style={{ width: '100%', textAlign: 'left' }}
-                onClick={() => openEdit(memory)}
-              >
-                <div className="row__main">
-                  <div className="row__title">{memory.content}</div>
-                  <div className="row__sub">{AI_MEMORY_CATEGORY_LABEL[memory.category]}</div>
-                </div>
-                <span className="row__chevron">›</span>
-              </button>
-            ))}
+            {list.map((memory) => {
+              const checked = mergeSelected.has(memory.id);
+              return (
+                <button
+                  className="row row--tap"
+                  key={memory.id}
+                  style={{ width: '100%', textAlign: 'left' }}
+                  {...(mergeMode ? { 'aria-pressed': checked } : {})}
+                  onClick={() => {
+                    if (mergeMode) toggleMergeSelection(memory.id);
+                    else openEdit(memory);
+                  }}
+                >
+                  <div className="row__main">
+                    <div className="row__title">{memory.content}</div>
+                    <div className="row__sub">{AI_MEMORY_CATEGORY_LABEL[memory.category]}</div>
+                  </div>
+                  {mergeMode ? (
+                    <span
+                      style={{
+                        flexShrink: 0,
+                        fontSize: 18,
+                        color: checked ? 'var(--accent)' : 'var(--text-faint)',
+                      }}
+                    >
+                      {checked ? '✓' : '○'}
+                    </span>
+                  ) : (
+                    <span className="row__chevron">›</span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         ) : null}
 
-        {list.length > 0 && (
+        {list.length > 0 && !mergeMode && (
           <div
             style={{
               marginTop: 12,
@@ -224,9 +437,128 @@ export function MemoriesScreen() {
             }}
           >
             记忆只在这台设备上，也会跟着备份走。助手没有删除能力 —— 要删哪条，点进去自己删。
+            多条内容分散时，点右上角「合并」可让助手提炼成一条。
           </div>
         )}
       </div>
+
+      {mergePreview !== null && (
+        <Sheet
+          title="确认合并"
+          onClose={() => {
+            if (mergeSaving) return;
+            setMergePreview(null);
+            setMergeError(null);
+          }}
+          footer={
+            <div className="btn-row">
+              <button
+                className="btn btn--block"
+                disabled={mergeSaving}
+                onClick={() => {
+                  setMergePreview(null);
+                  setMergeError(null);
+                }}
+              >
+                取消
+              </button>
+              <button
+                className="btn btn--primary btn--block"
+                disabled={
+                  mergeSaving ||
+                  mergePreview.content.trim() === '' ||
+                  mergePreview.content.length > MAX_MEMORY_CHARS
+                }
+                onClick={confirmMerge}
+              >
+                {mergeSaving ? '合并中…' : '确认合并'}
+              </button>
+            </div>
+          }
+        >
+          <div style={{ fontSize: 13.5, color: 'var(--text-dim)', lineHeight: 1.6 }}>
+            确认后会把这 {mergePreview.sourceIds.length} 条旧记忆替换为下面这一条；现在还没有改动任何记忆。
+          </div>
+          <textarea
+            className="input"
+            aria-label="合并后的记忆"
+            rows={4}
+            style={{ marginTop: 10, minHeight: 104, lineHeight: 1.6 }}
+            value={mergePreview.content}
+            onChange={(e) => setMergePreview({ ...mergePreview, content: e.target.value })}
+          />
+          <div
+            style={{
+              marginTop: 6,
+              fontSize: 12.5,
+              color:
+                mergePreview.content.length > MAX_MEMORY_CHARS
+                  ? 'var(--red)'
+                  : 'var(--text-faint)',
+            }}
+          >
+            {mergePreview.content.length} / {MAX_MEMORY_CHARS} 字
+          </div>
+          <div style={{ marginTop: 14 }}>
+            <div style={{ fontSize: 13.5, color: 'var(--text-faint)', marginBottom: 8 }}>
+              类别
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {CATEGORY_OPTIONS.map((category) => (
+                <button
+                  key={category}
+                  className="btn"
+                  aria-pressed={mergePreview.category === category}
+                  style={{
+                    minHeight: 40,
+                    fontSize: 14.5,
+                    padding: '0 12px',
+                    background:
+                      mergePreview.category === category ? 'var(--accent)' : 'var(--surface-2)',
+                    borderColor:
+                      mergePreview.category === category ? 'var(--accent)' : 'var(--border)',
+                  }}
+                  onClick={() => setMergePreview({ ...mergePreview, category })}
+                >
+                  {AI_MEMORY_CATEGORY_LABEL[category]}
+                </button>
+              ))}
+            </div>
+          </div>
+          {mergeError !== null && (
+            <div style={{ marginTop: 10, fontSize: 13, color: 'var(--red)' }}>{mergeError}</div>
+          )}
+        </Sheet>
+      )}
+
+      {consentLabel !== null && (
+        <ConfirmSheet
+          title="这是本应用第一次联网"
+          message={`合并记忆需要把选中的内容发送到「${consentLabel}」进行提炼；不会发送模型配置或 API Key。确认前不会改动现有记忆。`}
+          confirmLabel="同意并合并"
+          onConfirm={() => {
+            const pendingConsent = consentPendingRef.current;
+            consentPendingRef.current = null;
+            setConsentLabel(null);
+            if (pendingConsent === null) return;
+            void updateSettings({ aiConsentedAt: Date.now() })
+              .then(() => {
+                if (!aliveRef.current) return;
+                void runMerge(pendingConsent.sources, pendingConsent.provider);
+              })
+              .catch((err) => {
+                if (!aliveRef.current) return;
+                setMergeError(
+                  err instanceof Error && err.message ? err.message : '记录同意时间失败，再试一次。',
+                );
+              });
+          }}
+          onClose={() => {
+            consentPendingRef.current = null;
+            setConsentLabel(null);
+          }}
+        />
+      )}
 
       {editor !== null && (
         <Sheet
