@@ -613,14 +613,20 @@ export function buildTurns(messages: AIMessage[], nowMs: number = Date.now()): C
       (newerDay === null ? day !== today : day !== newerDay) ? `【${day}】` : '';
     const text = mark === '' ? m.content : m.content === '' ? mark : `${mark} ${m.content}`;
 
+    // 思考模式模型：助手历史要带上当时存下的 reasoning_content，
+    // 带 tools 的请求才不会被服务端以「必须传回 reasoning_content」拒绝
+    const reasoning =
+      m.role === 'assistant' && m.reasoningContent
+        ? { reasoningContent: m.reasoningContent }
+        : {};
     if (usedImages.length > 0) {
       images += usedImages.length;
       const parts: ChatContentPart[] = [];
       if (text !== '') parts.push({ type: 'text', text });
       for (const img of usedImages) parts.push({ type: 'image', dataUrl: img.dataUrl });
-      picked.push({ role: m.role, content: parts });
+      picked.push({ role: m.role, content: parts, ...reasoning });
     } else {
-      picked.push({ role: m.role, content: text });
+      picked.push({ role: m.role, content: text, ...reasoning });
     }
     newerDay = day;
     chars += weight;

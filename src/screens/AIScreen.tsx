@@ -2,11 +2,15 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ConfirmSheet, Empty, Header, Sheet } from '../components/ui';
 import { AppIcon } from '../components/icons';
 import {
+  AI_THREAD_TRASH_RETENTION_MS,
   createAIThread,
   deleteAIThread,
   getAIContextSnapshot,
   listAIMemories,
   listAIMessages,
+  purgeAIThread,
+  purgeExpiredAIThreads,
+  restoreAIThread,
   updateAIThread,
   updateSettings,
 } from '../db/repo';
@@ -30,6 +34,7 @@ import {
   useAIProviders,
   useAIThread,
   useAIThreads,
+  useDeletedAIThreads,
   useSettings,
 } from '../hooks/useData';
 import { useSpeechInput } from '../hooks/useSpeechInput';
@@ -266,6 +271,303 @@ function AIConfirmCard({
 // 会话列表（标签根）
 // ─────────────────────────────────────────────────────────
 
+/** 左滑露出的「删除」按钮宽度，和 CSS 里的 .thread-swipe__action 保持一致 */
+const SWIPE_ACTION_WIDTH = 76;
+/** 滑过按钮一半就吸附到打开状态 */
+const SWIPE_OPEN_THRESHOLD = SWIPE_ACTION_WIDTH / 2;
+/** 删除会话后的提示停留时间 */
+const TRASH_TOAST_MS = 2400;
+
+interface SwipeGesture {
+  startX: number;
+  startY: number;
+  startOffset: number;
+  axis: 'x' | 'y' | null;
+  moved: boolean;
+  touchId?: number;
+}
+
+/**
+ * 会话卡左滑露出删除按钮，和微信会话列表同样的操作方式。
+ *
+ * 触摸用 touch 事件、鼠标用 pointer 事件：iOS 真机上是触摸，桌面/测试用鼠标。
+ * 两者只各管一种 pointerType，避免同一次触摸被处理两遍。竖直方向的小幅移动
+ * 交给页面滚动（CSS 的 touch-action: pan-y 也保证浏览器不把横滑当成滚动）。
+ */
+function SwipeableThreadCard({
+  thread,
+  open,
+  onOpen,
+  onClose,
+  onOpenThread,
+  onRename,
+  onDelete,
+}: {
+  thread: AIThread;
+  open: boolean;
+  onOpen: () => void;
+  onClose: () => void;
+  onOpenThread: () => void;
+  onRename: () => void;
+  onDelete: () => void;
+}) {
+  const [dragOffset, setDragOffset] = useState<number | null>(null);
+  const gesture = useRef<SwipeGesture | null>(null);
+  const offsetRef = useRef<number | null>(null);
+  const suppressClick = useRef(false);
+
+  const setOffset = (value: number | null) => {
+    offsetRef.current = value;
+    setDragOffset(value);
+  };
+
+  const begin = (x: number, y: number, touchId?: number) => {
+    gesture.current = {
+      startX: x,
+      startY: y,
+      startOffset: open ? -SWIPE_ACTION_WIDTH : 0,
+      axis: null,
+      moved: false,
+      ...(touchId !== undefined ? { touchId } : {}),
+    };
+    suppressClick.current = false;
+  };
+
+  const move = (x: number, y: number) => {
+    const g = gesture.current;
+    if (!g) return;
+    const dx = x - g.startX;
+    const dy = y - g.startY;
+    if (g.axis === null) {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      if (Math.abs(dx) <= Math.abs(dy)) {
+        // 竖直手势：让页面正常滚动，这次不再当横滑处理
+        g.axis = 'y';
+        gesture.current = null;
+        setOffset(null);
+        return;
+      }
+      g.axis = 'x';
+      g.moved = true;
+    }
+    if (g.axis !== 'x') return;
+    const next = Math.max(-SWIPE_ACTION_WIDTH, Math.min(0, g.startOffset + dx));
+    setOffset(next);
+  };
+
+  const end = () => {
+    const g = gesture.current;
+    gesture.current = null;
+    if (!g) return;
+    if (g.axis === 'x' && g.moved) {
+      const finalOffset = offsetRef.current ?? (open ? -SWIPE_ACTION_WIDTH : 0);
+      suppressClick.current = true;
+      window.setTimeout(() => {
+        suppressClick.current = false;
+      }, 80);
+      setOffset(null);
+      if (finalOffset <= -SWIPE_OPEN_THRESHOLD) onOpen();
+      else onClose();
+      return;
+    }
+    setOffset(null);
+  };
+
+  const touchById = (list: {
+    length: number;
+    [index: number]: { identifier: number; clientX: number; clientY: number } | undefined;
+  }): { identifier: number; clientX: number; clientY: number } | null => {
+    const id = gesture.current?.touchId;
+    if (id === undefined) return null;
+    for (let i = 0; i < list.length; i += 1) {
+      const t = list[i];
+      if (t && t.identifier === id) return t;
+    }
+    return null;
+  };
+
+  const offset = dragOffset ?? (open ? -SWIPE_ACTION_WIDTH : 0);
+
+  return (
+    <div className="thread-swipe">
+      <button
+        className="thread-swipe__action"
+        aria-label={`删除 ${thread.title}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onDelete();
+        }}
+      >
+        删除
+      </button>
+      <div
+        className={`thread-swipe__foreground${
+          dragOffset !== null ? ' thread-swipe__foreground--dragging' : ''
+        }`}
+        style={{ transform: `translateX(${offset}px)` }}
+        onTouchStart={(e) => {
+          if (e.touches.length !== 1) return;
+          const t = e.touches[0];
+          if (!t) return;
+          begin(t.clientX, t.clientY, t.identifier);
+        }}
+        onTouchMove={(e) => {
+          const t = touchById(e.touches);
+          if (t) move(t.clientX, t.clientY);
+        }}
+        onTouchEnd={() => end()}
+        onTouchCancel={() => end()}
+        onPointerDown={(e) => {
+          if (e.pointerType === 'touch' || e.button !== 0) return;
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            /* 测试环境可能没有指针捕获，不影响拖动 */
+          }
+          begin(e.clientX, e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (e.pointerType === 'touch') return;
+          move(e.clientX, e.clientY);
+        }}
+        onPointerUp={(e) => {
+          if (e.pointerType === 'touch') return;
+          end();
+        }}
+        onPointerCancel={(e) => {
+          if (e.pointerType === 'touch') return;
+          end();
+        }}
+      >
+        <div className="thread-card">
+          <button
+            className="thread-card__main"
+            onClick={() => {
+              if (suppressClick.current) {
+                suppressClick.current = false;
+                return;
+              }
+              if (open) {
+                onClose();
+                return;
+              }
+              onOpenThread();
+            }}
+          >
+            <div className="thread-card__title">{thread.title}</div>
+            <div className="thread-card__preview">
+              {/* 建会话时 lastMessageAt 就被写成当下，所以「0 条」的会话会显示成
+                  「今天」—— 看着像聊过。一条消息都还没有时直说 */}
+              {thread.messageCount === 0
+                ? '还没有消息，点进去问第一句'
+                : thread.lastMessagePreview || '（没有文字预览）'}
+            </div>
+            <div className="thread-card__meta">
+              {humanDay(thread.lastMessageAt)} · {thread.messageCount} 条
+            </div>
+          </button>
+          <button
+            className="thread-card__rename"
+            aria-label={`重命名 ${thread.title}`}
+            onClick={onRename}
+          >
+            ✎
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 回收站里还剩几天被自动清空（向上取整，0 = 已到期） */
+function trashDaysLeft(deletedAt: number, nowMs: number = Date.now()): number {
+  const left = deletedAt + AI_THREAD_TRASH_RETENTION_MS - nowMs;
+  if (left <= 0) return 0;
+  return Math.ceil(left / (24 * 60 * 60 * 1000));
+}
+
+/** AI 会话回收站：恢复会话或彻底删除，满 7 天的会在打开时顺手清掉 */
+export function AIThreadTrashScreen() {
+  const nav = useNav();
+  const deleted = useDeletedAIThreads() ?? [];
+  const [purgeTarget, setPurgeTarget] = useState<AIThread | null>(null);
+
+  useEffect(() => {
+    void purgeExpiredAIThreads();
+  }, []);
+
+  return (
+    <>
+      <Header title="回收站" onBack={() => nav.back()} />
+      <div className="screen">
+        {deleted.length === 0 ? (
+          <Empty
+            icon="list"
+            title="回收站是空的"
+            body="在会话列表里向左滑动并点「删除」的会话会先放到这里，7 天后自动清空。"
+          />
+        ) : (
+          <>
+            <div className="card__hint" style={{ marginBottom: 12, lineHeight: 1.7 }}>
+              删除的会话会在这里保留 7 天，到期自动彻底清空。彻底删除后无法恢复。
+            </div>
+            {deleted.map((t) => {
+              const days = t.deletedAt != null ? trashDaysLeft(t.deletedAt) : 0;
+              return (
+                <div className="card" key={t.id} style={{ marginBottom: 12 }}>
+                  <div className="card__head">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="card__title">{t.title}</div>
+                      <div className="card__hint" style={{ marginTop: 3 }}>
+                        {t.deletedAt != null ? `${humanDay(t.deletedAt)}删除 · ` : ''}
+                        {days > 0 ? `${days} 天后自动清空` : '即将自动清空'}
+                      </div>
+                      <div className="thread-card__preview" style={{ marginTop: 6 }}>
+                        {t.messageCount === 0
+                          ? '没有消息'
+                          : t.lastMessagePreview || '（没有文字预览）'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="btn-row" style={{ marginTop: 10 }}>
+                    <button
+                      className="btn btn--block"
+                      onClick={() => void restoreAIThread(t.id)}
+                    >
+                      恢复
+                    </button>
+                    <button
+                      className="btn btn--danger btn--block"
+                      onClick={() => setPurgeTarget(t)}
+                    >
+                      彻底删除
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </>
+        )}
+      </div>
+
+      {purgeTarget && (
+        <ConfirmSheet
+          title="彻底删除会话"
+          message={`「${purgeTarget.title}」和它的全部消息会被永久删除，无法恢复。`}
+          confirmLabel="彻底删除"
+          danger
+          onConfirm={() => {
+            const target = purgeTarget;
+            setPurgeTarget(null);
+            void purgeAIThread(target.id);
+          }}
+          onClose={() => setPurgeTarget(null)}
+        />
+      )}
+    </>
+  );
+}
+
 export function AIThreadsScreen() {
   const nav = useNav();
   const threads = useAIThreads();
@@ -278,8 +580,28 @@ export function AIThreadsScreen() {
   const memories = useAIMemories();
   const pendingMemories = usePendingMemories();
   const savedCount = memories?.length ?? 0;
+  const deletedThreads = useDeletedAIThreads() ?? [];
   const [renaming, setRenaming] = useState<AIThread | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
+  const [openSwipeId, setOpenSwipeId] = useState<ID | null>(null);
+  const [trashToast, setTrashToast] = useState<string | null>(null);
+  const trashToastTimer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (trashToastTimer.current !== null) window.clearTimeout(trashToastTimer.current);
+    },
+    [],
+  );
+
+  const deleteFromList = (target: AIThread) => {
+    setOpenSwipeId(null);
+    void deleteAIThread(target.id).then(() => {
+      setTrashToast('已移到回收站，7 天内可以恢复');
+      if (trashToastTimer.current !== null) window.clearTimeout(trashToastTimer.current);
+      trashToastTimer.current = window.setTimeout(() => setTrashToast(null), TRASH_TOAST_MS);
+    });
+  };
 
   const openNew = (question?: string) => {
     // 连点两下会建出两个空会话 —— state 更新是异步的，挡不住第二次点击
@@ -352,35 +674,43 @@ export function AIThreadsScreen() {
           // 屏幕上先闪一条 2px 高的空框横线，下一帧才被真实内容替换
           <div className="thread-list">
             {threads.map((t) => (
-              <div className="thread-card" key={t.id}>
-                <button
-                  className="thread-card__main"
-                  onClick={() => nav.push({ name: 'ai-chat', threadId: t.id })}
-                >
-                  <div className="thread-card__title">{t.title}</div>
-                  <div className="thread-card__preview">
-                    {/* 建会话时 lastMessageAt 就被写成当下，所以「0 条」的会话会显示成
-                        「今天」—— 看着像聊过。一条消息都还没有时直说 */}
-                    {t.messageCount === 0
-                      ? '还没有消息，点进去问第一句'
-                      : t.lastMessagePreview || '（没有文字预览）'}
-                  </div>
-                  <div className="thread-card__meta">
-                    {humanDay(t.lastMessageAt)} · {t.messageCount} 条
-                  </div>
-                </button>
-                <button
-                  className="thread-card__rename"
-                  aria-label={`重命名 ${t.title}`}
-                  onClick={() => {
-                    setRenaming(t);
-                    setTitleDraft(t.title);
-                  }}
-                >
-                  ✎
-                </button>
-              </div>
+              <SwipeableThreadCard
+                key={t.id}
+                thread={t}
+                open={openSwipeId === t.id}
+                onOpen={() => setOpenSwipeId(t.id)}
+                onClose={() => setOpenSwipeId((cur) => (cur === t.id ? null : cur))}
+                onOpenThread={() => nav.push({ name: 'ai-chat', threadId: t.id })}
+                onRename={() => {
+                  setOpenSwipeId(null);
+                  setRenaming(t);
+                  setTitleDraft(t.title);
+                }}
+                onDelete={() => deleteFromList(t)}
+              />
             ))}
+          </div>
+        )}
+
+        {deletedThreads.length > 0 && (
+          <div className="card card--flush" style={{ marginTop: 14 }}>
+            <button
+              className="row row--tap"
+              aria-label="回收站"
+              style={{ width: '100%', textAlign: 'left' }}
+              onClick={() => {
+                setOpenSwipeId(null);
+                nav.push({ name: 'ai-trash' });
+              }}
+            >
+              <div className="row__main">
+                <div className="row__title">回收站</div>
+                <div className="row__sub">
+                  {deletedThreads.length} 个已删除会话 · 7 天后自动清空
+                </div>
+              </div>
+              <span className="row__chevron">›</span>
+            </button>
           </div>
         )}
 
@@ -440,7 +770,8 @@ export function AIThreadsScreen() {
         {threads !== undefined && threads.length > 0 && (
           <div style={{ marginTop: 14, fontSize: 12.5, color: 'var(--text-faint)', lineHeight: 1.7 }}>
             长会话会自动把滑出窗口的较早内容压成一段前情提要，原文一条都不会删；
-            点进会话右上角的 ⓘ 能看到这次到底发了什么。想改标题，点列表行右边的 ✎。
+            点进会话右上角的 ⓘ 能看到这次到底发了什么。想改标题，点列表行右边的 ✎；
+            向左滑动某条会话可以删除，删除的会话会在回收站保留 7 天。
           </div>
         )}
       </div>
@@ -474,6 +805,12 @@ export function AIThreadsScreen() {
             默认标题是第一条消息的前几个字；改过之后就一直用你起的名字。
           </div>
         </Sheet>
+      )}
+
+      {trashToast !== null && (
+        <div className="chat__copy-toast" role="status" aria-live="polite">
+          {trashToast}
+        </div>
       )}
     </>
   );
@@ -1453,7 +1790,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
       {confirmDelete && thread && (
         <ConfirmSheet
           title="删除会话"
-          message={`「${thread.title}」和它的全部消息都会从这个设备上删除。`}
+          message={`「${thread.title}」会移到回收站，7 天内可以恢复；彻底删除或在回收站里等满 7 天才会真正消失。`}
           confirmLabel="删除"
           danger
           onConfirm={() => {

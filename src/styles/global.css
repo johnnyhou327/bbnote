@@ -1053,6 +1053,42 @@ select {
   gap: 8px;
 }
 
+.thread-swipe {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+}
+
+/* 左滑动作按钮压在卡片下面，前景卡片向左移走时露出来 */
+.thread-swipe__action {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 76px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: var(--red);
+  color: #fff;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.thread-swipe__foreground {
+  position: relative;
+  z-index: 1;
+  transition: transform 0.18s ease;
+  /* 横向拖动由脚本接管，竖向留给页面滚动 */
+  touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.thread-swipe__foreground--dragging {
+  transition: none;
+}
+
 .thread-card {
   display: flex;
   align-items: stretch;

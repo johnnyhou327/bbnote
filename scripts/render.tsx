@@ -110,11 +110,13 @@ const {
   appendAIMessage,
   createAIProvider,
   createAIThread,
+  deleteAIThread,
   deleteAIProvider,
   discardSession,
   deleteSession,
   listAIMessages,
   listAIMemories,
+  listAIThreads,
   setActiveProvider,
   getActiveProvider,
   getAIThread,
@@ -4873,6 +4875,173 @@ async function main() {
     await discardSession(liveId);
     await clickAria('返回');
     check('看完写操作后回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
+
+    // ── 会话列表左滑删除与回收站 ──
+    const swipeThread = await createAIThread(prov3.id);
+    await appendAIMessage(swipeThread.id, 'user', '左滑删除测试会话');
+    await appendAIMessage(swipeThread.id, 'assistant', '这条回复会先进回收站');
+    await settle();
+    check('待删除会话出现在列表', has('左滑删除测试会话'));
+
+    const swipeCard = [...rootEl.querySelectorAll('.thread-card')].find(
+      (n) => (n.querySelector('.thread-card__title')?.textContent ?? '').trim() === '左滑删除测试会话',
+    );
+    check('找到要左滑的会话卡', swipeCard !== undefined);
+    const swipeFg = swipeCard?.closest('.thread-swipe')?.querySelector<HTMLElement>(
+      '.thread-swipe__foreground',
+    );
+    check('会话卡有可拖动的前景层', swipeFg !== undefined);
+    const swipeTouch = (type: string, x: number, y: number, touches: unknown[]) => {
+      const ev = new dom.window.Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'touches', { value: touches });
+      return ev;
+    };
+    if (swipeFg) {
+      swipeFg.dispatchEvent(
+        swipeTouch('touchstart', 300, 200, [{ identifier: 31, clientX: 300, clientY: 200 }]),
+      );
+      await act(async () => {});
+      swipeFg.dispatchEvent(
+        swipeTouch('touchmove', 200, 202, [{ identifier: 31, clientX: 200, clientY: 202 }]),
+      );
+      await act(async () => {});
+      swipeFg.dispatchEvent(swipeTouch('touchend', 200, 202, []));
+      await settle();
+      check(
+        '左滑后卡片让出删除按钮的位置',
+        (swipeFg.style.transform ?? '').includes('translateX(-76px)'),
+        `实际样式：${swipeFg.getAttribute('style') ?? '(空)'}`,
+      );
+    }
+    await clickAria('删除 左滑删除测试会话');
+    const swipeDeleted = await waitForAsync(
+      async () => !(await listAIThreads()).some((t) => t.id === swipeThread.id),
+    );
+    check('点删除后会话从列表移到回收站', swipeDeleted);
+    check('删除后给出回收站提示', await waitFor(() => has('已移到回收站')));
+    check('会话列表里不再显示被删会话', !has('左滑删除测试会话'));
+    check('列表出现回收站入口', await waitFor(() => has('1 个已删除会话') && has('回收站')));
+
+    await clickAria('回收站');
+    check('进入回收站页面', headerTitle() === '回收站', `实际「${headerTitle()}」`);
+    check('回收站列出被删会话', has('左滑删除测试会话'));
+    check('回收站写明自动清空期限', has('天后自动清空'), text().slice(-300));
+
+    await clickExactButton('恢复');
+    const restoredOk = await waitForAsync(async () =>
+      (await listAIThreads()).some((t) => t.id === swipeThread.id),
+    );
+    check('点恢复后会话回到列表', restoredOk);
+    check('回收站恢复后变空', await waitFor(() => has('回收站是空的')));
+    await clickAria('返回');
+    check('返回列表能看到恢复的会话', await waitFor(() => has('左滑删除测试会话')));
+
+    // 彻底删除：必须先确认，确认之前库里还在
+    await deleteAIThread(swipeThread.id);
+    await settle();
+    await clickAria('回收站');
+    check('再次进入回收站', await waitFor(() => has('左滑删除测试会话')));
+    await click('彻底删除');
+    check('彻底删除先弹确认', dialogOpen() && has('永久删除，无法恢复'));
+    check('确认前会话还在库里', (await db.aiThreads.get(swipeThread.id)) !== undefined);
+    await clickDialogButton('彻底删除');
+    const purgedOk = await waitForAsync(async () =>
+      (await db.aiThreads.get(swipeThread.id)) === undefined &&
+      (await db.aiMessages.where('threadId').equals(swipeThread.id).toArray()).length === 0,
+    );
+    check('确认后会话和消息彻底删除', purgedOk);
+    check('彻底删除后回收站空了', await waitFor(() => has('回收站是空的')));
+
+    // 满 7 天自动清空：进入回收站页面时顺手清理
+    const expiredThread = await createAIThread(prov3.id);
+    await appendAIMessage(expiredThread.id, 'user', '过期回收站会话');
+    await deleteAIThread(expiredThread.id);
+    await db.aiThreads.update(expiredThread.id, {
+      deletedAt: Date.now() - 8 * 24 * 60 * 60 * 1000,
+    });
+    await settle();
+    await clickAria('返回');
+    await settle();
+    await clickAria('回收站');
+    const expiredPurged = await waitForAsync(
+      async () => (await db.aiThreads.get(expiredThread.id)) === undefined,
+    );
+    check('进入回收站时自动清掉超过 7 天的会话', expiredPurged);
+    check('自动清空后页面显示空回收站', await waitFor(() => has('回收站是空的')));
+    await clickAria('返回');
+    check('回到会话列表继续测推理回传', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
+
+    // ── DeepSeek 思考模式：reasoning_content 跨工具轮与跨对话回传 ──
+    const reasonThread = await createAIThread(prov3.id);
+    await appendAIMessage(reasonThread.id, 'user', '推理回传测试');
+    await settle();
+    await clickThread('推理回传测试');
+    queue.push(() =>
+      sse([
+        frame({ choices: [{ delta: { reasoning_content: '先查一下今天的目标' } }] }),
+        frame({
+          choices: [
+            {
+              delta: {
+                reasoning_content: '该调工具了',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'reason_call_1',
+                    type: 'function',
+                    function: { name: 'get_goals', arguments: '{}' },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        frame({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }),
+        'data: [DONE]\n\n',
+      ]),
+    );
+    queue.push(() =>
+      sse([
+        frame({ choices: [{ delta: { reasoning_content: '根据结果回答' } }] }),
+        frame({ choices: [{ delta: { content: '这是推理后的回答' } }] }),
+        'data: [DONE]\n\n',
+      ]),
+    );
+    await typeIntoTextarea('输入消息', '帮我看看今天目标');
+    await click('发送');
+    const reasonAnswerOk = await waitFor(() => has('这是推理后的回答'));
+    check('思考模式工具循环能正常回答', reasonAnswerOk, text().slice(-240));
+    const reasonRound2 = calls[calls.length - 1]?.body;
+    const reasonToolMsg = (reasonRound2?.messages ?? []).find(
+      (m: any) => m.role === 'assistant' && Array.isArray(m.tool_calls),
+    );
+    eq(
+      '工具调用轮把 reasoning_content 原样回传给 API',
+      reasonToolMsg?.reasoning_content,
+      '先查一下今天的目标该调工具了',
+    );
+    const reasonSaved = (await listAIMessages(reasonThread.id)).filter(
+      (m) => m.role === 'assistant',
+    );
+    const finalReasonMsg = reasonSaved[reasonSaved.length - 1];
+    eq('最终回答的 reasoning_content 落库', finalReasonMsg?.reasoningContent, '根据结果回答');
+
+    queue.push(() => answer('好的，记住了。'));
+    await typeIntoTextarea('输入消息', '那明天呢');
+    await click('发送');
+    check('下一次提问也能正常回答', await waitFor(() => has('好的，记住了。')));
+    const reasonNextReq = calls[calls.length - 1]?.body;
+    const historyAnswer = (reasonNextReq?.messages ?? []).find(
+      (m: any) => m.role === 'assistant' && m.content === '这是推理后的回答',
+    );
+    eq(
+      '历史回答的 reasoning_content 随请求回传',
+      historyAnswer?.reasoning_content,
+      '根据结果回答',
+    );
+
+    await clickAria('返回');
+    check('推理回传测试后回到会话列表', headerTitle() === 'AI助手', `实际「${headerTitle()}」`);
   });
   restoreFetch();
 

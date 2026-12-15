@@ -32,7 +32,9 @@ import {
   createGoal,
   createMeasureType,
   createWorkoutPlan,
+  AI_THREAD_TRASH_RETENTION_MS,
   deleteAIMemory,
+  deleteAIMessage,
   deleteAIProvider,
   deleteAIThread,
   deleteBodyMetric,
@@ -64,6 +66,7 @@ import {
   listAIMessages,
   listAIProviders,
   listAIThreads,
+  listDeletedAIThreads,
   listBodyMetrics,
   listDeletedWorkoutPlans,
   listExercises,
@@ -90,10 +93,13 @@ import {
   getWorkoutLogInRange,
   MAX_VOLUME_WEEKS,
   newId,
+  purgeAIThread,
+  purgeExpiredAIThreads,
   purgeWorkoutPlan,
   removeWorkoutExercise,
   renameComponentLabel,
   resolveTrackedExerciseIds,
+  restoreAIThread,
   restoreWorkoutPlan,
   setActiveProvider,
   setDerivedAgg,
@@ -190,6 +196,7 @@ import {
   createToolCallState,
   describeLLMError,
   extractDelta,
+  extractReasoning,
   extractStopReason,
   extractStreamError,
   extractToolCallDeltas,
@@ -3447,6 +3454,26 @@ async function main() {
     extractDelta('openai', fr('{"choices":[{"delta":{"reasoning_content":"嗯"}}]}')),
     null,
   );
+  eq(
+    'extractReasoning 取出 reasoning_content',
+    extractReasoning('openai', fr('{"choices":[{"delta":{"reasoning_content":"嗯"}}]}')),
+    '嗯',
+  );
+  eq(
+    'extractReasoning 兼容网关的 reasoning 字段',
+    extractReasoning('openai', fr('{"choices":[{"delta":{"reasoning":"先想"}}]}')),
+    '先想',
+  );
+  eq(
+    '普通 content 帧没有 reasoning',
+    extractReasoning('openai', fr('{"choices":[{"delta":{"content":"答"}}]}')),
+    null,
+  );
+  eq(
+    'Anthropic 分支不解析 reasoning',
+    extractReasoning('anthropic', fr('{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"嗯"}}')),
+    null,
+  );
   eq('Anthropic 的 message_start 没有文本', extractDelta('anthropic', fr('{"type":"message_start"}')), null);
   eq('Anthropic 的 ping 没有文本', extractDelta('anthropic', fr('{"type":"ping"}')), null);
   eq(
@@ -3456,6 +3483,41 @@ async function main() {
       fr('{"type":"content_block_delta","delta":{"type":"text_delta","text":"你"}}'),
     ),
     '你',
+  );
+
+  // 思考模式 + tools：历史 assistant 消息必须把 reasoning_content 原样传回
+  const reasonCfg: LLMConfig = {
+    protocol: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-smoke-reason',
+    model: 'deepseek-v4.1-flash-1214',
+    maxTokens: 0,
+  };
+  const reasonTurns: WireTurn[] = [
+    { role: 'user', content: '今天练什么' },
+    {
+      role: 'assistant',
+      content: '',
+      toolCalls: [{ id: 'c1', name: 'get_goals', arguments: '{}', input: {} }],
+      reasoningContent: '先查目标',
+    },
+    { role: 'tool', results: [{ toolCallId: 'c1', content: '{}' }] },
+    { role: 'assistant', content: '练腿', reasoningContent: '再想想' },
+    { role: 'assistant', content: '旧回答没有推理内容' },
+  ];
+  const reasonToolReq = buildRequest(reasonCfg, 'sys', reasonTurns, true, [
+    { name: 'get_goals', description: '', parameters: { type: 'object' } },
+  ]);
+  const rmsgs = (reasonToolReq.body as { messages: Record<string, unknown>[] }).messages;
+  eq('带 tools 时中间工具轮回传 reasoning_content', rmsgs[2]?.reasoning_content, '先查目标');
+  eq('带 tools 时最终回答轮回传 reasoning_content', rmsgs[4]?.reasoning_content, '再想想');
+  eq('旧消息没有推理内容时用空串占位', rmsgs[5]?.reasoning_content, '');
+  check('带 tools 时 tool_calls 仍然在', Array.isArray(rmsgs[2]?.tool_calls));
+  const noToolReq = buildRequest(reasonCfg, 'sys', reasonTurns, true);
+  const nmsgs = (noToolReq.body as { messages: Record<string, unknown>[] }).messages;
+  check(
+    '不带 tools 的请求不附带 reasoning_content',
+    nmsgs.every((m) => m.reasoning_content === undefined),
   );
 
   eq('OpenAI 的结束哨兵', isStreamEnd('openai', fr('[DONE]')), true);
@@ -3791,6 +3853,13 @@ async function main() {
       streamEvs.some((e) => e.type === 'activity'),
     );
     eq(
+      'streamRequest 把 reasoning_content 作为 reasoning 事件吐出',
+      streamEvs
+        .flatMap((e) => (e.type === 'reasoning' ? [e.text] : []))
+        .join(''),
+      '先想想',
+    );
+    eq(
       'DSML 文本转成了 tool_call 事件',
       streamEvs
         .flatMap((e) => (e.type === 'tool_call' ? [e.call.name] : []))
@@ -3927,6 +3996,77 @@ async function main() {
   eq('往已删除的会话里追加返回 undefined', await appendAIMessage(doomed2.id, 'user', '在吗'), undefined);
   eq('不会把已删除的会话复活', await getAIThread(doomed2.id), undefined);
   eq('被拒绝的那条也没有写进去', (await listAIMessages(doomed2.id)).length, 0);
+
+  // reasoning_content 落库并随历史重放
+  const reasonMsg = await appendAIMessage(th.id, 'assistant', '带推理的回答', {
+    reasoningContent: '先分析数据，再给结论',
+  });
+  eq('reasoning_content 存到消息上', reasonMsg?.reasoningContent, '先分析数据，再给结论');
+  const reloadedReason = (await listAIMessages(th.id)).filter((m) => m.id === reasonMsg?.id)[0];
+  eq('重新读出消息仍带 reasoning_content', reloadedReason?.reasoningContent, '先分析数据，再给结论');
+  const reasonTurnsBuilt = buildTurns([
+    { ...m0!, role: 'user', content: '问', reasoningContent: '不该保留' },
+    {
+      ...m1!,
+      role: 'assistant',
+      content: '答',
+      reasoningContent: '想过了',
+    },
+  ]);
+  eq('buildTurns 保留助手消息的 reasoning_content', reasonTurnsBuilt[1]?.reasoningContent, '想过了');
+  check('buildTurns 不给用户消息带 reasoning_content', !('reasoningContent' in (reasonTurnsBuilt[0] ?? {})));
+
+  // 回收站：删除进回收站、可恢复、彻底删除、过期自动清空
+  const trashThread = await createAIThread(activeProvider.id);
+  const trashM1 = await appendAIMessage(trashThread.id, 'user', '回收站测试');
+  await appendAIMessage(trashThread.id, 'assistant', '回答一');
+  const trashM3 = await appendAIMessage(trashThread.id, 'assistant', '回答二');
+  await deleteAIMessage(trashM3!.id);
+  await deleteAIThread(trashThread.id);
+  check(
+    '删除后的会话出现在回收站列表',
+    (await listDeletedAIThreads()).some((t) => t.id === trashThread.id),
+  );
+  check('删除后的会话不在正常列表', !(await listAIThreads()).some((t) => t.id === trashThread.id));
+  const restoredTrash = await restoreAIThread(trashThread.id);
+  check('从回收站恢复会话', restoredTrash !== undefined && restoredTrash.deletedAt === null);
+  eq('恢复后会话回到正常列表', (await getAIThread(trashThread.id))?.id, trashThread.id);
+  const restoredMsgs = await listAIMessages(trashThread.id);
+  eq('恢复后随会话删除的消息都回来', restoredMsgs.length, 2);
+  check('之前单独删掉的消息没有复活', !restoredMsgs.some((m) => m.id === trashM3!.id));
+  eq('会话的 messageCount 按活着消息重算', (await getAIThread(trashThread.id))?.messageCount, 2);
+  check('回收站里没有恢复完的会话', !(await listDeletedAIThreads()).some((t) => t.id === trashThread.id));
+  eq('没删除的会话不能直接彻底删除', await purgeAIThread(trashThread.id), false);
+
+  await deleteAIThread(trashThread.id);
+  check('再删一次又进回收站', await purgeAIThread(trashThread.id));
+  eq('彻底删除后会话记录消失', await db.aiThreads.get(trashThread.id), undefined);
+  eq(
+    '彻底删除后它的消息也全部抹掉',
+    (await db.aiMessages.where('threadId').equals(trashThread.id).toArray()).length,
+    0,
+  );
+
+  const expiredThread = await createAIThread(activeProvider.id);
+  await appendAIMessage(expiredThread.id, 'user', '八天前删的');
+  await deleteAIThread(expiredThread.id);
+  const expiredAt = Date.now() - AI_THREAD_TRASH_RETENTION_MS - 1000;
+  await db.aiThreads.update(expiredThread.id, { deletedAt: expiredAt });
+  await db.aiMessages.where('threadId').equals(expiredThread.id).modify({ deletedAt: expiredAt });
+  check('满 7 天的会话会在启动时被清掉', (await purgeExpiredAIThreads()) >= 1);
+  eq('过期会话已不在库里', await db.aiThreads.get(expiredThread.id), undefined);
+  eq(
+    '过期会话的消息也被清掉',
+    (await db.aiMessages.where('threadId').equals(expiredThread.id).toArray()).length,
+    0,
+  );
+  const freshThread = await createAIThread(activeProvider.id);
+  await deleteAIThread(freshThread.id);
+  check(
+    '刚删除的会话不会被提前清掉',
+    (await listDeletedAIThreads()).some((t) => t.id === freshThread.id),
+  );
+  eq('没有过期会话时清理计数为 0', await purgeExpiredAIThreads(), 0);
 
   console.log('\n▸ AI 助手：上下文与安全');
   const emptySnap: AIContextSnapshot = {

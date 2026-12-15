@@ -523,6 +523,12 @@ export interface AIMessage extends BaseEntity {
   /** 答这条用的模型名快照，回看时知道是谁答的 */
   model?: string;
   /**
+   * 答这条时的思考过程（DeepSeek 等思考模式模型返回的 reasoning_content）。
+   * 和 toolCalls 不同，它**会**随历史重放给模型：带 tools 的请求里思考模式
+   * 要求原样传回历史 reasoning_content，否则 400。旧消息没有这个字段。
+   */
+  reasoningContent?: string;
+  /**
    * 答这条时查了哪些数据。**纯界面元数据**。
    *
    * 它**永远不参与拼请求**：`buildTurns` 只读 role/content，所以带工具调用的

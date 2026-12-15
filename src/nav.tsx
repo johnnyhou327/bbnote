@@ -43,6 +43,8 @@ export type Route =
    */
   | { name: 'ai-chat'; threadId: ID; prefill?: string }
   | { name: 'ai-providers' }
+  // AI 会话回收站：会话列表左滑删除的会话先放这里，7 天内可恢复
+  | { name: 'ai-trash' }
   // 长期记忆：入口在 AI 会话列表上
   | { name: 'memories' };
 

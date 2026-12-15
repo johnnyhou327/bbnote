@@ -63,6 +63,12 @@ export type ChatContentPart =
 export interface ChatTurn {
   role: 'user' | 'assistant';
   content: string | ChatContentPart[];
+  /**
+   * 助手历史轮次的思考内容（DeepSeek 等思考模式模型返回的 reasoning_content）。
+   * 开启工具调用时，思考模式下要求把历史里的 reasoning_content 原样传回，
+   * 否则整次请求会被 400 拒绝。旧数据没有这个字段，发请求时会补空串占位。
+   */
+  reasoningContent?: string;
 }
 
 /** `data:image/jpeg;base64,…` → Anthropic 要的两半。解析不了返回 null */
@@ -127,6 +133,8 @@ export interface AssistantToolTurn {
   role: 'assistant';
   content: string;
   toolCalls: ChatToolCall[];
+  /** 这一轮思考过程中模型返回的 reasoning_content，下一轮必须原样带上 */
+  reasoningContent?: string;
 }
 
 /**
@@ -275,13 +283,27 @@ export function buildRequest(
                 role: 'assistant',
                 // 带工具调用的轮次按规范把空文本写成 null，不是空串
                 content: t.content === '' ? null : t.content,
+                // DeepSeek 思考模式：请求带 tools 时，历史 assistant 消息里的
+                // reasoning_content 必须原样传回，否则 400。不带 tools 时官方
+                // 文档说明无需传回（传了也会被忽略），所以不带 tools 的请求
+                // 保持原样，避免给严格网关多塞不认识的可选字段。
+                // 旧消息没有存过 reasoning_content，用空串占位，保证字段存在。
+                ...(useTools ? { reasoning_content: t.reasoningContent ?? '' } : {}),
                 // 空数组不能发出去。严格网关见到 `tool_calls: []` 直接 400，
                 // 而「这一轮没有工具调用」本来就该是字段缺席
                 ...(calls.length > 0 ? { tool_calls: calls } : {}),
               },
             ];
           }
-          return [{ role: t.role, content: openAIContent(t.content) }];
+          return [
+            {
+              role: t.role,
+              content: openAIContent(t.content),
+              ...(t.role === 'assistant' && useTools
+                ? { reasoning_content: t.reasoningContent ?? '' }
+                : {}),
+            },
+          ];
         },
       );
 
@@ -477,6 +499,11 @@ export function describeLLMError(err: unknown): string {
  */
 export type StreamEvent =
   | { type: 'text'; text: string }
+  /**
+   * 思考过程增量（reasoning_content）。不展示给用户，但必须累计起来：
+   * 思考模式下回传历史时要用它，而且它本身也说明连接还活着。
+   */
+  | { type: 'reasoning'; text: string }
   /** 只知道名字、参数还没拼完。界面靠它先显示「正在查询…」 */
   | { type: 'tool_start'; name: string }
   | { type: 'tool_call'; call: ChatToolCall }
@@ -583,6 +610,9 @@ export async function* streamRequest(
         // 哪怕这一帧只有 reasoning_content，也说明连接还活着
         yield { type: 'activity' };
 
+        const reasoning = extractReasoning(cfg.protocol, frame);
+        if (reasoning !== null) yield { type: 'reasoning', text: reasoning };
+
         const sr = extractStopReason(cfg.protocol, frame);
         if (sr !== null) stopReason = sr;
 
@@ -679,6 +709,27 @@ export function extractDelta(protocol: LLMProtocol, frame: SSEFrame): string | n
   const delta = payload.delta as { type?: unknown; text?: unknown } | undefined;
   if (delta?.type !== 'text_delta') return null;
   return typeof delta.text === 'string' && delta.text !== '' ? delta.text : null;
+}
+
+/**
+ * 从一帧里取思考内容（OpenAI 兼容的 `reasoning_content`，部分网关叫 `reasoning`）。
+ * Anthropic 分支没有启用思考，返回 null。和 extractDelta 一样，坏帧返回 null。
+ */
+export function extractReasoning(protocol: LLMProtocol, frame: SSEFrame): string | null {
+  if (protocol !== 'openai' || frame.data === '[DONE]') return null;
+  const payload = parseJSON(frame.data);
+  if (!payload) return null;
+  const choices = payload.choices;
+  if (!Array.isArray(choices) || choices.length === 0) return null;
+  const delta = (
+    choices[0] as
+      | { delta?: { reasoning_content?: unknown; reasoning?: unknown } }
+      | undefined
+  )?.delta;
+  for (const value of [delta?.reasoning_content, delta?.reasoning]) {
+    if (typeof value === 'string' && value !== '') return value;
+  }
+  return null;
 }
 
 /**

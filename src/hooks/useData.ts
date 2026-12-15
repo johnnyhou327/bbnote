@@ -18,6 +18,7 @@ import type {
   WorkoutSession,
 } from '../db/types';
 import {
+  listDeletedAIThreads,
   getActiveProvider,
   getAIThread,
   getSettings,
@@ -268,6 +269,11 @@ export function useAIThreads(): AIThread[] | undefined {
 
 export function useAIThread(id: ID | undefined): AIThread | undefined {
   return useLiveQuery(async () => (id ? getAIThread(id) : undefined), [id]);
+}
+
+/** 回收站里的会话，最近删除的在前 */
+export function useDeletedAIThreads(): AIThread[] | undefined {
+  return useLiveQuery(() => listDeletedAIThreads(), []);
 }
 
 /** 长期记忆，新→旧 */

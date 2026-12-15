@@ -2329,13 +2329,100 @@ export async function updateAIThread(
   await db.aiThreads.put({ ...existing, ...patch, id, updatedAt: now() });
 }
 
-/** 删除一个会话及其全部消息 */
+/**
+ * 回收站保留天数。删除的会话先进回收站，7 天内可恢复，
+ * 满 7 天后由 purgeExpiredAIThreads 自动彻底清掉。
+ */
+export const AI_THREAD_TRASH_RETENTION_DAYS = 7;
+export const AI_THREAD_TRASH_RETENTION_MS =
+  AI_THREAD_TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+/**
+ * 删除一个会话及其全部消息 —— 软删除，进回收站。
+ *
+ * 只标记当前还活着的消息：之前单条重试删掉的消息保持原来的 deletedAt，
+ * 恢复会话时只把跟会话同一批删除的消息恢复回来，已经删掉的那条不会复活。
+ */
 export async function deleteAIThread(id: ID): Promise<void> {
   await db.transaction('rw', db.aiThreads, db.aiMessages, async () => {
-    const t = now();
-    await db.aiMessages.where('threadId').equals(id).modify({ deletedAt: t, updatedAt: t });
+    const thread = await db.aiThreads.get(id);
+    if (!thread || thread.deletedAt) return;
+    const messages = await db.aiMessages.where('threadId').equals(id).toArray();
+    // 用删除时间戳当这一批的标记：恢复时只认与 thread.deletedAt 完全相等的消息。
+    // 同一毫秒里先删单条消息（重试）再删整个会话时，两个时间戳会撞上，
+    // 那条早被删掉的消息就会在恢复时跟着复活。所以避开已有的 deletedAt
+    let t = now();
+    for (const m of messages) {
+      if (m.deletedAt != null && m.deletedAt >= t) t = m.deletedAt + 1;
+    }
+    for (const m of messages) {
+      if (!m.deletedAt) await db.aiMessages.update(m.id, { deletedAt: t, updatedAt: t });
+    }
     await db.aiThreads.update(id, { deletedAt: t, updatedAt: t });
   });
+}
+
+/** 回收站里的会话，按删除时间倒序（最近删的在前） */
+export async function listDeletedAIThreads(limit = 50): Promise<AIThread[]> {
+  const deleted = (await db.aiThreads.toArray())
+    .filter((t) => t.deletedAt != null)
+    .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
+  return deleted.slice(0, Math.max(0, limit));
+}
+
+/** 从回收站恢复一个会话以及随它一起删除的消息。找不到/没在回收站里返回 undefined */
+export async function restoreAIThread(id: ID): Promise<AIThread | undefined> {
+  return db.transaction('rw', db.aiThreads, db.aiMessages, async () => {
+    const thread = await db.aiThreads.get(id);
+    if (!thread || thread.deletedAt == null) return undefined;
+    const deletedAt = thread.deletedAt;
+    const t = now();
+    const messages = await db.aiMessages.where('threadId').equals(id).toArray();
+    let liveCount = 0;
+    for (const m of messages) {
+      if (m.deletedAt === deletedAt) {
+        await db.aiMessages.update(m.id, { deletedAt: null, updatedAt: t });
+        liveCount += 1;
+      } else if (!m.deletedAt) {
+        liveCount += 1;
+      }
+    }
+    const restored: AIThread = {
+      ...thread,
+      deletedAt: null,
+      messageCount: liveCount,
+      updatedAt: t,
+    };
+    await db.aiThreads.put(restored);
+    return restored;
+  });
+}
+
+/**
+ * 彻底删除回收站里的会话和它的全部消息，无法恢复。
+ * 只处理已在回收站里的会话：还在用的会话必须先软删除，避免一次误触绕过确认。
+ */
+export async function purgeAIThread(id: ID): Promise<boolean> {
+  return db.transaction('rw', db.aiThreads, db.aiMessages, async () => {
+    const thread = await db.aiThreads.get(id);
+    if (!thread || thread.deletedAt == null) return false;
+    await db.aiMessages.where('threadId').equals(id).delete();
+    await db.aiThreads.delete(id);
+    return true;
+  });
+}
+
+/** 清掉回收站里满 7 天的会话。启动和打开回收站时顺手调用，返回清掉的个数 */
+export async function purgeExpiredAIThreads(nowMs: number = Date.now()): Promise<number> {
+  const cutoff = nowMs - AI_THREAD_TRASH_RETENTION_MS;
+  const expired = (await db.aiThreads.toArray())
+    .filter((t) => t.deletedAt != null && t.deletedAt <= cutoff)
+    .map((t) => t.id);
+  let removed = 0;
+  for (const id of expired) {
+    if (await purgeAIThread(id)) removed += 1;
+  }
+  return removed;
 }
 
 /**
@@ -2418,6 +2505,8 @@ export async function appendAIMessage(
     toolCalls?: AIToolCallRecord[];
     /** 用户发的图（压缩过的 data URL），见 types.ts 的 AIMessageImage */
     images?: AIMessageImage[];
+    /** 思考模式模型的 reasoning_content，下一轮随历史传回 */
+    reasoningContent?: string;
   },
 ): Promise<AIMessage | undefined> {
   return db.transaction('rw', db.aiMessages, db.aiThreads, async () => {
@@ -2444,6 +2533,7 @@ export async function appendAIMessage(
       ...(opts?.model ? { model: opts.model } : {}),
       ...(toolCalls ? { toolCalls } : {}),
       ...(opts?.images && opts.images.length > 0 ? { images: opts.images } : {}),
+      ...(opts?.reasoningContent ? { reasoningContent: opts.reasoningContent } : {}),
       createdAt: t,
       updatedAt: t,
       deletedAt: null,

@@ -520,6 +520,8 @@ export class AIChatSession {
     };
 
     let failure: string | null = null;
+    /** 最终回答那一轮的思考内容，落库以便下次带 tools 请求时原样传回 */
+    let answerReasoning = '';
 
     try {
       // 每次发送重新采集：模型看到的是最新数据，而不是打开会话那天的。
@@ -555,6 +557,8 @@ export class AIChatSession {
         const calls: ChatToolCall[] = [];
         /** 这一轮吐的可见文本。它要么是最终回答，要么是「我查一下」这类过渡话 */
         let roundText = '';
+        /** 这一轮模型吐出的思考内容 */
+        let roundReasoning = '';
 
         /**
          * 最后一轮不再发工具定义，并明确要求模型收口。预算用完之后
@@ -578,6 +582,8 @@ export class AIChatSession {
           if (ev.type === 'text') {
             roundText += ev.text;
             this.pushDelta(ev.text);
+          } else if (ev.type === 'reasoning') {
+            roundReasoning += ev.text;
           } else if (ev.type === 'tool_call') {
             calls.push(ev.call);
           } else if (ev.type === 'notice') {
@@ -586,10 +592,16 @@ export class AIChatSession {
         }
 
         // 停止键在流中间按下：这一轮的工具不再执行，但已经吐出来的文本照常落库
-        if (ctrl.signal.aborted) break;
+        if (ctrl.signal.aborted) {
+          answerReasoning = roundReasoning;
+          break;
+        }
         // 没有工具调用 = 这就是最终回答。
         // 最后一轮手里没有工具，哪怕服务端硬塞 tool_calls 也不执行，直接收口
-        if (lastRound || calls.length === 0) break;
+        if (lastRound || calls.length === 0) {
+          answerReasoning = roundReasoning;
+          break;
+        }
 
         /**
          * 带 tool_calls 的轮次**只在这段内存里存在**。
@@ -597,7 +609,15 @@ export class AIChatSession {
          * 一旦被塞回请求，OpenAI 兼容端和 Anthropic 都会 400。
          * 详见 types.ts 里 `AIMessage.toolCalls` 的注释。
          */
-        turns.push({ role: 'assistant', content: roundText, toolCalls: calls });
+        // reasoning_content 是思考模式工具循环的硬要求：下一轮请求必须原样带上，
+        // 否则服务端会以「The reasoning_content in the thinking mode must be
+        // passed back to the API」400 拒绝。
+        turns.push({
+          role: 'assistant',
+          content: roundText,
+          toolCalls: calls,
+          ...(roundReasoning !== '' ? { reasoningContent: roundReasoning } : {}),
+        });
 
         const results: { toolCallId: string; content: string }[] = [];
         for (const call of calls) {
@@ -714,6 +734,7 @@ export class AIChatSession {
         ...(failure !== null ? { errorText: failure } : {}),
         model: cfg.model,
         ...(records.length > 0 ? { toolCalls: records } : {}),
+        ...(answerReasoning !== '' ? { reasoningContent: answerReasoning } : {}),
       });
       if (!saved) {
         this.setState({ error: '这条回复没能保存：会话已经不在' });

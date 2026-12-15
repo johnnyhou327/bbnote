@@ -1,11 +1,11 @@
 import { useEffect } from 'react';
-import { markGoalAchievements } from './db/repo';
+import { markGoalAchievements, purgeExpiredAIThreads } from './db/repo';
 import { AchievementBanner } from './components/AchievementBanner';
 import { TabBar } from './components/TabBar';
 import { assertNever } from './lib/assert';
 import { NavProvider, useNav } from './nav';
 import { AchievementsScreen } from './screens/AchievementsScreen';
-import { AIChatScreen, AIThreadsScreen } from './screens/AIScreen';
+import { AIChatScreen, AIThreadsScreen, AIThreadTrashScreen } from './screens/AIScreen';
 import { AIProvidersScreen } from './screens/AIProvidersScreen';
 import { AvatarScreen } from './screens/AvatarScreen';
 import { BodyScreen } from './screens/BodyScreen';
@@ -82,6 +82,8 @@ function CurrentScreen() {
       return <AIChatScreen threadId={route.threadId} />;
     case 'ai-providers':
       return <AIProvidersScreen />;
+    case 'ai-trash':
+      return <AIThreadTrashScreen />;
     case 'memories':
       return <MemoriesScreen />;
     case 'tabs':
@@ -100,6 +102,8 @@ function Shell() {
   // 补记的是以前就满足条件、只是当时还没跑过标记的目标
   useEffect(() => {
     void markGoalAchievements();
+    // 回收站里的 AI 会话满 7 天自动清空（启动时顺手清一次）
+    void purgeExpiredAIThreads();
   }, []);
 
   return (
