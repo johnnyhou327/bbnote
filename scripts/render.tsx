@@ -3408,6 +3408,66 @@ async function main() {
     await settle();
     eq('停止后仍接收最终结果', boxNow(), '补充：我最近三个月进步了吗？');
 
+    // —— 停止后马上手改：迟到的最终结果不能覆盖用户刚输入的文字 ——
+    await typeIntoTextarea('输入消息', '补充：我最近三个月进步了吗？手改');
+    await act(async () => {
+      speechPartial?.(['我最近三个月进步了吗？最终版']);
+    });
+    await settle();
+    eq('手改之后迟到的最终结果不会覆盖输入', boxNow(), '补充：我最近三个月进步了吗？手改');
+
+    // —— 识别中直接手改：立刻停麦，之后的结果也不再回填 ——
+    const stopsBeforeEdit = speechCalls.stops;
+    const startsBeforeEdit = speechCalls.starts.length;
+    await clickAria('语音输入');
+    const editStartOk = await waitFor(() => speechCalls.starts.length === startsBeforeEdit + 1);
+    check('手改场景：开始识别', editStartOk);
+    await settle();
+    await act(async () => {
+      speechPartial?.(['正在说的内容']);
+    });
+    await settle();
+    eq('手改场景：识别内容先进入输入框', boxNow(), '补充：我最近三个月进步了吗？手改正在说的内容');
+    await typeIntoTextarea('输入消息', '我手动改成这句');
+    eq('识别中手改会停掉麦克风', speechCalls.stops, stopsBeforeEdit + 1);
+    check(
+      '手改后按钮变回麦克风',
+      rootEl.querySelector('button[aria-label="语音输入"]') !== null,
+    );
+    await act(async () => {
+      speechPartial?.(['正在说的内容最终版']);
+    });
+    await settle();
+    eq('手改后迟到的识别结果不再覆盖', boxNow(), '我手动改成这句');
+
+    // —— 发送语音输入的内容后：输入框清空，迟到的结果也不能把它填回来 ——
+    await typeIntoTextarea('输入消息', '');
+    const startsBeforeSend = speechCalls.starts.length;
+    await clickAria('语音输入');
+    const sendSpeechStartOk = await waitFor(
+      () => speechCalls.starts.length === startsBeforeSend + 1,
+    );
+    check('语音发送场景：开始识别', sendSpeechStartOk);
+    await settle();
+    await act(async () => {
+      speechPartial?.(['帮我看看今天练什么']);
+    });
+    await settle();
+    eq('语音发送场景：识别内容进入输入框', boxNow(), '帮我看看今天练什么');
+    const msgsBeforeSpeechSend = (await listAIMessages(thread.id)).length;
+    await click('发送');
+    const speechSentOk = await waitForAsync(
+      async () => (await listAIMessages(thread.id)).length >= msgsBeforeSpeechSend + 2,
+    );
+    check('语音输入的内容正常发出', speechSentOk);
+    eq('发送后输入框立即清空', boxNow(), '');
+    await act(async () => {
+      speechPartial?.(['帮我看看今天练什么？']);
+    });
+    await settle();
+    eq('发送后迟到的最终识别结果不会把文字填回输入框', boxNow(), '');
+    await settle(50);
+
     // 失败路径：系统把权限拒了，界面得给一句能照着做的话
     speechStartError = 'Permission denied';
     await clickAria('语音输入');

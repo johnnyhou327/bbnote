@@ -860,7 +860,8 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   selectingKeyRef.current = selectingKey;
   const [copyToast, setCopyToast] = useState<string | null>(null);
 
-  // 语音识别出来的文字直接替换草稿；用户自己打字时 stop()，避免两边抢输入框
+  // 语音识别出来的文字直接替换草稿；用户自己打字或发送时 cancel()，
+  // 立刻丢弃还在路上的识别结果，避免两边抢输入框
   const speech = useSpeechInput(setDraft);
 
   const [attachOpen, setAttachOpen] = useState(false);
@@ -1109,12 +1110,12 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     };
   }, []);
 
-  // 重试等不经过 submit 的发送入口也要把麦克风关掉，否则识别结果会继续
-  // 改刚被清空的输入框
-  const stopSpeech = speech.stop;
+  // 重试等不经过 submit 的发送入口也要把麦克风关掉并丢弃迟到结果，
+  // 否则识别结果会继续改刚被清空的输入框
+  const cancelSpeech = speech.cancel;
   useEffect(() => {
-    if (chat.streaming) stopSpeech();
-  }, [chat.streaming, stopSpeech]);
+    if (chat.streaming) cancelSpeech();
+  }, [chat.streaming, cancelSpeech]);
 
   /**
    * 离开会话时才做两件后台事：提炼长期记忆、给长会话补前情提要。
@@ -1166,7 +1167,8 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
   const canSend = active !== undefined && thread !== undefined;
 
   const fire = (text: string, pics: AIMessageImage[]) => {
-    speech.stop();
+    // 发送后必须清空、且不再接受迟到识别结果，否则刚发出的文字会留在输入框里
+    speech.cancel();
     setDraft('');
     setImages([]);
     setImageError(null);
@@ -1176,7 +1178,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
   /** 过完「B 站链接」这一关之后真正发送：同意页 → 请求 */
   const deliver = (text: string) => {
-    speech.stop();
+    speech.cancel();
     // 第一次联网前必须明确同意。aiConsentedAt 为空时一个请求都不发
     if (settings?.aiConsentedAt == null) {
       setPending({ text, images });
@@ -1193,6 +1195,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
     if (images.length === 0) {
       const link = findVideoLink(t);
       if (link !== null) {
+        speech.cancel();
         setVideo({ link, text: t });
         return;
       }
@@ -1238,6 +1241,7 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
 
   /** 把整理好的文稿接在草稿后面；返回是否成功，失败原因由调用方展示 */
   const mergeImport = (fileName: string, text: string): void => {
+    speech.cancel();
     const block = buildImportBlock(fileName, text);
     setDraft((prev) =>
       prev.trim() === ''
@@ -1527,8 +1531,9 @@ export function AIChatScreen({ threadId }: { threadId: ID }) {
           placeholder={canSend ? '问点什么…' : '先配置一个模型'}
           disabled={!canSend}
           onChange={(e) => {
-            // 识别途中用户伸手改了字：以手打的为准，否则下一个 partial 会把他改的覆盖掉
-            if (speech.listening) speech.stop();
+            // 用户伸手改字：以手打的为准，立刻丢掉识别中/停止后还在等的结果，
+            // 否则迟到的 partial 会把刚输入的文字覆盖掉
+            speech.cancel();
             setDraft(e.target.value);
           }}
           onFocus={() => setSelectingKey(null)}

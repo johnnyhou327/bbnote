@@ -47,7 +47,13 @@ export interface SpeechInput {
   busy: boolean;
   error: string | null;
   toggle(baseText: string): void;
+  /** 停止收音，但仍然等系统最后一条带标点的最终结果回来再收尾 */
   stop(): void;
+  /**
+   * 立刻停止并丢弃之后的所有识别结果。用户开始手改输入框或已经发送消息时用：
+   * 不能再让迟到的最终结果覆盖草稿、或者把刚清空的输入框又填回去。
+   */
+  cancel(): void;
 }
 
 export function useSpeechInput(onText: (text: string) => void): SpeechInput {
@@ -62,6 +68,8 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
 
   const sessionRef = useRef<Session | null>(null);
   const startingRef = useRef(false);
+  /** 每次开始/取消递增：权限弹窗、查动作库这些异步等待回来时若已取消，就不再启动 */
+  const startAttemptRef = useRef(0);
 
   /**
    * 真正结束这次识别：清掉兜底计时器，并移除插件监听。
@@ -139,6 +147,20 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
     session.cleanupTimer = setTimeout(() => finishSession(session), 1200);
   }, [finishSession]);
 
+  const cancel = useCallback(() => {
+    // 也作废还在权限/准备阶段的启动，避免发送或手改之后它才真正开始收音
+    startAttemptRef.current += 1;
+    startingRef.current = false;
+    setBusy(false);
+    const session = sessionRef.current;
+    if (session === null) return;
+    const alreadyStopping = session.stopping;
+    session.stopping = true;
+    // 先摘掉会话和监听：即使系统稍后又吐出一条最终结果，也不会再改输入框
+    finishSession(session);
+    if (!alreadyStopping) void session.backend.stop().catch(() => {});
+  }, [finishSession]);
+
   const start = useCallback(
     async (baseText: string) => {
       // 上一次刚点停止、还在等最终结果时，又点了一次麦克风：
@@ -149,16 +171,20 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
       startingRef.current = true;
       setBusy(true);
       setError(null);
+      const attempt = ++startAttemptRef.current;
+      const cancelled = () => attempt !== startAttemptRef.current;
 
       let created: Session | null = null;
       try {
         const backend = await getSpeechBackend();
+        if (cancelled()) return;
         if (backend === null) {
           setError('这个环境没有语音识别，改用键盘输入吧。');
           return;
         }
 
         const availability = await backend.available().catch(() => ({ available: false }));
+        if (cancelled()) return;
         if (!availability.available) {
           setError('这台设备暂时用不了语音识别，改用键盘输入吧。');
           return;
@@ -170,6 +196,7 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
         if (permission === 'prompt' || permission === 'prompt-with-rationale') {
           permission = (await backend.requestPermissions()).speechRecognition;
         }
+        if (cancelled()) return;
         if (permission !== 'granted') {
           setError('没有语音识别或麦克风的权限。去「设置 › 隐私与安全性」里打开后重试。');
           return;
@@ -182,6 +209,7 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
             list.flatMap((e) => [e.name, e.nameEn ?? '']).filter(Boolean),
           )
           .catch(() => []);
+        if (cancelled()) return;
 
         const options: SpeechStartOptions = {
           language: SPEECH_LANGUAGE,
@@ -239,6 +267,8 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
         }
         setListening(true);
       } catch (err) {
+        // 已经取消/卸载的启动失败不该再弹错误，也不该接管新一次会话的状态
+        if (cancelled()) return;
         const session = sessionRef.current ?? created;
         if (sessionRef.current === session) sessionRef.current = null;
         setListening(false);
@@ -249,8 +279,10 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
           void session.backend.removeListeners().catch(() => {});
         }
       } finally {
-        startingRef.current = false;
-        setBusy(false);
+        if (attempt === startAttemptRef.current) {
+          startingRef.current = false;
+          setBusy(false);
+        }
       }
     },
     [finishSession, restartSession],
@@ -272,6 +304,8 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
   // 离开界面（发消息、切标签、返回）时不能留下一个还在收音的麦克风
   useEffect(
     () => () => {
+      startAttemptRef.current += 1;
+      startingRef.current = false;
       const session = sessionRef.current;
       sessionRef.current = null;
       if (session !== null) {
@@ -283,5 +317,5 @@ export function useSpeechInput(onText: (text: string) => void): SpeechInput {
     [],
   );
 
-  return { supported, listening, busy, error, toggle, stop };
+  return { supported, listening, busy, error, toggle, stop, cancel };
 }
